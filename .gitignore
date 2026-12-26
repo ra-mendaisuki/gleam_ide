@@ -1,2 +1,18 @@
-Step2_Gleam_app
-my_gleam_app
+# Local scratch / generated test workspaces
+Step2_Gleam_app/
+my_gleam_app/
+
+# Editor & build backup files
+*~
+*.bak
+*.tmp
+*.swp
+
+# Sample project build artifacts & crash dumps
+demo_project/build/
+**/erl_crash.dump
+*.beam
+
+# OS metadata
+.DS_Store
+Thumbs.db

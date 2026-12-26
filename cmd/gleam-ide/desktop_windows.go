@@ -54,6 +54,7 @@ var (
 	procLoadImageW                   = user32.NewProc("LoadImageW")
 	procCreateIconFromResourceEx     = user32.NewProc("CreateIconFromResourceEx")
 	procSendMessageW                 = user32.NewProc("SendMessageW")
+	procMessageBoxW                  = user32.NewProc("MessageBoxW")
 	procGetModuleHandleW             = kernel32.NewProc("GetModuleHandleW")
 	procCreateSolidBrush             = gdi32.NewProc("CreateSolidBrush")
 	procDwmSetWindowAttribute        = dwmapi.NewProc("DwmSetWindowAttribute")
@@ -192,27 +193,69 @@ func findWebView2RuntimeDLL() string {
 		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application"),
 		filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application"),
 	}
-	for _, base := range bases {
-		entries, err := os.ReadDir(base)
-		if err != nil {
-			continue
-		}
-		var found []string
-		for _, e := range entries {
-			if !e.IsDir() || len(e.Name()) == 0 || e.Name()[0] < '0' || e.Name()[0] > '9' {
+	archDirs := []string{"x64"}
+	switch runtime.GOARCH {
+	case "arm64":
+		archDirs = []string{"arm64", "x64"}
+	case "386":
+		archDirs = []string{"x86"}
+	}
+	for _, archDir := range archDirs {
+		for _, base := range bases {
+			if base == "" {
 				continue
 			}
-			cand := filepath.Join(base, e.Name(), "EBWebView", "x64", "EmbeddedBrowserWebView.dll")
-			if _, err := os.Stat(cand); err == nil {
-				found = append(found, cand)
+			entries, err := os.ReadDir(base)
+			if err != nil {
+				continue
 			}
-		}
-		if len(found) > 0 {
-			sort.Strings(found)
-			return found[len(found)-1]
+			var found []string
+			for _, e := range entries {
+				if !e.IsDir() || len(e.Name()) == 0 || e.Name()[0] < '0' || e.Name()[0] > '9' {
+					continue
+				}
+				cand := filepath.Join(base, e.Name(), "EBWebView", archDir, "EmbeddedBrowserWebView.dll")
+				if _, err := os.Stat(cand); err == nil {
+					found = append(found, cand)
+				}
+			}
+			if len(found) > 0 {
+				sort.Strings(found)
+				return found[len(found)-1]
+			}
 		}
 	}
 	return ""
+}
+
+func showNativeMessageBox(title, message string, flags uintptr) int {
+	tPtr, _ := syscall.UTF16PtrFromString(title)
+	mPtr, _ := syscall.UTF16PtrFromString(message)
+	ret, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), flags)
+	return int(ret)
+}
+
+func runBrowserFallbackDialog(targetURL string) error {
+	const (
+		mbYesNo           = 0x00000004
+		mbOK              = 0x00000000
+		mbIconWarning     = 0x00000030
+		mbIconInformation = 0x00000040
+		idYes             = 6
+	)
+	msg := "ネイティブデスクトップウィンドウの表示に必要な「Microsoft Edge WebView2 Runtime」がシステム上で見つかりませんでした。\n\n" +
+		"既定の Web ブラウザで Gleam Studio IDE (" + targetURL + ") を開きますか？\n\n" +
+		"・[はい]: 既定のブラウザで IDE を開きます\n" +
+		"・[いいえ]: 終了します（デスクトップウィンドウで起動するには Microsoft 公式の Edge WebView2 Evergreen Runtime を導入してください）"
+	choice := showNativeMessageBox("Gleam Studio IDE — WebView2 Runtime の確認", msg, mbYesNo|mbIconWarning)
+	if choice != idYes {
+		return nil
+	}
+	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
+	runningMsg := "Gleam Studio IDE は既定のブラウザ (" + targetURL + ") で起動中です。\n\n" +
+		"開発を終了してローカル IDE サーバーを停止する場合は [OK] を押してください。"
+	showNativeMessageBox("Gleam Studio IDE — ローカル実行中", runningMsg, mbOK|mbIconInformation)
+	return nil
 }
 
 func loadAppIcons(hInst uintptr) (hSmall, hBig uintptr) {
@@ -399,12 +442,12 @@ func runNativeDesktopApp(targetURL, initialTitle string) error {
 
 	dllPath := findWebView2RuntimeDLL()
 	if dllPath == "" {
-		return fmt.Errorf("WebView2 runtime not found")
+		return runBrowserFallbackDialog(targetURL)
 	}
 	wvDLL := syscall.NewLazyDLL(dllPath)
 	createEnvProc := wvDLL.NewProc("CreateWebViewEnvironmentWithOptionsInternal")
 	if err := createEnvProc.Find(); err != nil {
-		return err
+		return runBrowserFallbackDialog(targetURL)
 	}
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
@@ -601,7 +644,7 @@ func runNativeDesktopApp(targetURL, initialTitle string) error {
 	)
 	if hr != 0 {
 		procDestroyWindow.Call(hwnd)
-		return fmt.Errorf("CreateWebViewEnvironmentWithOptionsInternal failed: 0x%x", hr)
+		return runBrowserFallbackDialog(targetURL)
 	}
 
 	var m winMsg

@@ -379,6 +379,7 @@ if (process.env.GLEAM_IDE_CAPTURE_RET === "1") {
 			args = append(args, "-m", entryMod)
 		}
 		cmd := exec.CommandContext(ctx, gleamBin, args...)
+		procutil.HideWindow(cmd)
 		cmd.Dir = workspaceDir
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
