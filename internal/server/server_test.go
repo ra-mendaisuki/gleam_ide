@@ -455,7 +455,11 @@ func TestGitFullWorkflowHistoryDiffBranchesRemotesPushPull(t *testing.T) {
 	if len(logCommits) < 2 {
 		t.Fatalf("expected >= 2 commits in /api/git/log, got %d", len(logCommits))
 	}
-	secondCommitHash := logCommits[0].(map[string]any)["fullHash"].(string)
+	latestLogEntry := logCommits[0].(map[string]any)
+	secondCommitHash := latestLogEntry["fullHash"].(string)
+	if latestLogEntry["filesChanged"].(float64) != 2 || latestLogEntry["additions"].(float64) < 4 || latestLogEntry["shortDate"] == "" {
+		t.Fatalf("expected /api/git/log entry to include filesChanged=2, additions>=4, and shortDate, got %+v", latestLogEntry)
+	}
 
 	showRes := doJSONReq(t, ide, http.MethodGet, "/api/git/show?hash="+url.QueryEscape(secondCommitHash), nil)
 	if showRes["subject"] != "Add git_history_probe and untracked_note" {

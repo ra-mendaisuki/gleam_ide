@@ -656,11 +656,17 @@ button, select, input, textarea {
 
 .side-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.side-body > * {
+  flex-shrink: 0;
 }
 
 .mini-btn {
@@ -2939,7 +2945,51 @@ html[data-theme="github-light"] {
   background: var(--bg-hover);
 }
 
-/* ==================== GIT GUI SOURCE CONTROL & COMMIT HISTORY / DIFF STUDIO ==================== */
+/* ==================== GIT GUI SOURCE CONTROL & VS CODE GIT GRAPH / DIFF STUDIO ==================== */
+
+/* Visible VS Code-style scrollbars for effortless mouse-wheel & thumb scrolling */
+.side-body::-webkit-scrollbar,
+.git-graph-scroll::-webkit-scrollbar,
+.git-commit-sidebar-pane::-webkit-scrollbar,
+.git-diff-scroll-pane::-webkit-scrollbar,
+.git-mgmt-page::-webkit-scrollbar,
+.git-diff-table-wrap::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.side-body::-webkit-scrollbar-track,
+.git-graph-scroll::-webkit-scrollbar-track,
+.git-commit-sidebar-pane::-webkit-scrollbar-track,
+.git-diff-scroll-pane::-webkit-scrollbar-track,
+.git-mgmt-page::-webkit-scrollbar-track,
+.git-diff-table-wrap::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.side-body::-webkit-scrollbar-thumb,
+.git-graph-scroll::-webkit-scrollbar-thumb,
+.git-commit-sidebar-pane::-webkit-scrollbar-thumb,
+.git-diff-scroll-pane::-webkit-scrollbar-thumb,
+.git-mgmt-page::-webkit-scrollbar-thumb,
+.git-diff-table-wrap::-webkit-scrollbar-thumb {
+  background: rgba(121, 121, 121, 0.42);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.side-body::-webkit-scrollbar-thumb:hover,
+.git-graph-scroll::-webkit-scrollbar-thumb:hover,
+.git-commit-sidebar-pane::-webkit-scrollbar-thumb:hover,
+.git-diff-scroll-pane::-webkit-scrollbar-thumb:hover,
+.git-mgmt-page::-webkit-scrollbar-thumb:hover,
+.git-diff-table-wrap::-webkit-scrollbar-thumb:hover {
+  background: rgba(155, 155, 155, 0.68);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
 .git-side-card {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
@@ -2949,6 +2999,7 @@ html[data-theme="github-light"] {
   flex-direction: column;
   gap: 6px;
   font-size: 11.5px;
+  flex-shrink: 0;
 }
 
 .git-sync-row {
@@ -2988,15 +3039,66 @@ html[data-theme="github-light"] {
   background: var(--accent-hover);
 }
 
+/* VS Code Source Control Sidebar Accordion Sections (CHANGES / GRAPH) */
+.git-vsc-section {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  margin: 0 -8px;
+  flex-shrink: 0;
+}
+
+.git-vsc-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.git-vsc-sec-hdr:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.git-vsc-sec-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.git-vsc-count {
+  background: var(--bg-active);
+  color: var(--text-main);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 99px;
+}
+
+.git-vsc-sec-body {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 4px 6px;
+  gap: 1px;
+}
+
 .git-change-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 5px;
-  padding: 4px 6px;
+  padding: 3px 6px;
   border-radius: 4px;
-  background: var(--bg-elevated);
-  font-size: 11.5px;
+  font-size: 12px;
+  flex-shrink: 0;
 }
 
 .git-change-row:hover {
@@ -3012,6 +3114,20 @@ html[data-theme="github-light"] {
   cursor: pointer;
 }
 
+.git-file-base {
+  color: var(--text-main);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.git-file-dir {
+  color: var(--text-dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .git-change-path {
   font-family: var(--editor-font);
   overflow: hidden;
@@ -3021,9 +3137,9 @@ html[data-theme="github-light"] {
 
 .git-status-badge {
   font-family: var(--editor-font);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 700;
-  padding: 1px 5px;
+  padding: 0 5px;
   border-radius: 3px;
   flex-shrink: 0;
 }
@@ -3036,35 +3152,80 @@ html[data-theme="github-light"] {
 .git-change-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
-.git-commit-mini {
+/* Left Sidebar VS Code Source Control Graph (Expandable Commit Rows + Branch SVG) */
+.git-side-graph-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 5px 7px;
   border-radius: 4px;
-  background: var(--bg-elevated);
-  border-left: 2px solid var(--accent);
-  cursor: pointer;
-  font-size: 11.5px;
+  flex-shrink: 0;
 }
 
-.git-commit-mini:hover {
+.git-side-graph-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 6px 0 2px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.git-side-graph-row:hover {
   background: var(--bg-hover);
 }
 
-.git-commit-mini.selected {
+.git-side-graph-row.selected {
   background: var(--bg-active);
-  border-left-color: var(--ok-green);
 }
 
-/* CENTER GIT STUDIO VIEW */
+.git-side-graph-svg {
+  flex-shrink: 0;
+  display: block;
+}
+
+.git-side-graph-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+
+.git-side-graph-subj {
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.git-side-graph-author {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.git-side-expanded-files {
+  margin: 2px 4px 6px 22px;
+  padding: 4px 0 4px 6px;
+  border-left: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ==================== CENTER GIT STUDIO VIEW (VS CODE GIT GRAPH + DIFF EDITOR) ==================== */
 .git-center-view {
   flex: 1;
   min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--bg-editor);
@@ -3079,7 +3240,7 @@ html[data-theme="github-light"] {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 8px 14px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -3089,11 +3250,11 @@ html[data-theme="github-light"] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 9px;
+  gap: 8px;
 }
 
 .git-hero-title {
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 600;
   display: flex;
   align-items: center;
@@ -3104,7 +3265,7 @@ html[data-theme="github-light"] {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 0 16px;
+  padding: 0 14px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -3114,7 +3275,7 @@ html[data-theme="github-light"] {
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
-  padding: 8px 12px;
+  padding: 7px 12px;
   font-size: 12.5px;
   color: var(--text-muted);
   cursor: pointer;
@@ -3141,161 +3302,312 @@ html[data-theme="github-light"] {
   overflow: hidden;
 }
 
-/* Subtab 1: Commit History & Code Diff Master-Detail */
+/* Subtab 1: VS Code Git Graph Toolbar & Multi-Pane Workspace */
 .git-history-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 7px 16px;
+  padding: 6px 14px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   font-size: 12px;
   flex-shrink: 0;
 }
 
-.git-history-split {
+.git-history-workspace {
   flex: 1;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 350px minmax(0, 1fr);
-}
-
-@media (max-width: 980px) {
-  .git-history-split {
-    grid-template-columns: 270px minmax(0, 1fr);
-  }
-}
-
-.git-commits-timeline {
-  border-right: 1px solid var(--border);
-  overflow-y: auto;
-  background: var(--bg-panel);
-}
-
-.git-tl-item {
   display: flex;
-  gap: 10px;
-  padding: 9px 12px;
+  overflow: hidden;
+}
+
+/* Default: Top = Full-width VS Code Commit Graph Table, Bottom = Changed Files Tree + Full-width Diff Editor */
+.git-history-workspace.layout-vertical {
+  flex-direction: column;
+}
+
+.git-history-workspace.layout-horizontal {
+  flex-direction: row;
+}
+
+.git-graph-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.git-history-workspace.layout-vertical .git-graph-pane {
+  height: 40%;
+  min-height: 135px;
+  max-height: 75%;
+  flex-shrink: 0;
   border-bottom: 1px solid var(--border);
-  cursor: pointer;
+}
+
+.git-history-workspace.layout-horizontal .git-graph-pane {
+  width: 440px;
+  min-width: 280px;
+  max-width: 65%;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+}
+
+.git-history-resizer {
+  flex-shrink: 0;
+  background: var(--border);
+  transition: background 0.12s;
+  z-index: 10;
+}
+
+.git-history-resizer:hover,
+.git-history-resizer.dragging {
+  background: var(--accent);
+}
+
+.git-history-workspace.layout-vertical .git-history-resizer {
+  height: 4px;
+  cursor: row-resize;
+}
+
+.git-history-workspace.layout-horizontal .git-history-resizer {
+  width: 4px;
+  cursor: col-resize;
+}
+
+/* Dedicated Mouse-Wheel Scroll Container for VS Code Git Graph Table */
+.git-graph-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: auto;
+  overscroll-behavior: contain;
   position: relative;
 }
 
-.git-tl-item:hover {
+.git-graph-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.git-graph-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-strong);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.git-graph-row {
+  height: 30px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+  transition: background 0.08s;
+}
+
+html[data-theme="github-light"] .git-graph-row {
+  border-bottom-color: rgba(0, 0, 0, 0.05);
+}
+
+.git-graph-row:hover {
   background: var(--bg-hover);
 }
 
-.git-tl-item.active {
-  background: var(--bg-active);
+.git-graph-row.active {
+  background: rgba(0, 120, 212, 0.24);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
-.git-tl-rail {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: 14px;
-  flex-shrink: 0;
-  padding-top: 4px;
+html[data-theme="github-light"] .git-graph-row.active {
+  background: rgba(0, 95, 184, 0.14);
 }
 
-.git-tl-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--accent);
-  border: 2px solid var(--bg-panel);
-  box-shadow: 0 0 0 1px var(--accent);
+.git-graph-row td {
+  padding: 0 10px;
+  vertical-align: middle;
+  white-space: nowrap;
 }
 
-.git-tl-item.active .git-tl-dot {
-  background: var(--ok-green);
-  box-shadow: 0 0 0 1px var(--ok-green);
+.git-graph-row td.col-graph {
+  padding: 0 4px 0 8px;
+  width: 1%;
 }
 
-.git-tl-line {
-  flex: 1;
-  width: 2px;
-  background: var(--border-strong);
-  margin-top: 3px;
+.git-graph-row td.col-desc {
+  width: 99%;
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.git-tl-content {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.git-tl-subject {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-main);
-  line-height: 1.35;
-  word-break: break-word;
-}
-
-.git-tl-meta {
+.git-desc-inner {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
-  font-size: 11px;
-  color: var(--text-muted);
+  overflow: hidden;
+}
+
+.git-desc-subject {
+  font-weight: 500;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-row.active .git-desc-subject {
+  font-weight: 600;
 }
 
 .git-hash-pill {
   font-family: var(--editor-font);
   font-size: 11px;
-  padding: 0 6px;
+  padding: 1px 6px;
   border-radius: 3px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   color: var(--info-blue);
 }
 
+/* VS Code Branch / Remote / Tag Ref Badges */
 .git-ref-tag {
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
   font-weight: 600;
-  padding: 0 6px;
-  border-radius: 99px;
-  background: rgba(0, 120, 212, 0.2);
-  border: 1px solid rgba(0, 120, 212, 0.45);
-  color: #79c0ff;
+  padding: 0 7px;
+  height: 18px;
+  border-radius: 4px;
+  background: rgba(0, 120, 212, 0.22);
+  border: 1px solid rgba(55, 148, 255, 0.55);
+  color: #8cc8ff;
+  flex-shrink: 0;
+}
+
+.git-ref-tag.head-ref {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
 }
 
 .git-ref-tag.remote {
-  background: rgba(197, 134, 192, 0.16);
-  border-color: rgba(197, 134, 192, 0.42);
-  color: #d7a6d3;
+  background: rgba(197, 134, 192, 0.18);
+  border-color: rgba(197, 134, 192, 0.48);
+  color: #dfa8dc;
 }
 
 .git-ref-tag.tag {
-  background: rgba(220, 220, 170, 0.15);
-  border-color: rgba(220, 220, 170, 0.4);
-  color: #dcdcaa;
+  background: rgba(220, 220, 170, 0.16);
+  border-color: rgba(220, 220, 170, 0.45);
+  color: #e8e3a8;
 }
 
-/* Right Pane: Commit Detail & Code Diff Inspector */
-.git-commit-detail-pane {
+html[data-theme="github-light"] .git-ref-tag {
+  color: #004c94;
+}
+html[data-theme="github-light"] .git-ref-tag.head-ref {
+  color: #ffffff;
+}
+html[data-theme="github-light"] .git-ref-tag.remote {
+  color: #6e3180;
+}
+html[data-theme="github-light"] .git-ref-tag.tag {
+  color: #7c5800;
+}
+
+/* Author Avatar Chip & Mini Diff Proportional Bar */
+.git-author-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.git-avatar-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.git-mini-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--editor-font);
+  font-size: 11px;
+}
+
+.git-stat-bars {
+  display: inline-flex;
+  gap: 1.5px;
+}
+
+.git-stat-sq {
+  width: 5px;
+  height: 8px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+.git-stat-sq.add { background: var(--ok-green); }
+.git-stat-sq.del { background: var(--err-red); }
+
+/* Bottom / Right Inspector Workspace: Left = Commit Summary & File Tree, Right = Diff Editor */
+.git-inspector-workspace {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-editor);
+}
+
+.git-commit-sidebar-pane {
+  width: 305px;
+  min-width: 220px;
+  max-width: 42%;
+  flex-shrink: 0;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
-  padding: 14px 18px 36px;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  min-width: 0;
+}
+
+.git-commit-sidebar-pane > * {
+  flex-shrink: 0;
 }
 
 .git-commit-meta-card {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 13px 16px;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
+  background: var(--bg-elevated);
 }
 
 .git-stat-add {
@@ -3310,63 +3622,95 @@ html[data-theme="github-light"] {
   font-weight: 600;
 }
 
-.git-changed-files-box {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  overflow: hidden;
+.git-files-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  position: sticky;
+  top: 0;
+  z-index: 3;
 }
 
 .git-changed-file-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 7px 12px;
-  border-bottom: 1px solid var(--border);
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.03);
   font-size: 12px;
   cursor: pointer;
 }
 
-.git-changed-file-item:last-child {
-  border-bottom: none;
-}
-
-.git-changed-file-item:hover, .git-changed-file-item.active {
+.git-changed-file-item:hover {
   background: var(--bg-hover);
 }
 
-/* Unified & Side-by-Side Code Diff Cards */
+.git-changed-file-item.active {
+  background: var(--bg-active);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* Right Diff Editor Scroll Container — Guaranteed Smooth Vertical Mouse-Wheel Scroll! */
+.git-diff-scroll-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px 42px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--bg-editor);
+}
+
+/* CRITICAL: flex-shrink: 0 prevents Flexbox from squishing diff cards instead of overflowing vertically! */
 .git-diff-file-card {
+  flex-shrink: 0;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
-  border-radius: 7px;
-  overflow: hidden;
+  border-radius: 6px;
+  overflow: visible;
 }
 
 .git-diff-file-hdr {
+  position: sticky;
+  top: -12px;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 7px 12px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
+  border-radius: 6px 6px 0 0;
   font-size: 12px;
 }
 
+/* CRITICAL: overflow-y: hidden prevents horizontal scroll wrappers from trapping vertical mouse wheel! */
 .git-diff-table-wrap {
   overflow-x: auto;
+  overflow-y: hidden;
   background: var(--bg-editor);
+  border-radius: 0 0 6px 6px;
 }
 
 .git-diff-table {
   width: 100%;
   border-collapse: collapse;
   font-family: var(--editor-font);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 
 .git-diff-table td {
@@ -3386,10 +3730,11 @@ html[data-theme="github-light"] {
 }
 
 .git-diff-sign {
-  width: 18px;
-  min-width: 18px;
+  width: 20px;
+  min-width: 20px;
   text-align: center;
   user-select: none;
+  font-weight: 700;
 }
 
 .git-diff-code {
@@ -3401,52 +3746,69 @@ html[data-theme="github-light"] {
 }
 
 .git-diff-hunk td {
-  background: rgba(0, 120, 212, 0.12);
+  background: rgba(0, 120, 212, 0.13);
   color: var(--info-blue);
   padding: 3px 10px;
   font-size: 11.5px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .git-diff-add {
-  background: rgba(88, 214, 141, 0.14);
+  background: rgba(88, 214, 141, 0.13);
 }
-.git-diff-add.git-diff-code, .git-diff-add.git-diff-sign {
-  color: #b7f0c8;
+.git-diff-add.git-diff-sign {
+  color: var(--ok-green);
+  background: rgba(88, 214, 141, 0.22);
 }
 
 .git-diff-del {
-  background: rgba(241, 76, 76, 0.15);
+  background: rgba(241, 76, 76, 0.14);
 }
-.git-diff-del.git-diff-code, .git-diff-del.git-diff-sign {
-  color: #ffb3b3;
+.git-diff-del.git-diff-sign {
+  color: var(--err-red);
+  background: rgba(241, 76, 76, 0.22);
+}
+
+/* Intra-line Word/Character Change Highlight (VS Code Diff Editor Style) */
+.git-word-add {
+  background: rgba(88, 214, 141, 0.36);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(88, 214, 141, 0.45);
+}
+
+.git-word-del {
+  background: rgba(241, 76, 76, 0.38);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(241, 76, 76, 0.48);
 }
 
 .git-diff-empty {
-  background: rgba(255, 255, 255, 0.02);
-}
-
-html[data-theme="github-light"] .git-diff-add.git-diff-code,
-html[data-theme="github-light"] .git-diff-add.git-diff-sign {
-  color: #116329;
-}
-
-html[data-theme="github-light"] .git-diff-del.git-diff-code,
-html[data-theme="github-light"] .git-diff-del.git-diff-sign {
-  color: #82071e;
+  background: rgba(128, 128, 128, 0.06);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    rgba(255, 255, 255, 0.02) 5px,
+    rgba(255, 255, 255, 0.02) 10px
+  );
 }
 
 /* Branches / Remotes / Repo Management Scrollable Pages */
 .git-mgmt-page {
   flex: 1;
   min-height: 0;
+  height: 100%;
   overflow-y: auto;
-  padding: 18px 22px 40px;
+  overscroll-behavior: contain;
+  padding: 18px 22px 44px;
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
 
 .git-mgmt-card {
+  flex-shrink: 0;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 7px;

@@ -34,7 +34,17 @@
     gitSelectedHash: "", // commit hash or "__working__"
     gitCommitDetail: null,
     gitDiffMode: "split", // "split" (Before/After) | "unified"
+    gitLayout: localStorage.getItem("gleam_ide_git_layout") || "vertical", // "vertical" (Top Graph / Bottom Diff) | "horizontal"
+    gitGraphHeightPct: parseFloat(localStorage.getItem("gleam_ide_git_graph_h") || "40") || 40,
+    gitGraphWidthPx: parseInt(localStorage.getItem("gleam_ide_git_graph_w") || "450", 10) || 450,
+    gitSingleFileDiff: false,
     gitFilterFile: "",
+    gitGraphScrollTop: 0,
+    gitSideScrollTop: 0,
+    gitSideSecChangesOpen: true,
+    gitSideSecGraphOpen: true,
+    gitSideExpandedHash: "",
+    gitSideExpandedFiles: null,
     gitLastOpLog: "",
     gitBusy: false,
     pkgCatalog: [],
@@ -2830,6 +2840,248 @@
     }
   }
 
+  // ==================== VS CODE MULTI-LANE SVG GIT GRAPH & HELPERS ====================
+  const GIT_LANE_COLORS = [
+    "#3794ff", // VS Code Blue (main)
+    "#4ec9b0", // VS Code Teal
+    "#c586c0", // VS Code Purple
+    "#dcdcaa", // VS Code Gold
+    "#89d185", // VS Code Green
+    "#ce9178", // VS Code Coral
+  ];
+
+  function gitLaneColor(col) {
+    return GIT_LANE_COLORS[Math.abs(col || 0) % GIT_LANE_COLORS.length];
+  }
+
+  function splitPathBaseAndDir(relPath) {
+    const clean = (relPath || "").replace(/\\/g, "/");
+    const idx = clean.lastIndexOf("/");
+    if (idx < 0) return { base: clean, dir: "" };
+    return { base: clean.slice(idx + 1), dir: clean.slice(0, idx) };
+  }
+
+  function authorInitialsAndColor(author) {
+    const name = (author || "?").trim();
+    const parts = name.split(/\s+/).filter(Boolean);
+    const initials = parts.length >= 2
+      ? (parts[0][0] + parts[parts.length - 1][0]).toUpperCase()
+      : name.slice(0, 2).toUpperCase();
+    let hash = 0;
+    for (let i = 0; i < name.length; i++) {
+      hash = ((hash << 5) - hash + name.charCodeAt(i)) | 0;
+    }
+    const palette = ["#0078d4", "#2b7d6b", "#7a4d8b", "#8f6226", "#3a7846", "#8c4351"];
+    return { initials, bg: palette[Math.abs(hash) % palette.length] };
+  }
+
+  function renderMiniStatBarsHTML(add = 0, del = 0) {
+    const total = (add || 0) + (del || 0);
+    if (total === 0) return "";
+    const blocks = 5;
+    let addBlocks = Math.round(((add || 0) / total) * blocks);
+    if (add > 0 && addBlocks === 0) addBlocks = 1;
+    if (del > 0 && addBlocks === blocks) addBlocks = blocks - 1;
+    const delBlocks = Math.min(blocks - addBlocks, del > 0 ? Math.max(1, blocks - addBlocks) : 0);
+    let sq = "";
+    for (let i = 0; i < blocks; i++) {
+      if (i < addBlocks) sq += '<span class="git-stat-sq add"></span>';
+      else if (i < addBlocks + delBlocks) sq += '<span class="git-stat-sq del"></span>';
+      else sq += '<span class="git-stat-sq"></span>';
+    }
+    return `
+      <span class="git-mini-stat" title="+${add} 追加 / -${del} 削除">
+        ${add > 0 ? `<span class="git-stat-add">+${add}</span>` : ""}
+        ${del > 0 ? `<span class="git-stat-del">-${del}</span>` : ""}
+        <span class="git-stat-bars">${sq}</span>
+      </span>
+    `;
+  }
+
+  // Computes multi-lane topological branch/merge rails & Bezier curves like VS Code Source Control Graph!
+  function computeCommitGraphLanes(commits, hasWorkingRow = false, headFullHash = "") {
+    const nodes = [];
+    const lanes = [];
+
+    if (hasWorkingRow) {
+      if (headFullHash) lanes[0] = headFullHash;
+      nodes.push({
+        isWorking: true,
+        col: 0,
+        color: "#e2c08d",
+        inCols: [],
+        outCols: headFullHash ? [{ col: 0, color: gitLaneColor(0), dashed: true }] : [],
+        curvesIn: [],
+        curvesOut: [],
+        maxCols: 1,
+        isHead: false,
+        isMerge: false,
+      });
+    }
+
+    for (const cm of commits) {
+      const full = cm.fullHash || cm.hash;
+      const parents = cm.parents || [];
+
+      const activeBefore = [];
+      for (let c = 0; c < lanes.length; c++) {
+        if (lanes[c]) activeBefore.push({ col: c, color: gitLaneColor(c) });
+      }
+
+      let col = lanes.indexOf(full);
+      if (col === -1) {
+        col = lanes.indexOf(null);
+        if (col === -1) {
+          col = lanes.length;
+          lanes.push(full);
+        } else {
+          lanes[col] = full;
+        }
+      }
+
+      const curvesIn = [];
+      for (let c = 0; c < lanes.length; c++) {
+        if (c !== col && lanes[c] === full) {
+          curvesIn.push({ fromCol: c, toCol: col, color: gitLaneColor(c) });
+          lanes[c] = null;
+        }
+      }
+
+      const nodeColor = gitLaneColor(col);
+      const curvesOut = [];
+
+      if (parents.length === 0) {
+        lanes[col] = null;
+      } else {
+        const p0 = parents[0];
+        const existingP0 = lanes.indexOf(p0);
+        if (existingP0 !== -1 && existingP0 !== col) {
+          curvesOut.push({ fromCol: col, toCol: existingP0, color: nodeColor });
+          lanes[col] = null;
+        } else {
+          lanes[col] = p0;
+        }
+
+        for (let pi = 1; pi < parents.length; pi++) {
+          const pk = parents[pi];
+          let targetCol = lanes.indexOf(pk);
+          if (targetCol === -1) {
+            targetCol = lanes.indexOf(null);
+            if (targetCol === -1) {
+              targetCol = lanes.length;
+              lanes.push(pk);
+            } else {
+              lanes[targetCol] = pk;
+            }
+          }
+          curvesOut.push({ fromCol: col, toCol: targetCol, color: gitLaneColor(targetCol) });
+        }
+      }
+
+      while (lanes.length > 0 && lanes[lanes.length - 1] === null) {
+        lanes.pop();
+      }
+
+      const activeAfter = [];
+      for (let c = 0; c < lanes.length; c++) {
+        if (lanes[c]) activeAfter.push({ col: c, color: gitLaneColor(c) });
+      }
+
+      const maxCols = Math.min(
+        8,
+        Math.max(
+          col + 1,
+          activeBefore.reduce((m, x) => Math.max(m, x.col + 1), 1),
+          activeAfter.reduce((m, x) => Math.max(m, x.col + 1), 1),
+          curvesOut.reduce((m, x) => Math.max(m, x.toCol + 1), 1)
+        )
+      );
+
+      const isHead = Boolean(
+        (headFullHash && full === headFullHash) ||
+        (cm.refs || []).some((r) => r.includes("HEAD"))
+      );
+
+      nodes.push({
+        isWorking: false,
+        commit: cm,
+        col: Math.min(col, 7),
+        color: nodeColor,
+        inCols: activeBefore.filter((x) => x.col < 8),
+        outCols: activeAfter.filter((x) => x.col < 8),
+        curvesIn: curvesIn.filter((x) => x.fromCol < 8 && x.toCol < 8),
+        curvesOut: curvesOut.filter((x) => x.fromCol < 8 && x.toCol < 8),
+        maxCols,
+        isHead,
+        isMerge: parents.length > 1,
+      });
+    }
+
+    return nodes;
+  }
+
+  function renderCommitGraphRowSVG(node, rowH = 30, laneW = 14) {
+    const padX = 10;
+    const width = Math.max(26, node.maxCols * laneW + padX + 4);
+    const midY = rowH / 2;
+    const cx = (c) => padX + c * laneW;
+    let paths = "";
+
+    // Top-half straight incoming rails (excluding curvesIn which curve into node.col)
+    const curvingInSet = new Set(node.curvesIn.map((c) => c.fromCol));
+    for (const ic of node.inCols) {
+      if (curvingInSet.has(ic.col)) continue;
+      const x = cx(ic.col);
+      paths += `<line x1="${x}" y1="0" x2="${x}" y2="${midY}" stroke="${ic.color}" stroke-width="2" />`;
+    }
+
+    // Converging incoming curves (top -> center)
+    for (const cv of node.curvesIn) {
+      const x1 = cx(cv.fromCol);
+      const x2 = cx(cv.toCol);
+      paths += `<path d="M ${x1} 0 C ${x1} ${midY * 0.75}, ${x2} ${midY * 0.45}, ${x2} ${midY}" fill="none" stroke="${cv.color}" stroke-width="2" />`;
+    }
+
+    // Bottom-half straight outgoing rails
+    for (const oc of node.outCols) {
+      // If this lane was newly spawned by curvesOut on this row, curvesOut draws its top-to-bottom curve
+      if (node.curvesOut.some((cv) => cv.toCol === oc.col && cv.fromCol !== oc.col) && !node.inCols.some((ic) => ic.col === oc.col)) {
+        continue;
+      }
+      const x = cx(oc.col);
+      const dash = oc.dashed ? ' stroke-dasharray="3,2"' : "";
+      paths += `<line x1="${x}" y1="${midY}" x2="${x}" y2="${rowH}" stroke="${oc.color}" stroke-width="2"${dash} />`;
+    }
+
+    // Diverging / merge outgoing curves (center -> bottom)
+    for (const cv of node.curvesOut) {
+      const x1 = cx(cv.fromCol);
+      const x2 = cx(cv.toCol);
+      paths += `<path d="M ${x1} ${midY} C ${x1} ${midY + midY * 0.55}, ${x2} ${midY + midY * 0.25}, ${x2} ${rowH}" fill="none" stroke="${cv.color}" stroke-width="2" />`;
+    }
+
+    // Commit Node Circle
+    const nx = cx(node.col);
+    let circle = "";
+    if (node.isWorking) {
+      circle = `<circle cx="${nx}" cy="${midY}" r="4.5" fill="var(--bg-panel)" stroke="#e2c08d" stroke-width="2" stroke-dasharray="2,1.5" />`;
+    } else if (node.isHead) {
+      circle = `
+        <circle cx="${nx}" cy="${midY}" r="6" fill="none" stroke="${node.color}" stroke-width="1.6" opacity="0.85" />
+        <circle cx="${nx}" cy="${midY}" r="3.4" fill="${node.color}" />
+      `;
+    } else if (node.isMerge) {
+      circle = `
+        <circle cx="${nx}" cy="${midY}" r="4.6" fill="var(--bg-panel)" stroke="${node.color}" stroke-width="2" />
+        <circle cx="${nx}" cy="${midY}" r="1.9" fill="${node.color}" />
+      `;
+    } else {
+      circle = `<circle cx="${nx}" cy="${midY}" r="3.8" fill="${node.color}" stroke="var(--bg-panel)" stroke-width="1.3" />`;
+    }
+
+    return `<svg class="git-side-graph-svg" width="${width}" height="${rowH}" viewBox="0 0 ${width} ${rowH}" aria-hidden="true">${paths}${circle}</svg>`;
+  }
+
   function renderGitPanel() {
     const g = state.git || {};
     const badge = $("gitBadge");
@@ -2840,6 +3092,7 @@
 
     const body = $("gitPanelBody");
     if (!body) return;
+    const prevScroll = body.scrollTop;
 
     if (!g.available) {
       body.innerHTML = `
@@ -2880,14 +3133,16 @@
     const behind = g.repo?.behind || 0;
     const primaryRemote = (g.remotes || [])[0];
     const remoteSummary = g.repo?.upstream
-      ? `追跡: ${g.repo.upstream} (↑${ahead} ↓${behind})`
+      ? `${g.repo.upstream} (↑${ahead} ↓${behind})`
       : primaryRemote
-      ? `リモート: ${primaryRemote.name} (上流未設定)`
-      : "リモート未設定 (クリックして設定)";
+      ? `${primaryRemote.name} (上流未設定)`
+      : "リモート未設定 (設定...)";
 
     const branchOptions = (g.branches || [g.branch || "main"])
       .map((b) => `<option value="${escapeHTML(b)}" ${b === g.branch ? "selected" : ""}>🌿 ${escapeHTML(b)}</option>`)
       .join("");
+
+    const recent = g.recentCommits || [];
 
     body.innerHTML = `
       <div class="git-side-card">
@@ -2898,7 +3153,7 @@
         <div id="gitSideRemoteLink" style="color:var(--text-muted);font-size:11px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="クリックしてリモート管理・Push/Pull設定を開く">
           🌐 ${escapeHTML(remoteSummary)}
         </div>
-        ${g.repo?.stateBanner ? `<div style="color:var(--warn-amber);font-weight:600">⚠ 状態: ${escapeHTML(g.repo.stateBanner)}</div>` : ""}
+        ${g.repo?.stateBanner ? `<div style="color:var(--warn-amber);font-weight:600">⚠ ${escapeHTML(g.repo.stateBanner)}</div>` : ""}
         <div style="display:flex;gap:4px;align-items:center">
           <select id="gitBranchQuickSelect" class="ide-select" style="flex:1;min-width:0" title="ブランチを切り替え">${branchOptions}</select>
           <button class="small-btn" id="btnNewBranch" title="新規ブランチを作成">+ 新規</button>
@@ -2909,55 +3164,82 @@
           <button class="git-sync-btn ${ahead > 0 ? "primary" : ""}" id="btnSidePush" title="ローカルコミットをリモートへ送信 (git push)">⬆ Push${ahead > 0 ? ` (${ahead})` : ""}</button>
           <button class="git-sync-btn" id="btnSideFetch" title="リモートの最新ブランチ情報を取得 (git fetch)">↻ Fetch</button>
         </div>
-        <button class="small-btn" id="btnOpenGitStudioFull" style="width:100%;justify-content:center">
-          📜 変更履歴・コード差分・管理センターを開く
-        </button>
-      </div>
-
-      <div class="git-side-card">
-        <textarea id="gitCommitMsg" class="ide-input" rows="2" placeholder="コミットメッセージを入力..."></textarea>
-        <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);cursor:pointer">
-          <input type="checkbox" id="chkGitAmend" />
-          <span>直前のコミットを修正 (--amend)</span>
-        </label>
+        <textarea id="gitCommitMsg" class="ide-input" rows="2" placeholder="コミットメッセージを入力 (Ctrl+Enter でコミット)..."></textarea>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--text-muted);cursor:pointer">
+            <input type="checkbox" id="chkGitAmend" />
+            <span>Amend (直前修正)</span>
+          </label>
+          <button class="mini-btn" id="btnQuickStash" title="作業変更を一時退避 (git stash)">📦 Stash</button>
+        </div>
         <div class="git-sync-row">
           <button class="git-sync-btn primary" id="btnGitCommit">✓ コミット</button>
           <button class="git-sync-btn" id="btnGitCommitAndPush" title="コミットして続けてリモートへ Push">⬆ Commit &amp; Push</button>
         </div>
-        <div class="git-sync-row">
-          <button class="git-sync-btn" id="btnStageAll" title="すべての変更をステージ (+)">+ 全Stage</button>
-          <button class="git-sync-btn" id="btnQuickStash" title="作業ツリーの変更を一時退避 (git stash)">📦 Stash</button>
+        <button class="small-btn" id="btnOpenGitStudioFull" style="width:100%;justify-content:center;border-color:var(--accent)">
+          📜 VS Code式 変更履歴グラフ &amp; 差分を開く
+        </button>
+      </div>
+
+      <!-- VS CODE ACCORDION SECTION 1: CHANGES -->
+      <div class="git-vsc-section">
+        <div class="git-vsc-sec-hdr" id="gitSecChangesHdr">
+          <div class="git-vsc-sec-left">
+            <span>${state.gitSideSecChangesOpen ? "▾" : "▸"}</span>
+            <span>変更 (CHANGES)</span>
+            <span class="git-vsc-count">${count}</span>
+          </div>
+          <div style="display:flex;gap:3px" onclick="event.stopPropagation()">
+            ${count > 0 ? `<button class="mini-btn" id="btnInspectWorkingDiff" title="未コミット変更の比較差分を開く">◫</button>` : ""}
+            <button class="mini-btn" id="btnStageAll" title="すべての変更をステージ (+)">+</button>
+            ${staged.length > 0 ? `<button class="mini-btn" id="btnUnstageAll" title="すべてアンステージ (−)">−</button>` : ""}
+          </div>
+        </div>
+        <div id="gitSecChangesBody" class="git-vsc-sec-body ${state.gitSideSecChangesOpen ? "" : "hidden"}">
+          ${staged.length > 0 ? `<div style="font-size:10.5px;font-weight:700;color:var(--text-muted);padding:3px 6px 1px">ステージ済みの変更 (${staged.length})</div>` : ""}
+          <div id="gitStagedList"></div>
+          ${staged.length > 0 || unstaged.length > 0 ? `<div style="font-size:10.5px;font-weight:700;color:var(--text-muted);padding:4px 6px 1px">変更・未追跡 (${unstaged.length})</div>` : ""}
+          <div id="gitUnstagedList"></div>
+          ${count === 0 ? `<div style="font-size:11px;color:var(--text-dim);padding:4px 8px">✓ 作業ツリーはクリーンです</div>` : ""}
         </div>
       </div>
 
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <span class="dbg-sec-title" style="margin:0">ステージ済み (${staged.length})</span>
-        ${staged.length > 0 ? `<button class="mini-btn" id="btnUnstageAll" title="すべてアンステージ">− 全解除</button>` : ""}
-      </div>
-      <div id="gitStagedList" class="dbg-list"></div>
-
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <span class="dbg-sec-title" style="margin:0">変更・未追跡 (${unstaged.length})</span>
-        ${count > 0 ? `<button class="mini-btn" id="btnInspectWorkingDiff" title="未コミット変更の左右比較差分を開く">◫ 一覧差分</button>` : ""}
-      </div>
-      <div id="gitUnstagedList" class="dbg-list"></div>
-
       ${(g.stashes || []).length > 0 ? `
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <span class="dbg-sec-title" style="margin:0">一時退避 Stash (${g.stashes.length})</span>
-          <div style="display:flex;gap:4px">
-            <button class="mini-btn" id="btnPopLatestStash" title="最新の Stash を復元して削除 (stash pop)">Pop</button>
-            <button class="mini-btn" id="btnOpenStashTab" title="Stash 管理を開く">一覧</button>
+        <div class="git-side-card" style="padding:6px 8px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-size:11px;font-weight:700;color:var(--text-muted)">📦 STASH (${g.stashes.length})</span>
+            <div style="display:flex;gap:4px">
+              <button class="mini-btn" id="btnPopLatestStash" title="最新の Stash を復元して削除">Pop</button>
+              <button class="mini-btn" id="btnOpenStashTab" title="Stash 管理を開く">一覧</button>
+            </div>
           </div>
         </div>
       ` : ""}
 
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <span class="dbg-sec-title" style="margin:0">直近の変更履歴 (クリックでコード差分)</span>
-        <button class="mini-btn" id="btnMoreHistory" title="全変更履歴を中央画面で開く">すべて表示 ›</button>
+      <!-- VS CODE ACCORDION SECTION 2: SOURCE CONTROL GRAPH (COMMIT HISTORY) -->
+      <div class="git-vsc-section">
+        <div class="git-vsc-sec-hdr" id="gitSecGraphHdr">
+          <div class="git-vsc-sec-left">
+            <span>${state.gitSideSecGraphOpen ? "▾" : "▸"}</span>
+            <span>グラフ — 変更履歴 (GRAPH)</span>
+            <span class="git-vsc-count">${recent.length}</span>
+          </div>
+          <div style="display:flex;gap:3px" onclick="event.stopPropagation()">
+            <button class="mini-btn" id="btnMoreHistory" title="中央画面で大きな履歴グラフ & 左右比較差分を開く">⤢ 拡大</button>
+          </div>
+        </div>
+        <div id="gitCommitsList" class="git-vsc-sec-body ${state.gitSideSecGraphOpen ? "" : "hidden"}"></div>
       </div>
-      <div id="gitCommitsList" class="dbg-list"></div>
     `;
+
+    $("gitSecChangesHdr").onclick = () => {
+      state.gitSideSecChangesOpen = !state.gitSideSecChangesOpen;
+      renderGitPanel();
+    };
+    $("gitSecGraphHdr").onclick = () => {
+      state.gitSideSecGraphOpen = !state.gitSideSecGraphOpen;
+      renderGitPanel();
+    };
 
     $("gitSideRemoteLink").onclick = () => openGitCenter("remotes");
     $("btnManageBranchesSide").onclick = () => openGitCenter("branches");
@@ -3085,23 +3367,30 @@
 
     $("btnGitCommit").onclick = () => doCommitFlow(false);
     $("btnGitCommitAndPush").onclick = () => doCommitFlow(true);
+    $("gitCommitMsg").onkeydown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        doCommitFlow(false);
+      }
+    };
 
+    // VS Code-style file rows (filename bold + folder muted + status letter right)
     const stList = $("gitStagedList");
-    if (staged.length === 0) {
-      stList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(ステージ済みのファイルなし)</div>';
-    }
     for (const c of staged) {
       const stKey = (c.status || "M")[0];
+      const { base, dir } = splitPathBaseAndDir(c.path);
       const row = document.createElement("div");
       row.className = "git-change-row";
       row.innerHTML = `
-        <div class="git-change-left" title="クリックしてコード差分を表示: ${escapeHTML(c.oldPath ? `${c.oldPath} → ${c.path}` : c.path)}">
-          <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(c.status)}</span>
-          <span class="git-change-path">${escapeHTML(c.path)}</span>
+        <div class="git-change-left" title="クリックして差分を表示: ${escapeHTML(c.oldPath ? `${c.oldPath} → ${c.path}` : c.path)}">
+          <span>${fileIcon(base, false, false)}</span>
+          <span class="git-file-base">${escapeHTML(base)}</span>
+          ${dir ? `<span class="git-file-dir">${escapeHTML(dir)}</span>` : ""}
         </div>
         <div class="git-change-actions">
-          ${c.status !== "D" ? `<button class="mini-btn c-open" title="ファイルをエディタで開く">📄</button>` : ""}
+          ${c.status !== "D" ? `<button class="mini-btn c-open" title="ファイルを開く">📄</button>` : ""}
           <button class="mini-btn c-unstage" title="アンステージ (−)">−</button>
+          <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(c.status)}</span>
         </div>
       `;
       row.querySelector(".git-change-left").onclick = () => showGitDiff(c.path, true);
@@ -3118,22 +3407,22 @@
     }
 
     const unList = $("gitUnstagedList");
-    if (unstaged.length === 0) {
-      unList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(未ステージの変更なし)</div>';
-    }
     for (const c of unstaged) {
       const stKey = (c.status || "M")[0];
+      const { base, dir } = splitPathBaseAndDir(c.path);
       const row = document.createElement("div");
       row.className = "git-change-row";
       row.innerHTML = `
-        <div class="git-change-left" title="クリックしてコード差分を表示: ${escapeHTML(c.path)}">
-          <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(c.status)}</span>
-          <span class="git-change-path">${escapeHTML(c.path)}</span>
+        <div class="git-change-left" title="クリックして差分を表示: ${escapeHTML(c.path)}">
+          <span>${fileIcon(base, false, false)}</span>
+          <span class="git-file-base">${escapeHTML(base)}</span>
+          ${dir ? `<span class="git-file-dir">${escapeHTML(dir)}</span>` : ""}
         </div>
         <div class="git-change-actions">
-          ${c.status !== "D" ? `<button class="mini-btn c-open" title="ファイルをエディタで開く">📄</button>` : ""}
-          <button class="mini-btn c-discard" title="変更を破棄して元に戻す">↺</button>
+          ${c.status !== "D" ? `<button class="mini-btn c-open" title="ファイルを開く">📄</button>` : ""}
+          <button class="mini-btn c-discard" title="変更を破棄">↺</button>
           <button class="mini-btn c-stage" title="ステージ (+)">+</button>
+          <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(c.status)}</span>
         </div>
       `;
       row.querySelector(".git-change-left").onclick = () => showGitDiff(c.path, false);
@@ -3169,45 +3458,107 @@
       unList.appendChild(row);
     }
 
+    // VS Code Source Control Graph right inside the Left Sidebar (with SVG branch rails & expandable changed files!)
     const cmList = $("gitCommitsList");
-    const recent = g.recentCommits || [];
     if (recent.length === 0) {
-      cmList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(まだコミットがありません)</div>';
+      cmList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:4px 8px">(まだコミットがありません)</div>';
+    } else {
+      const sideGraphNodes = computeCommitGraphLanes(recent, false, g.repo?.headFullHash || "");
+      for (const node of sideGraphNodes) {
+        const cm = node.commit;
+        const targetHash = cm.fullHash || cm.hash;
+        const isSel = state.gitSelectedHash && (state.gitSelectedHash === cm.fullHash || state.gitSelectedHash === cm.hash);
+        const isExpanded = state.gitSideExpandedHash === targetHash;
+
+        const wrap = document.createElement("div");
+        wrap.className = "git-side-graph-item";
+
+        const firstRef = (cm.refs || [])[0] || "";
+        const refPill = firstRef ? renderRefBadgeHTML(firstRef) : "";
+
+        const row = document.createElement("div");
+        row.className = "git-side-graph-row" + (isSel ? " selected" : "");
+        row.title = `[${cm.hash}] ${cm.subject}\n作成者: ${cm.author} (${cm.shortDate || cm.date})\nクリックで変更ファイル一覧とコード差分を表示`;
+        row.innerHTML = `
+          ${renderCommitGraphRowSVG(node, 28, 11)}
+          <div class="git-side-graph-main">
+            ${refPill}
+            <span class="git-side-graph-subj">${escapeHTML(cm.subject)}</span>
+          </div>
+          <span class="git-side-graph-author">${escapeHTML(cm.author || "")}</span>
+        `;
+
+        row.onclick = async () => {
+          if (state.gitSideExpandedHash === targetHash) {
+            state.gitSideExpandedHash = "";
+            state.gitSideExpandedFiles = null;
+          } else {
+            state.gitSideExpandedHash = targetHash;
+            try {
+              const det = await api(`/api/git/show?hash=${encodeURIComponent(targetHash)}`);
+              state.gitSideExpandedFiles = det.files || [];
+              state.gitSelectedHash = targetHash;
+              state.gitCommitDetail = det;
+            } catch (_) {
+              state.gitSideExpandedFiles = [];
+            }
+          }
+          renderGitPanel();
+          await openGitCenter("history", targetHash);
+        };
+        wrap.appendChild(row);
+
+        // VS Code style inline expanded changed files under the clicked commit in sidebar!
+        if (isExpanded && Array.isArray(state.gitSideExpandedFiles)) {
+          const filesBox = document.createElement("div");
+          filesBox.className = "git-side-expanded-files";
+          if (state.gitSideExpandedFiles.length === 0) {
+            filesBox.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(ファイル変更なし)</div>';
+          } else {
+            for (const f of state.gitSideExpandedFiles) {
+              const stKey = (f.status || "M")[0];
+              const { base, dir } = splitPathBaseAndDir(f.path);
+              const fRow = document.createElement("div");
+              fRow.className = "git-change-row";
+              fRow.style.cursor = "pointer";
+              fRow.innerHTML = `
+                <div class="git-change-left">
+                  <span>${fileIcon(base, false, false)}</span>
+                  <span class="git-file-base" style="font-size:11.5px">${escapeHTML(base)}</span>
+                  ${dir ? `<span class="git-file-dir">${escapeHTML(dir)}</span>` : ""}
+                </div>
+                <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
+              `;
+              fRow.onclick = async (e) => {
+                e.stopPropagation();
+                await openGitCenter("history", targetHash, { filterFile: f.path, singleFile: true });
+              };
+              filesBox.appendChild(fRow);
+            }
+          }
+          wrap.appendChild(filesBox);
+        }
+
+        cmList.appendChild(wrap);
+      }
     }
-    for (const cm of recent.slice(0, 15)) {
-      const targetHash = cm.fullHash || cm.hash;
-      const isSel = state.gitSelectedHash && (state.gitSelectedHash === cm.fullHash || state.gitSelectedHash === cm.hash);
-      const el = document.createElement("div");
-      el.className = "git-commit-mini" + (isSel ? " selected" : "");
-      el.title = "クリックしてこのコミットで変更されたコード差分を表示";
-      el.innerHTML = `
-        <div style="display:flex;justify-content:space-between;gap:6px;align-items:center">
-          <span class="git-hash-pill">${escapeHTML(cm.hash)}</span>
-          <span style="font-size:10.5px;color:var(--text-dim)">${escapeHTML(cm.date)}</span>
-        </div>
-        <div style="font-weight:500;color:var(--text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHTML(cm.subject)}</div>
-        <div style="font-size:10.5px;color:var(--text-muted)">${escapeHTML(cm.author || "")}</div>
-      `;
-      el.onclick = () => openGitCenter("history", targetHash);
-      cmList.appendChild(el);
+
+    if (prevScroll > 0) {
+      body.scrollTop = prevScroll;
     }
   }
 
   async function showGitDiff(path, staged) {
-    // If user is currently viewing Git Center, jump directly to working-tree rich side-by-side diff filtered to that file!
-    if (getActiveTab()?.kind === "git") {
-      state.gitSubtab = "history";
-      state.gitFilterFile = path;
-      await loadGitHistoryData("__working__");
-      renderGitCenterView();
-      return;
-    }
-    const res = await api(`/api/git/diff?path=${encodeURIComponent(path)}&staged=${staged}`);
-    state.splitOpen = true;
-    state.secondaryMode = "diff";
-    state.secondaryDiffTitle = `Git Diff (${staged ? "ステージ済み" : "未ステージ"}): ${path}`;
-    state.secondaryDiffText = res.diff || "(差分なし)";
-    renderSecondarySplit();
+    const filterKey = staged ? `${path} (ステージ済み)` : path;
+    await openGitCenter("history", "__working__", { filterFile: filterKey, singleFile: false });
+    requestAnimationFrame(() => {
+      const diffPane = $("gitDiffScrollPane");
+      const activeFileRow = document.querySelector(`.git-changed-file-item[data-fpath="${CSS.escape ? CSS.escape(filterKey) : filterKey}"]`);
+      if (activeFileRow && diffPane) {
+        const card = $(activeFileRow.dataset.diffTarget);
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
   }
 
   async function showHistoricalFileSnapshot(commitHash, filePath) {
@@ -3234,13 +3585,17 @@
   }
 
   // ==================== CENTER GIT STUDIO (COMMIT HISTORY, SIDE-BY-SIDE CODE DIFF, BRANCHES, REMOTES, REPO) ====================
-  async function openGitCenter(subtab = "", selectCommitHash = "") {
+  async function openGitCenter(subtab = "", selectCommitHash = "", opts = {}) {
     saveCurrentTabScroll();
     if (subtab) state.gitSubtab = subtab;
     if (selectCommitHash) {
       state.gitSelectedHash = selectCommitHash;
-      state.gitFilterFile = "";
+      state.gitFilterFile = opts.filterFile || "";
+      state.gitSingleFileDiff = Boolean(opts.singleFile);
       state.gitSnapshotPreview = null;
+    } else if (opts.filterFile !== undefined) {
+      state.gitFilterFile = opts.filterFile;
+      state.gitSingleFileDiff = Boolean(opts.singleFile);
     }
 
     let tab = state.tabs.find((t) => t.kind === "git");
@@ -3414,42 +3769,123 @@
     return hunks;
   }
 
-  function renderParsedDiffHTML(patchText, mode = "split") {
+  function fileExtFromPath(p) {
+    const clean = (p || "").replace(/\s*\(ステージ済み\)$/, "").toLowerCase();
+    const dot = clean.lastIndexOf(".");
+    return dot >= 0 ? clean.slice(dot) : ".gleam";
+  }
+
+  // Highlights the exact changed middle span on paired 1-to-1 modified lines (VS Code Diff Editor intra-line diff!)
+  function renderInlineWordDiffPair(oldStr, newStr, ext) {
+    if (oldStr.length > 1200 || newStr.length > 1200 || oldStr === newStr) {
+      return {
+        delHTML: highlightLine(oldStr, ext),
+        addHTML: highlightLine(newStr, ext),
+      };
+    }
+    let prefix = 0;
+    const minLen = Math.min(oldStr.length, newStr.length);
+    while (prefix < minLen && oldStr[prefix] === newStr[prefix]) prefix++;
+
+    let suffix = 0;
+    while (
+      suffix < minLen - prefix &&
+      oldStr[oldStr.length - 1 - suffix] === newStr[newStr.length - 1 - suffix]
+    ) {
+      suffix++;
+    }
+
+    // If lines have almost nothing in common, keep clean syntax highlighting instead of highlighting the entire line twice
+    if (prefix === 0 && suffix === 0) {
+      return {
+        delHTML: highlightLine(oldStr, ext),
+        addHTML: highlightLine(newStr, ext),
+      };
+    }
+
+    const oldMid = oldStr.slice(prefix, oldStr.length - suffix);
+    const newMid = newStr.slice(prefix, newStr.length - suffix);
+    const preEsc = escapeHTML(oldStr.slice(0, prefix));
+    const sufEsc = escapeHTML(suffix > 0 ? oldStr.slice(oldStr.length - suffix) : "");
+
+    return {
+      delHTML: preEsc + (oldMid ? `<span class="git-word-del">${escapeHTML(oldMid)}</span>` : "") + sufEsc,
+      addHTML: preEsc + (newMid ? `<span class="git-word-add">${escapeHTML(newMid)}</span>` : "") + sufEsc,
+    };
+  }
+
+  function renderParsedDiffHTML(patchText, mode = "split", filePath = "") {
     const hunks = parseUnifiedDiffHunks(patchText);
     if (hunks.length === 0) {
       return '<div style="padding:12px 14px;color:var(--text-dim);font-size:12px">(表示できるテキスト行差分はありません — 空ファイルまたはモード変更のみ)</div>';
     }
+    const ext = fileExtFromPath(filePath);
 
     if (mode === "unified") {
       let html = '<div class="git-diff-table-wrap"><table class="git-diff-table"><tbody>';
       for (const hk of hunks) {
-        html += `<tr class="git-diff-hunk"><td colspan="4">${escapeHTML(hk.header)}</td></tr>`;
-        for (const r of hk.rows) {
-          const cls = r.type === "add" ? "git-diff-add" : r.type === "del" ? "git-diff-del" : "";
-          const sign = r.type === "add" ? "+" : r.type === "del" ? "-" : " ";
-          html += `
-            <tr>
-              <td class="git-diff-ln ${cls}">${r.oldLn ?? ""}</td>
-              <td class="git-diff-ln ${cls}">${r.newLn ?? ""}</td>
-              <td class="git-diff-sign ${cls}">${sign}</td>
-              <td class="git-diff-code full ${cls}">${escapeHTML(r.text)}</td>
-            </tr>
-          `;
+        html += `<tr class="git-diff-hunk" data-hunk-row="1"><td colspan="4">${escapeHTML(hk.header)}</td></tr>`;
+        let i = 0;
+        const rows = hk.rows;
+        while (i < rows.length) {
+          if (rows[i].type === "ctx") {
+            const r = rows[i++];
+            html += `
+              <tr>
+                <td class="git-diff-ln">${r.oldLn ?? ""}</td>
+                <td class="git-diff-ln">${r.newLn ?? ""}</td>
+                <td class="git-diff-sign"> </td>
+                <td class="git-diff-code full">${highlightLine(r.text, ext)}</td>
+              </tr>
+            `;
+            continue;
+          }
+          const dels = [];
+          const adds = [];
+          while (i < rows.length && rows[i].type === "del") dels.push(rows[i++]);
+          while (i < rows.length && rows[i].type === "add") adds.push(rows[i++]);
+          const paired = dels.length === adds.length;
+          for (let k = 0; k < dels.length; k++) {
+            const d = dels[k];
+            const codeHTML = paired ? renderInlineWordDiffPair(d.text, adds[k].text, ext).delHTML : highlightLine(d.text, ext);
+            html += `
+              <tr>
+                <td class="git-diff-ln git-diff-del">${d.oldLn}</td>
+                <td class="git-diff-ln git-diff-del"></td>
+                <td class="git-diff-sign git-diff-del">−</td>
+                <td class="git-diff-code full git-diff-del">${codeHTML}</td>
+              </tr>
+            `;
+          }
+          for (let k = 0; k < adds.length; k++) {
+            const a = adds[k];
+            const codeHTML = paired ? renderInlineWordDiffPair(dels[k].text, a.text, ext).addHTML : highlightLine(a.text, ext);
+            html += `
+              <tr>
+                <td class="git-diff-ln git-diff-add"></td>
+                <td class="git-diff-ln git-diff-add">${a.newLn}</td>
+                <td class="git-diff-sign git-diff-add">+</td>
+                <td class="git-diff-code full git-diff-add">${codeHTML}</td>
+              </tr>
+            `;
+          }
         }
       }
       html += "</tbody></table></div>";
       return html;
     }
 
-    // Side-by-Side (Before / After) paired hunk renderer
+    // Side-by-Side (Before / After) paired hunk renderer with Syntax + Intra-line Word Highlighting
     let html = `
       <div class="git-diff-table-wrap">
         <table class="git-diff-table">
           <thead>
             <tr style="background:var(--bg-panel);border-bottom:1px solid var(--border);color:var(--text-muted);font-size:11px">
               <th class="git-diff-ln" style="padding:4px 6px">旧行</th>
+              <th style="width:20px"></th>
               <th style="text-align:left;padding:4px 10px;border-right:1px solid var(--border)">変更前 (Before)</th>
               <th class="git-diff-ln" style="padding:4px 6px">新行</th>
+              <th style="width:20px"></th>
               <th style="text-align:left;padding:4px 10px">変更後 (After)</th>
             </tr>
           </thead>
@@ -3457,22 +3893,23 @@
     `;
 
     for (const hk of hunks) {
-      html += `<tr class="git-diff-hunk"><td colspan="4">${escapeHTML(hk.header)}</td></tr>`;
+      html += `<tr class="git-diff-hunk" data-hunk-row="1"><td colspan="6">${escapeHTML(hk.header)}</td></tr>`;
       let i = 0;
       const rows = hk.rows;
       while (i < rows.length) {
         if (rows[i].type === "ctx") {
-          const r = rows[i];
-          const esc = escapeHTML(r.text);
+          const r = rows[i++];
+          const syn = highlightLine(r.text, ext);
           html += `
             <tr>
               <td class="git-diff-ln">${r.oldLn}</td>
-              <td class="git-diff-code" style="border-right:1px solid var(--border)">${esc}</td>
+              <td class="git-diff-sign"> </td>
+              <td class="git-diff-code" style="border-right:1px solid var(--border)">${syn}</td>
               <td class="git-diff-ln">${r.newLn}</td>
-              <td class="git-diff-code">${esc}</td>
+              <td class="git-diff-sign"> </td>
+              <td class="git-diff-code">${syn}</td>
             </tr>
           `;
-          i++;
           continue;
         }
         const dels = [];
@@ -3483,16 +3920,31 @@
         for (let k = 0; k < maxLen; k++) {
           const d = dels[k];
           const a = adds[k];
+          let leftHTML = "";
+          let rightHTML = "";
+          if (d && a) {
+            const pair = renderInlineWordDiffPair(d.text, a.text, ext);
+            leftHTML = pair.delHTML;
+            rightHTML = pair.addHTML;
+          } else if (d) {
+            leftHTML = highlightLine(d.text, ext);
+          } else if (a) {
+            rightHTML = highlightLine(a.text, ext);
+          }
           const leftLnCls = d ? "git-diff-ln git-diff-del" : "git-diff-ln git-diff-empty";
+          const leftSignCls = d ? "git-diff-sign git-diff-del" : "git-diff-sign git-diff-empty";
           const leftCodeCls = d ? "git-diff-code git-diff-del" : "git-diff-code git-diff-empty";
           const rightLnCls = a ? "git-diff-ln git-diff-add" : "git-diff-ln git-diff-empty";
+          const rightSignCls = a ? "git-diff-sign git-diff-add" : "git-diff-sign git-diff-empty";
           const rightCodeCls = a ? "git-diff-code git-diff-add" : "git-diff-code git-diff-empty";
           html += `
             <tr>
               <td class="${leftLnCls}">${d ? d.oldLn : ""}</td>
-              <td class="${leftCodeCls}" style="border-right:1px solid var(--border)">${d ? escapeHTML(d.text) : ""}</td>
+              <td class="${leftSignCls}">${d ? "−" : ""}</td>
+              <td class="${leftCodeCls}" style="border-right:1px solid var(--border)">${leftHTML}</td>
               <td class="${rightLnCls}">${a ? a.newLn : ""}</td>
-              <td class="${rightCodeCls}">${a ? escapeHTML(a.text) : ""}</td>
+              <td class="${rightSignCls}">${a ? "+" : ""}</td>
+              <td class="${rightCodeCls}">${rightHTML}</td>
             </tr>
           `;
         }
@@ -3506,15 +3958,57 @@
   function renderRefBadgeHTML(refStr) {
     const clean = (refStr || "").trim();
     if (!clean) return "";
-    let cls = "git-ref-tag";
-    if (clean.startsWith("tag:")) cls += " tag";
-    else if (clean.includes("/") && !clean.startsWith("HEAD")) cls += " remote";
-    return `<span class="${cls}">${escapeHTML(clean)}</span>`;
+    if (clean.startsWith("HEAD ->")) {
+      const br = clean.replace(/^HEAD\s*->\s*/, "").trim();
+      return `<span class="git-ref-tag head-ref" title="現在の HEAD ブランチ">◉ ${escapeHTML(br)}</span>`;
+    }
+    if (clean === "HEAD") {
+      return `<span class="git-ref-tag head-ref">◉ HEAD</span>`;
+    }
+    if (clean.startsWith("tag:")) {
+      const tg = clean.replace(/^tag:\s*/, "").trim();
+      return `<span class="git-ref-tag tag" title="タグ">🏷 ${escapeHTML(tg)}</span>`;
+    }
+    if (clean.includes("/")) {
+      return `<span class="git-ref-tag remote" title="リモート追跡ブランチ">🌐 ${escapeHTML(clean)}</span>`;
+    }
+    return `<span class="git-ref-tag" title="ローカルブランチ">🌿 ${escapeHTML(clean)}</span>`;
   }
 
-  function renderGitCenterView() {
+  async function stepGitCommitSelection(delta) {
+    const g = state.git || {};
+    const commits = state.gitLogCommits || g.recentCommits || [];
+    const hasWorking = (g.changes || []).length > 0;
+    const orderedIds = [
+      ...(hasWorking ? ["__working__"] : []),
+      ...commits.map((c) => c.fullHash || c.hash),
+    ];
+    if (orderedIds.length === 0) return;
+
+    let idx = orderedIds.findIndex((id) => id === state.gitSelectedHash || (id !== "__working__" && id.startsWith(state.gitSelectedHash || "__none__")));
+    if (idx < 0) idx = 0;
+    const nextIdx = Math.max(0, Math.min(orderedIds.length - 1, idx + delta));
+    if (nextIdx === idx) return;
+
+    const nextHash = orderedIds[nextIdx];
+    const graphScroll = $("gitGraphScroll");
+    if (graphScroll) state.gitGraphScrollTop = graphScroll.scrollTop;
+    state.gitFilterFile = "";
+    state.gitSnapshotPreview = null;
+    await loadGitHistoryData(nextHash);
+    renderGitCenterView({ scrollActiveIntoView: true });
+  }
+
+  function renderGitCenterView(opts = {}) {
     const container = $("gitCenterView");
     if (!container) return;
+
+    // Preserve graph scroll position before rebuilding DOM
+    const prevGraphScrollEl = $("gitGraphScroll");
+    if (prevGraphScrollEl) {
+      state.gitGraphScrollTop = prevGraphScrollEl.scrollTop;
+    }
+
     renderGitCenterBreadcrumbs();
 
     const g = state.git || {};
@@ -3590,7 +4084,7 @@
 
       <div class="git-subtabs-bar">
         <button class="git-subtab ${state.gitSubtab === "history" ? "active" : ""}" data-gsub="history">
-          📜 変更履歴 &amp; コード変更差分
+          📜 ソース管理グラフ &amp; コード変更差分
         </button>
         <button class="git-subtab ${state.gitSubtab === "branches" ? "active" : ""}" data-gsub="branches">
           🌿 ブランチ管理 (${branchCount})
@@ -3626,7 +4120,7 @@
 
     const bodyEl = $("gitCenterBody");
     if (state.gitSubtab === "history") {
-      renderGitHistorySubtab(bodyEl, g, changeCount);
+      renderGitHistorySubtab(bodyEl, g, changeCount, opts);
     } else if (state.gitSubtab === "branches") {
       renderGitBranchesSubtab(bodyEl, g);
     } else if (state.gitSubtab === "remotes") {
@@ -3636,7 +4130,7 @@
     }
   }
 
-  function renderGitHistorySubtab(bodyEl, g, changeCount) {
+  function renderGitHistorySubtab(bodyEl, g, changeCount, opts = {}) {
     const refOpts = [
       `<option value="--all" ${state.gitLogRef === "--all" ? "selected" : ""}>すべてのブランチ・タグ (--all)</option>`,
       ...(g.branches || []).map((b) => `<option value="${escapeHTML(b)}" ${state.gitLogRef === b ? "selected" : ""}>🌿 ${escapeHTML(b)}</option>`),
@@ -3646,15 +4140,21 @@
 
     const commits = state.gitLogCommits || g.recentCommits || [];
     const detail = state.gitCommitDetail;
+    const isVert = state.gitLayout !== "horizontal";
+    const paneSizeStyle = isVert
+      ? `height:${Math.max(18, Math.min(75, state.gitGraphHeightPct))}%`
+      : `width:${Math.max(280, Math.min(900, state.gitGraphWidthPx))}px`;
 
     bodyEl.innerHTML = `
       <div class="git-history-toolbar">
         <div class="git-form-inline">
-          <label style="color:var(--text-muted)">表示対象:</label>
-          <select id="gitHistRefSelect" class="ide-select">${refOpts}</select>
-          <input type="text" id="gitHistSearchInput" class="ide-input small" style="width:210px" value="${escapeHTML(state.gitLogSearch || "")}" placeholder="コミットメッセージで検索..." />
+          <label style="color:var(--text-muted)">ブランチ:</label>
+          <select id="gitHistRefSelect" class="ide-select" style="width:auto;min-width:165px">${refOpts}</select>
+          <input type="text" id="gitHistSearchInput" class="ide-input small" style="width:190px" value="${escapeHTML(state.gitLogSearch || "")}" placeholder="コミットメッセージ検索..." />
           <button class="fmb-btn" id="btnGitHistSearch">🔍 検索</button>
-          ${state.gitLogSearch ? `<button class="fmb-btn" id="btnGitHistClear">✕ クリア</button>` : ""}
+          ${state.gitLogSearch ? `<button class="fmb-btn" id="btnGitHistClear">✕</button>` : ""}
+          <button class="fmb-btn" id="btnPrevCommitNav" title="1つ新しい履歴へ (↑キー)">▲ 前へ</button>
+          <button class="fmb-btn" id="btnNextCommitNav" title="1つ古い履歴へ (↓キー)">▼ 次へ</button>
           ${changeCount > 0 ? `
             <button class="fmb-btn ${state.gitSelectedHash === "__working__" ? "active" : ""}" id="btnShowWorkingChanges">
               📝 未コミット変更 (${changeCount})
@@ -3662,21 +4162,49 @@
           ` : ""}
         </div>
         <div class="git-form-inline">
-          <span style="color:var(--text-muted)">コード差分表示:</span>
-          <button class="fmb-btn ${state.gitDiffMode === "split" ? "active" : ""}" id="btnDiffModeSplit" title="変更前 (Before) と変更後 (After) を左右に並べて比較">◫ 左右比較 (変更前 / 変更後)</button>
-          <button class="fmb-btn ${state.gitDiffMode === "unified" ? "active" : ""}" id="btnDiffModeUnified" title="1つの列で追加(+)・削除(-)を統合表示">☰ 統合差分 (Unified)</button>
+          <button class="fmb-btn ${state.gitDiffMode === "split" ? "active" : ""}" id="btnDiffModeSplit" title="変更前 (Before) と変更後 (After) を左右に並べて比較">◫ 左右比較</button>
+          <button class="fmb-btn ${state.gitDiffMode === "unified" ? "active" : ""}" id="btnDiffModeUnified" title="1列で追加(+)・削除(-)を統合表示">☰ 統合差分</button>
+          <button class="fmb-btn" id="btnToggleGitLayout" title="グラフとコード差分の配置を 上下分割 ⇄ 左右分割 で切替">
+            ${isVert ? "⊟ 上下分割 (VS Code Graph式)" : "◫ 左右分割"}
+          </button>
         </div>
       </div>
 
-      <div class="git-history-split">
-        <div class="git-commits-timeline" id="gitTimelinePane"></div>
-        <div class="git-commit-detail-pane" id="gitCommitDetailPane"></div>
+      <div class="git-history-workspace ${isVert ? "layout-vertical" : "layout-horizontal"}" id="gitHistoryWorkspace">
+        <!-- PANE 1: VS CODE SOURCE CONTROL GRAPH TABLE (MOUSE-WHEEL SCROLLABLE) -->
+        <div class="git-graph-pane" id="gitGraphPane" style="${paneSizeStyle}">
+          <div class="git-graph-scroll" id="gitGraphScroll">
+            <table class="git-graph-table">
+              <thead>
+                <tr>
+                  <th style="padding-left:10px">グラフ</th>
+                  <th>コミット内容 (ブランチ / タグ / メッセージ)</th>
+                  <th>変更量</th>
+                  <th>作成者</th>
+                  <th>日時</th>
+                  <th>コミットID</th>
+                </tr>
+              </thead>
+              <tbody id="gitGraphTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- DRAGGABLE SPLITTER -->
+        <div class="git-history-resizer" id="gitHistoryResizer" title="ドラッグして変更履歴グラフとコード差分の表示領域を調整"></div>
+
+        <!-- PANE 2: SELECTED COMMIT SUMMARY + CHANGED FILES TREE + DIFF EDITOR (EACH MOUSE-WHEEL SCROLLABLE) -->
+        <div class="git-inspector-workspace">
+          <div class="git-commit-sidebar-pane" id="gitCommitSidebarPane"></div>
+          <div class="git-diff-scroll-pane" id="gitDiffScrollPane"></div>
+        </div>
       </div>
     `;
 
     $("gitHistRefSelect").onchange = async (e) => {
       state.gitLogRef = e.target.value;
       state.gitFilterFile = "";
+      state.gitGraphScrollTop = 0;
       state.gitSnapshotPreview = null;
       await loadGitHistoryData("");
       renderGitCenterView();
@@ -3684,6 +4212,7 @@
     const triggerSearch = async () => {
       state.gitLogSearch = $("gitHistSearchInput").value.trim();
       state.gitFilterFile = "";
+      state.gitGraphScrollTop = 0;
       await loadGitHistoryData("");
       renderGitCenterView();
     };
@@ -3695,17 +4224,21 @@
     if (btnClear) {
       btnClear.onclick = async () => {
         state.gitLogSearch = "";
+        state.gitGraphScrollTop = 0;
         await loadGitHistoryData("");
         renderGitCenterView();
       };
     }
+    $("btnPrevCommitNav").onclick = () => stepGitCommitSelection(-1);
+    $("btnNextCommitNav").onclick = () => stepGitCommitSelection(1);
+
     const btnWorking = $("btnShowWorkingChanges");
     if (btnWorking) {
       btnWorking.onclick = async () => {
         state.gitFilterFile = "";
         state.gitSnapshotPreview = null;
         await loadGitHistoryData("__working__");
-        renderGitCenterView();
+        renderGitCenterView({ scrollActiveIntoView: true });
       };
     }
     $("btnDiffModeSplit").onclick = () => {
@@ -3716,138 +4249,256 @@
       state.gitDiffMode = "unified";
       renderGitCenterView();
     };
+    $("btnToggleGitLayout").onclick = () => {
+      state.gitLayout = state.gitLayout === "horizontal" ? "vertical" : "horizontal";
+      localStorage.setItem("gleam_ide_git_layout", state.gitLayout);
+      renderGitCenterView();
+    };
 
-    // Render Left Commit Timeline
-    const tlPane = $("gitTimelinePane");
-    if (changeCount > 0) {
-      const wkItem = document.createElement("div");
-      wkItem.className = "git-tl-item" + (state.gitSelectedHash === "__working__" ? " active" : "");
-      wkItem.innerHTML = `
-        <div class="git-tl-rail">
-          <div class="git-tl-dot" style="background:var(--warn-amber);box-shadow:0 0 0 1px var(--warn-amber)"></div>
-          <div class="git-tl-line"></div>
-        </div>
-        <div class="git-tl-content">
-          <div class="git-tl-subject">📝 現在の未コミット変更 (${changeCount} 件)</div>
-          <div class="git-tl-meta">
-            <span class="git-hash-pill" style="color:var(--warn-amber)">WORKING</span>
-            <span>ステージ済み + 未ステージ差分</span>
-          </div>
-        </div>
-      `;
-      wkItem.onclick = async () => {
-        state.gitFilterFile = "";
-        state.gitSnapshotPreview = null;
-        await loadGitHistoryData("__working__");
-        renderGitCenterView();
+    // Wire draggable splitter between Commit Graph Pane and Diff Workspace
+    const resizer = $("gitHistoryResizer");
+    const wsBox = $("gitHistoryWorkspace");
+    const graphPane = $("gitGraphPane");
+    resizer.onmousedown = (e) => {
+      e.preventDefault();
+      resizer.classList.add("dragging");
+      document.body.classList.add(isVert ? "is-resizing-row" : "is-resizing-col");
+      const onMove = (ev) => {
+        const rect = wsBox.getBoundingClientRect();
+        if (isVert) {
+          const pct = Math.max(18, Math.min(76, ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+          state.gitGraphHeightPct = Math.round(pct * 10) / 10;
+          graphPane.style.height = state.gitGraphHeightPct + "%";
+          localStorage.setItem("gleam_ide_git_graph_h", String(state.gitGraphHeightPct));
+        } else {
+          const px = Math.max(280, Math.min(Math.floor(rect.width * 0.68), ev.clientX - rect.left));
+          state.gitGraphWidthPx = Math.round(px);
+          graphPane.style.width = state.gitGraphWidthPx + "px";
+          localStorage.setItem("gleam_ide_git_graph_w", String(state.gitGraphWidthPx));
+        }
       };
-      tlPane.appendChild(wkItem);
+      const onUp = () => {
+        resizer.classList.remove("dragging");
+        document.body.classList.remove("is-resizing-row", "is-resizing-col");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    };
+
+    // Render Multi-Lane Color SVG Git Graph Rows
+    const tbody = $("gitGraphTbody");
+    const graphNodes = computeCommitGraphLanes(commits, changeCount > 0, g.repo?.headFullHash || "");
+
+    if (graphNodes.length === 0) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="6" style="padding:20px 16px;color:var(--text-muted)">
+            ${state.gitLogSearch
+              ? `「${escapeHTML(state.gitLogSearch)}」に一致するコミット履歴はありません。`
+              : "まだコミット履歴がありません。左サイドバーから最初のコミットを作成してください。"}
+          </td>
+        </tr>
+      `;
     }
 
-    if (commits.length === 0) {
-      const emptyEl = document.createElement("div");
-      emptyEl.style.padding = "18px 14px";
-      emptyEl.style.color = "var(--text-muted)";
-      emptyEl.style.fontSize = "12px";
-      emptyEl.textContent = state.gitLogSearch
-        ? `「${state.gitLogSearch}」に一致するコミット履歴はありません。`
-        : "まだコミット履歴がありません。左のソース管理パネルから最初のコミットを作成してください。";
-      tlPane.appendChild(emptyEl);
-    }
+    for (const node of graphNodes) {
+      const tr = document.createElement("tr");
+      if (node.isWorking) {
+        const isSel = state.gitSelectedHash === "__working__";
+        tr.className = "git-graph-row" + (isSel ? " active" : "");
+        tr.innerHTML = `
+          <td class="col-graph">${renderCommitGraphRowSVG(node, 30, 14)}</td>
+          <td class="col-desc">
+            <div class="git-desc-inner">
+              <span class="git-ref-tag" style="background:rgba(245,176,65,0.2);border-color:rgba(245,176,65,0.5);color:var(--warn-amber)">● 未コミット</span>
+              <span class="git-desc-subject">作業ツリーおよびステージ済みの未コミット変更 (${changeCount} ファイル)</span>
+            </div>
+          </td>
+          <td><span class="sfv-pill dirty">${changeCount} files</span></td>
+          <td><span class="git-author-cell">Working Tree</span></td>
+          <td style="color:var(--warn-amber);font-size:11.5px">現在編集中の変更</td>
+          <td><span class="git-hash-pill" style="color:var(--warn-amber)">WORKING</span></td>
+        `;
+        tr.onclick = async () => {
+          state.gitGraphScrollTop = $("gitGraphScroll").scrollTop;
+          state.gitFilterFile = "";
+          state.gitSnapshotPreview = null;
+          await loadGitHistoryData("__working__");
+          renderGitCenterView();
+        };
+        tbody.appendChild(tr);
+        continue;
+      }
 
-    commits.forEach((cm, idx) => {
+      const cm = node.commit;
       const full = cm.fullHash || cm.hash;
       const isSelected = state.gitSelectedHash === full || state.gitSelectedHash === cm.hash;
-      const item = document.createElement("div");
-      item.className = "git-tl-item" + (isSelected ? " active" : "");
+      tr.className = "git-graph-row" + (isSelected ? " active" : "");
+
       const refBadges = (cm.refs || []).map(renderRefBadgeHTML).join("");
-      item.innerHTML = `
-        <div class="git-tl-rail">
-          <div class="git-tl-dot"></div>
-          ${idx < commits.length - 1 ? '<div class="git-tl-line"></div>' : ""}
-        </div>
-        <div class="git-tl-content">
-          <div class="git-tl-subject">${escapeHTML(cm.subject || "(no message)")}</div>
-          ${refBadges ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${refBadges}</div>` : ""}
-          <div class="git-tl-meta">
-            <span class="git-hash-pill">${escapeHTML(cm.hash)}</span>
-            <span>👤 ${escapeHTML(cm.author || "")}</span>
-            <span>🕒 ${escapeHTML(cm.date || "")}</span>
+      const av = authorInitialsAndColor(cm.author);
+      const statHTML = renderMiniStatBarsHTML(cm.additions || 0, cm.deletions || 0) ||
+        (cm.filesChanged ? `<span style="color:var(--text-dim);font-size:11px">${cm.filesChanged} files</span>` : '<span style="color:var(--text-dim);font-size:11px">—</span>');
+      const dateLabel = cm.shortDate
+        ? `${escapeHTML(cm.shortDate)} <span style="color:var(--text-dim)">(${escapeHTML(cm.date || "")})</span>`
+        : escapeHTML(cm.date || "");
+
+      tr.innerHTML = `
+        <td class="col-graph">${renderCommitGraphRowSVG(node, 30, 14)}</td>
+        <td class="col-desc" title="${escapeHTML(cm.subject || "")}">
+          <div class="git-desc-inner">
+            ${refBadges}
+            <span class="git-desc-subject">${escapeHTML(cm.subject || "(no message)")}</span>
           </div>
-        </div>
+        </td>
+        <td>${statHTML}</td>
+        <td>
+          <span class="git-author-cell">
+            <span class="git-avatar-dot" style="background:${av.bg}">${escapeHTML(av.initials)}</span>
+            <span>${escapeHTML(cm.author || "")}</span>
+          </span>
+        </td>
+        <td style="font-size:11.5px;color:var(--text-muted)">${dateLabel}</td>
+        <td><span class="git-hash-pill">${escapeHTML(cm.hash)}</span></td>
       `;
-      item.onclick = async () => {
+      tr.onclick = async () => {
+        state.gitGraphScrollTop = $("gitGraphScroll").scrollTop;
         state.gitFilterFile = "";
         state.gitSnapshotPreview = null;
         await loadGitHistoryData(full);
         renderGitCenterView();
       };
-      tlPane.appendChild(item);
-    });
+      tbody.appendChild(tr);
+    }
 
-    // Render Right Selected Commit Detail & Per-File Code Diffs
-    const detailPane = $("gitCommitDetailPane");
+    // Restore scrollTop on #gitGraphScroll (or scroll active row into view when stepping with ↑/↓)
+    const graphScrollEl = $("gitGraphScroll");
+    if (graphScrollEl) {
+      graphScrollEl.scrollTop = state.gitGraphScrollTop || 0;
+      graphScrollEl.addEventListener("scroll", () => {
+        state.gitGraphScrollTop = graphScrollEl.scrollTop;
+      }, { passive: true });
+      if (opts.scrollActiveIntoView) {
+        const activeRow = tbody.querySelector(".git-graph-row.active");
+        if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    // Render Bottom/Right Commit Sidebar (Summary + Changed Files Tree) & Diff Scroll Pane
+    const sidePane = $("gitCommitSidebarPane");
+    const diffPane = $("gitDiffScrollPane");
+
     if (!detail) {
-      detailPane.innerHTML = `
+      sidePane.innerHTML = `
         <div class="git-commit-meta-card">
-          <div style="color:var(--text-muted);font-size:12.5px">左側のタイムラインからコミットを選択すると、そのコミットで変更されたファイル一覧と具体的なコード変更差分が表示されます。</div>
+          <div style="color:var(--text-muted);font-size:12px;line-height:1.5">変更履歴グラフからコミットをクリック（またはマウスホイールでスクロールして選択）すると、変更ファイル一覧が表示されます。</div>
+        </div>
+      `;
+      diffPane.innerHTML = `
+        <div class="git-mgmt-card">
+          <div style="color:var(--text-muted);font-size:12.5px">コミットを選択すると、ここに具体的なコード変更差分（変更前 Before / 変更後 After）が表示されます。</div>
         </div>
       `;
       return;
     }
 
     const files = detail.files || [];
-    const shownFiles = state.gitFilterFile
+    const shownFiles = state.gitSingleFileDiff && state.gitFilterFile
       ? files.filter((f) => (f.rawPath || f.path) === state.gitFilterFile || f.path === state.gitFilterFile)
       : files;
 
+    const av = authorInitialsAndColor(detail.author);
     const parentPills = (detail.parents || [])
-      .map((p) => `<button class="fmb-btn git-parent-jump" data-parent="${escapeHTML(p)}" title="親コミットの差分へ移動">親: ${escapeHTML(p.slice(0, 8))}</button>`)
+      .map((p) => `<button class="fmb-btn git-parent-jump" data-parent="${escapeHTML(p)}" title="親コミットの履歴へジャンプ">親: ${escapeHTML(p.slice(0, 7))}</button>`)
       .join("");
     const refBadges = (detail.refs || []).map(renderRefBadgeHTML).join("");
 
-    let rightHTML = `
+    // Left Sub-Pane: Commit Metadata + VS Code Changed Files Tree
+    sidePane.innerHTML = `
       <div class="git-commit-meta-card">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
-          <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1">
-            <div style="font-size:15px;font-weight:700;color:var(--text-main);line-height:1.4">${escapeHTML(detail.subject || "(no subject)")}</div>
-            ${refBadges ? `<div style="display:flex;flex-wrap:wrap;gap:5px">${refBadges}</div>` : ""}
-          </div>
-          ${!detail.isWorkingTree ? `
-            <div class="git-form-inline">
-              <button class="fmb-btn" id="btnCopyCommitSha" title="40文字の完全コミットハッシュをコピー">📋 SHA: ${escapeHTML((detail.fullHash || detail.hash || "").slice(0, 10))}</button>
-              <button class="fmb-btn" id="btnBranchFromCommit" title="このコミットを起点にして新しいブランチを作成">🌿 ブランチ作成</button>
-              <button class="fmb-btn" id="btnTagCommit" title="このコミットにタグを付与">🏷 タグ追加</button>
-              <button class="fmb-btn" id="btnRevertCommit" title="このコミットの変更を打ち消す新しいコミットを作成 (git revert)">↩ Revert</button>
-            </div>
-          ` : `
-            <div class="git-form-inline">
-              <button class="fmb-btn primary" id="btnFocusCommitSidebar">✓ 左サイドバーでコミットする</button>
-            </div>
-          `}
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+          <span class="git-hash-pill">${escapeHTML(detail.isWorkingTree ? "WORKING TREE" : (detail.hash || ""))}</span>
+          ${renderMiniStatBarsHTML(detail.totalAdditions || 0, detail.totalDeletions || 0)}
         </div>
-
-        ${detail.body ? `<pre style="margin:2px 0 0;padding:8px 10px;background:var(--bg-panel);border:1px solid var(--border);border-radius:5px;font-family:var(--editor-font);font-size:12px;white-space:pre-wrap;color:var(--text-muted)">${escapeHTML(detail.body)}</pre>` : ""}
-
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--text-muted);padding-top:4px;border-top:1px solid var(--border)">
-          <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px">
-            <span>👤 <strong>${escapeHTML(detail.author || "")}</strong>${detail.email ? ` &lt;${escapeHTML(detail.email)}&gt;` : ""}</span>
-            <span>🕒 ${escapeHTML(detail.iso || detail.date || "")}</span>
-            ${parentPills}
+        <div style="font-size:13.5px;font-weight:700;color:var(--text-main);line-height:1.4;word-break:break-word">${escapeHTML(detail.subject || "(no subject)")}</div>
+        ${refBadges ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${refBadges}</div>` : ""}
+        ${detail.body ? `<pre style="margin:2px 0;padding:6px 8px;background:var(--bg-panel);border:1px solid var(--border);border-radius:4px;font-family:var(--editor-font);font-size:11.5px;white-space:pre-wrap;color:var(--text-muted);max-height:110px;overflow-y:auto">${escapeHTML(detail.body)}</pre>` : ""}
+        <div style="display:flex;align-items:center;gap:7px;font-size:11.5px;color:var(--text-muted)">
+          <span class="git-avatar-dot" style="background:${av.bg}">${escapeHTML(av.initials)}</span>
+          <div style="min-width:0;overflow:hidden;text-overflow:ellipsis">
+            <strong style="color:var(--text-main)">${escapeHTML(detail.author || "")}</strong>
+            <div style="font-size:10.5px;color:var(--text-dim)">${escapeHTML(detail.iso || detail.date || "")}</div>
           </div>
-          <div style="display:flex;align-items:center;gap:10px">
-            <span>変更ファイル: <strong>${files.length}</strong></span>
-            <span class="git-stat-add">+${detail.totalAdditions || 0} 追加</span>
-            <span class="git-stat-del">-${detail.totalDeletions || 0} 削除</span>
+        </div>
+        ${parentPills ? `<div class="git-form-inline">${parentPills}</div>` : ""}
+        ${!detail.isWorkingTree ? `
+          <div class="git-form-inline" style="padding-top:4px;border-top:1px solid var(--border)">
+            <button class="fmb-btn" id="btnCopyCommitSha" title="40文字フルコミットハッシュをコピー">📋 SHA</button>
+            <button class="fmb-btn" id="btnBranchFromCommit" title="このコミットから新規ブランチ作成">🌿 分岐</button>
+            <button class="fmb-btn" id="btnTagCommit" title="このコミットにタグ追加">🏷 タグ</button>
+            <button class="fmb-btn" id="btnRevertCommit" title="このコミットを打ち消す (git revert)">↩ Revert</button>
           </div>
+        ` : `
+          <div class="git-form-inline" style="padding-top:4px;border-top:1px solid var(--border)">
+            <button class="fmb-btn primary" id="btnFocusCommitSidebar" style="width:100%;justify-content:center">✓ 左サイドバーでコミットする</button>
+          </div>
+        `}
+      </div>
+
+      <div class="git-files-hdr">
+        <span>変更されたファイル (${files.length})</span>
+        <button class="mini-btn" id="btnToggleSingleFileMode" title="全ファイル連続スクロール表示 ⇄ 選択した1ファイルのみ表示 を切替">
+          ${state.gitSingleFileDiff && state.gitFilterFile ? "📑 全件表示に戻す" : "連続表示中"}
+        </button>
+      </div>
+      <div id="gitChangedFilesTree">
+        ${files.length === 0
+          ? `<div style="padding:12px;color:var(--text-dim);font-size:12px">(このコミットでのファイル変更はありません)</div>`
+          : files.map((f, idx) => {
+              const stKey = (f.status || "M")[0];
+              const realPath = f.rawPath || f.path;
+              const { base, dir } = splitPathBaseAndDir(f.path);
+              const isSelectedFile = state.gitFilterFile === f.path || state.gitFilterFile === realPath;
+              return `
+                <div class="git-changed-file-item ${isSelectedFile ? "active" : ""}" data-diff-target="gitDiffCard_${idx}" data-fpath="${escapeHTML(f.path)}" title="${escapeHTML(f.oldPath ? `${f.oldPath} → ${f.path}` : f.path)}">
+                  <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1">
+                    <span>${fileIcon(base, false, false)}</span>
+                    <div style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                      <span class="git-file-base">${escapeHTML(base)}</span>
+                      ${dir ? ` <span class="git-file-dir">${escapeHTML(dir)}</span>` : ""}
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:5px;flex-shrink:0">
+                    ${f.binary ? `<span class="sfv-pill">Bin</span>` : `<span class="git-stat-add" style="font-size:11px">+${f.additions || 0}</span><span class="git-stat-del" style="font-size:11px">-${f.deletions || 0}</span>`}
+                    <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+      </div>
+    `;
+
+    // Right Sub-Pane: Scrollable Per-File Code Diff Cards + Hunk Navigation Bar
+    let diffHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;flex-shrink:0">
+        <div style="font-size:12px;color:var(--text-muted)">
+          ${state.gitSingleFileDiff && state.gitFilterFile
+            ? `🎯 選択ファイル表示中: <strong style="color:var(--text-main);font-family:var(--editor-font)">${escapeHTML(state.gitFilterFile)}</strong>`
+            : `📑 全 <strong>${shownFiles.length}</strong> ファイルのコード変更差分（マウスホイールで上下にスクロールして確認できます）`}
+        </div>
+        <div class="git-form-inline">
+          <button class="fmb-btn" id="btnPrevDiffHunk" title="前の変更ブロック (@@) へスクロール">▲ 前の変更箇所</button>
+          <button class="fmb-btn" id="btnNextDiffHunk" title="次の変更ブロック (@@) へスクロール">▼ 次の変更箇所</button>
+          <button class="fmb-btn" id="btnDiffScrollTop" title="差分ビューの先頭へ戻る">↑ 先頭へ</button>
         </div>
       </div>
     `;
 
-    // Optional historical full-file snapshot viewer card
     if (state.gitSnapshotPreview && !detail.isWorkingTree) {
       const snap = state.gitSnapshotPreview;
-      rightHTML += `
+      diffHTML += `
         <div class="git-diff-file-card" id="gitSnapshotCard" style="border-color:var(--accent)">
           <div class="git-diff-file-hdr">
             <div style="display:flex;align-items:center;gap:8px">
@@ -3860,69 +4511,68 @@
               <button class="fmb-btn" id="btnCloseSnapshotCard">✕ 閉じる</button>
             </div>
           </div>
-          <pre style="margin:0;padding:12px 14px;max-height:340px;overflow:auto;background:var(--bg-editor);font-family:var(--editor-font);font-size:12px;line-height:1.55">${escapeHTML(snap.content)}</pre>
+          <pre style="margin:0;padding:12px 14px;max-height:360px;overflow:auto;background:var(--bg-editor);font-family:var(--editor-font);font-size:12.5px;line-height:1.55">${highlightLineBlock(snap.content, fileExtFromPath(snap.path))}</pre>
         </div>
       `;
     }
 
-    // Changed Files summary card
-    rightHTML += `
-      <div class="git-changed-files-box">
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg-panel);border-bottom:1px solid var(--border);font-size:12px;font-weight:600">
-          <span>📁 この${detail.isWorkingTree ? "作業ツリー" : "コミット"}で変更されたファイル (${files.length})</span>
-          ${state.gitFilterFile ? `<button class="fmb-btn" id="btnClearFileFilter">すべてのファイル差分を表示 (${files.length})</button>` : `<span style="font-weight:400;color:var(--text-dim)">ファイルをクリックすると該当コード差分へジャンプ</span>`}
-        </div>
-        ${files.length === 0 ? `<div style="padding:12px;color:var(--text-dim);font-size:12px">(ファイル変更なし)</div>` : files.map((f, idx) => {
-          const stKey = (f.status || "M")[0];
-          const labelPath = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
-          const realPath = f.rawPath || f.path;
-          const isFiltered = state.gitFilterFile === f.path;
-          return `
-            <div class="git-changed-file-item ${isFiltered ? "active" : ""}" data-diff-target="gitDiffCard_${idx}" data-filter-path="${escapeHTML(f.path)}">
-              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
-                <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
-                <span style="font-family:var(--editor-font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHTML(labelPath)}</span>
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
-                ${f.binary ? `<span class="sfv-pill">Binary</span>` : `<span class="git-stat-add">+${f.additions || 0}</span><span class="git-stat-del">-${f.deletions || 0}</span>`}
-                ${!detail.isWorkingTree && f.status !== "D" ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}" title="このコミット時点のソースコード全文を表示">🕒 当時のコード</button>` : ""}
-                ${f.status !== "D" ? `<button class="fmb-btn git-btn-open-cur" data-fpath="${escapeHTML(realPath)}" title="現在のワークスペース上のファイルをエディタで開く">📄 開く</button>` : ""}
-              </div>
-            </div>
-          `;
-        }).join("")}
-      </div>
-    `;
-
-    // Per-File Code Diff Cards
     shownFiles.forEach((f, idx) => {
       const origIdx = files.indexOf(f);
       const stKey = (f.status || "M")[0];
       const realPath = f.rawPath || f.path;
       const labelPath = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
-      rightHTML += `
+      diffHTML += `
         <div class="git-diff-file-card" id="gitDiffCard_${origIdx >= 0 ? origIdx : idx}">
           <div class="git-diff-file-hdr">
             <div style="display:flex;align-items:center;gap:8px;min-width:0">
               <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
+              <span>${fileIcon(realPath, false, false)}</span>
               <strong style="font-family:var(--editor-font);word-break:break-all">${escapeHTML(labelPath)}</strong>
-              ${f.binary ? `<span class="sfv-pill">バイナリファイル</span>` : `<span class="git-stat-add">+${f.additions || 0}</span><span class="git-stat-del">-${f.deletions || 0}</span>`}
+              ${f.binary ? `<span class="sfv-pill">バイナリファイル</span>` : renderMiniStatBarsHTML(f.additions || 0, f.deletions || 0)}
             </div>
             <div class="git-form-inline">
-              ${!detail.isWorkingTree && f.status !== "D" ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}">🕒 コミット時点の全文</button>` : ""}
+              ${files.length > 1 ? `<button class="fmb-btn git-btn-focus-one" data-fpath="${escapeHTML(f.path)}">${state.gitSingleFileDiff && state.gitFilterFile === f.path ? "📑 全ファイル表示" : "🎯 このファイルのみ"}</button>` : ""}
+              ${!detail.isWorkingTree && f.status !== "D" ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}">🕒 当時の全文</button>` : ""}
               ${f.status !== "D" ? `<button class="fmb-btn git-btn-open-cur" data-fpath="${escapeHTML(realPath)}">📄 エディタで開く</button>` : ""}
             </div>
           </div>
           ${f.binary
             ? `<div style="padding:14px;color:var(--text-muted);font-size:12px">バイナリファイルのため行単位テキスト差分は省略されています（エディタの Hex ビューでバイナリ参照可能）。</div>`
-            : renderParsedDiffHTML(f.patch, state.gitDiffMode)}
+            : renderParsedDiffHTML(f.patch, state.gitDiffMode, realPath)}
         </div>
       `;
     });
 
-    detailPane.innerHTML = rightHTML;
+    diffPane.innerHTML = diffHTML;
 
-    // Bind Commit Detail Actions
+    // Hunk jump navigation inside #gitDiffScrollPane
+    const jumpDiffHunk = (dir) => {
+      const hunkRows = Array.from(diffPane.querySelectorAll("[data-hunk-row]"));
+      if (hunkRows.length === 0) return;
+      const paneRect = diffPane.getBoundingClientRect();
+      const curTop = diffPane.scrollTop;
+      const offsets = hunkRows.map((el) => {
+        const r = el.getBoundingClientRect();
+        return curTop + (r.top - paneRect.top) - 44;
+      });
+      let target = offsets[0];
+      if (dir > 0) {
+        target = offsets.find((y) => y > curTop + 12) ?? offsets[0];
+      } else {
+        for (let i = offsets.length - 1; i >= 0; i--) {
+          if (offsets[i] < curTop - 12) {
+            target = offsets[i];
+            break;
+          }
+        }
+      }
+      diffPane.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+    };
+    $("btnPrevDiffHunk").onclick = () => jumpDiffHunk(-1);
+    $("btnNextDiffHunk").onclick = () => jumpDiffHunk(1);
+    $("btnDiffScrollTop").onclick = () => diffPane.scrollTo({ top: 0, behavior: "smooth" });
+
+    // Bind Commit Actions
     const btnCopySha = $("btnCopyCommitSha");
     if (btnCopySha) {
       btnCopySha.onclick = () => {
@@ -3991,22 +4641,50 @@
       };
     }
 
-    detailPane.querySelectorAll(".git-parent-jump").forEach((btn) => {
+    sidePane.querySelectorAll(".git-parent-jump").forEach((btn) => {
       btn.onclick = async () => {
         state.gitFilterFile = "";
         state.gitSnapshotPreview = null;
         await loadGitHistoryData(btn.dataset.parent);
-        renderGitCenterView();
+        renderGitCenterView({ scrollActiveIntoView: true });
       };
     });
 
-    const btnClearFilter = $("btnClearFileFilter");
-    if (btnClearFilter) {
-      btnClearFilter.onclick = () => {
-        state.gitFilterFile = "";
+    $("btnToggleSingleFileMode").onclick = () => {
+      state.gitSingleFileDiff = false;
+      state.gitFilterFile = "";
+      renderGitCenterView();
+    };
+
+    // Clicking a file in Changed Files Tree highlights it and smoothly scrolls to its diff card!
+    sidePane.querySelectorAll(".git-changed-file-item").forEach((row) => {
+      row.onclick = () => {
+        const fpath = row.dataset.fpath;
+        state.gitFilterFile = fpath;
+        if (state.gitSingleFileDiff) {
+          renderGitCenterView();
+          return;
+        }
+        sidePane.querySelectorAll(".git-changed-file-item").forEach((r) => r.classList.toggle("active", r === row));
+        const card = $(row.dataset.diffTarget);
+        if (card) {
+          card.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      };
+    });
+
+    diffPane.querySelectorAll(".git-btn-focus-one").forEach((btn) => {
+      btn.onclick = () => {
+        if (state.gitSingleFileDiff && state.gitFilterFile === btn.dataset.fpath) {
+          state.gitSingleFileDiff = false;
+          state.gitFilterFile = "";
+        } else {
+          state.gitSingleFileDiff = true;
+          state.gitFilterFile = btn.dataset.fpath;
+        }
         renderGitCenterView();
       };
-    }
+    });
 
     const btnCopySnap = $("btnCopySnapshotCode");
     if (btnCopySnap) {
@@ -4029,29 +4707,27 @@
       };
     }
 
-    detailPane.querySelectorAll(".git-changed-file-item").forEach((row) => {
-      row.onclick = (e) => {
-        if (e.target.closest("button")) return;
-        const card = $(row.dataset.diffTarget);
-        if (card) {
-          card.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-      };
-    });
-
-    detailPane.querySelectorAll(".git-btn-file-at").forEach((btn) => {
+    diffPane.querySelectorAll(".git-btn-file-at").forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
         showHistoricalFileSnapshot(detail.fullHash || detail.hash, btn.dataset.fpath);
       };
     });
 
-    detailPane.querySelectorAll(".git-btn-open-cur").forEach((btn) => {
+    diffPane.querySelectorAll(".git-btn-open-cur").forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
         openFile(btn.dataset.fpath);
       };
     });
+  }
+
+  function highlightLineBlock(content, ext) {
+    return (content || "")
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((ln) => highlightLine(ln, ext))
+      .join("\n");
   }
 
   function renderGitBranchesSubtab(bodyEl, g) {
@@ -7366,6 +8042,46 @@
     const btnOpenGitCenter = $("btnOpenGitCenter");
     if (btnOpenGitCenter) btnOpenGitCenter.onclick = () => openGitCenter("history");
 
+    // Ensure Shift+Wheel scrolls wide diff tables horizontally while vertical Wheel always scrolls Git panes smoothly
+    const routeGitWheel = (e) => {
+      let dy = e.deltaY;
+      let dx = e.deltaX;
+      if (e.deltaMode === 1) {
+        dy *= 24;
+        dx *= 24;
+      } else if (e.deltaMode === 2) {
+        dy *= 320;
+        dx *= 320;
+      }
+
+      if (e.shiftKey && dy !== 0 && dx === 0) {
+        const horizWrap = e.target.closest(".git-diff-table-wrap, .git-graph-scroll");
+        if (horizWrap && horizWrap.scrollWidth > horizWrap.clientWidth) {
+          e.preventDefault();
+          horizWrap.scrollLeft += dy;
+          return;
+        }
+      }
+
+      // If vertical wheel fires over a non-scrollable element or table wrapper inside Git views,
+      // guarantee smooth vertical scrolling on the enclosing vertical scroll pane
+      if (Math.abs(dy) > Math.abs(dx)) {
+        const innerPre = e.target.closest("pre");
+        if (innerPre && innerPre.scrollHeight > innerPre.clientHeight) {
+          return; // Let native scrollable <pre> handle its own vertical scroll
+        }
+        const scrollTarget = e.target.closest(
+          "#gitGraphScroll, #gitCommitSidebarPane, #gitDiffScrollPane, .git-mgmt-page, #gitPanelBody"
+        );
+        if (scrollTarget && scrollTarget.scrollHeight > scrollTarget.clientHeight) {
+          e.preventDefault();
+          scrollTarget.scrollTop += dy;
+        }
+      }
+    };
+    $("gitCenterView")?.addEventListener("wheel", routeGitWheel, { passive: false });
+    $("gitPanelBody")?.addEventListener("wheel", routeGitWheel, { passive: false });
+
     // Debugger Controls
     $("btnDbgStart").onclick = () => startDebugging();
     $("btnDbgContinue").onclick = () => debugStep("continue");
@@ -7636,6 +8352,18 @@
       } else if (e.altKey && (e.key === "t" || e.key === "T")) {
         e.preventDefault();
         switchTargetMode(state.config.target === "javascript" ? "erlang" : "javascript");
+      } else if (
+        !ctrl && !e.altKey && !e.shiftKey &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        getActiveTab()?.kind === "git" &&
+        state.gitSubtab === "history" &&
+        $("paletteOverlay").classList.contains("hidden") &&
+        $("quickInputModal").classList.contains("hidden") &&
+        $("quickConfirmModal").classList.contains("hidden") &&
+        !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "")
+      ) {
+        e.preventDefault();
+        stepGitCommitSelection(e.key === "ArrowUp" ? -1 : 1);
       }
     });
   }

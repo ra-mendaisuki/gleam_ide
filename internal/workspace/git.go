@@ -23,15 +23,19 @@ type GitChange struct {
 
 // GitCommit represents an entry in git commit history.
 type GitCommit struct {
-	Hash      string   `json:"hash"`
-	FullHash  string   `json:"fullHash"`
-	Parents   []string `json:"parents,omitempty"`
-	Author    string   `json:"author"`
-	Email     string   `json:"email,omitempty"`
-	Date      string   `json:"date"`
-	ISO       string   `json:"iso,omitempty"`
-	Subject   string   `json:"subject"`
-	Refs      []string `json:"refs,omitempty"`
+	Hash         string   `json:"hash"`
+	FullHash     string   `json:"fullHash"`
+	Parents      []string `json:"parents,omitempty"`
+	Author       string   `json:"author"`
+	Email        string   `json:"email,omitempty"`
+	Date         string   `json:"date"`
+	ShortDate    string   `json:"shortDate,omitempty"`
+	ISO          string   `json:"iso,omitempty"`
+	Subject      string   `json:"subject"`
+	Refs         []string `json:"refs,omitempty"`
+	FilesChanged int      `json:"filesChanged"`
+	Additions    int      `json:"additions"`
+	Deletions    int      `json:"deletions"`
 }
 
 // GitBranchInfo represents a local or remote Git branch.
@@ -374,8 +378,8 @@ func (m *Manager) GetGitStatus() GitStatus {
 		}
 	}
 
-	// Recent Commit History (up to 30 for sidebar quick timeline)
-	if commits, err := m.GitLog("", "", 30); err == nil && commits != nil {
+	// Recent Commit History (up to 80 across branches for VS Code-style Source Control Graph)
+	if commits, err := m.GitLog("--all", "", 80); err == nil && commits != nil {
 		st.RecentCommits = commits
 	}
 
@@ -481,17 +485,49 @@ func (m *Manager) listTagsInternal() []GitTagInfo {
 	return out
 }
 
+// parseGitShortStat extracts (filesChanged, additions, deletions) from a `git log --shortstat` summary line.
+func parseGitShortStat(line string) (files, add, del int, ok bool) {
+	s := strings.TrimSpace(line)
+	if !strings.Contains(s, "file") || !strings.Contains(s, "changed") {
+		return 0, 0, 0, false
+	}
+	for _, seg := range strings.Split(s, ",") {
+		seg = strings.TrimSpace(seg)
+		fields := strings.Fields(seg)
+		if len(fields) < 2 {
+			continue
+		}
+		n, err := strconv.Atoi(fields[0])
+		if err != nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(fields[1], "file"):
+			files = n
+			ok = true
+		case strings.HasPrefix(fields[1], "insertion"):
+			add = n
+			ok = true
+		case strings.HasPrefix(fields[1], "deletion"):
+			del = n
+			ok = true
+		}
+	}
+	return files, add, del, ok
+}
+
 // GitLog retrieves commit history entries filtered by branch/ref ("--all" or branch name) and optional search query.
 func (m *Manager) GitLog(ref, search string, limit int) ([]GitCommit, error) {
 	if limit <= 0 {
-		limit = 50
+		limit = 80
 	}
 	if limit > 500 {
 		limit = 500
 	}
 	const sep = "\x1f"
-	format := "%h" + sep + "%H" + sep + "%p" + sep + "%an" + sep + "%ae" + sep + "%ar" + sep + "%ai" + sep + "%D" + sep + "%s"
-	args := []string{"log", fmt.Sprintf("-n%d", limit), "--pretty=format:" + format}
+	const recPrefix = "__GLEAM_COMMIT__" + sep
+	format := recPrefix + "%h" + sep + "%H" + sep + "%p" + sep + "%an" + sep + "%ae" + sep + "%ar" + sep + "%ai" + sep + "%D" + sep + "%s"
+	args := []string{"log", fmt.Sprintf("-n%d", limit), "--topo-order", "--shortstat", "--pretty=format:" + format}
 	ref = strings.TrimSpace(ref)
 	if ref == "--all" || ref == "all" {
 		args = append(args, "--all")
@@ -510,44 +546,63 @@ func (m *Manager) GitLog(ref, search string, limit int) ([]GitCommit, error) {
 	if err != nil {
 		// Empty brand-new repo before first commit returns "does not have any commits yet"
 		if strings.Contains(err.Error(), "does not have any commits") || strings.Contains(err.Error(), "bad default revision") {
-			return nil, nil
+			return []GitCommit{}, nil
 		}
 		return nil, err
 	}
 
-	var commits []GitCommit
+	commits := []GitCommit{}
 	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
-		if strings.TrimSpace(line) == "" {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		parts := strings.SplitN(line, sep, 9)
-		if len(parts) < 9 {
-			continue
-		}
-		var parents []string
-		if pStr := strings.TrimSpace(parts[2]); pStr != "" {
-			parents = strings.Fields(pStr)
-		}
-		var refs []string
-		if rStr := strings.TrimSpace(parts[7]); rStr != "" {
-			for _, r := range strings.Split(rStr, ",") {
-				rt := strings.TrimSpace(r)
-				if rt != "" {
-					refs = append(refs, rt)
+		if strings.HasPrefix(trimmed, recPrefix) {
+			payload := strings.TrimPrefix(trimmed, recPrefix)
+			parts := strings.SplitN(payload, sep, 9)
+			if len(parts) < 9 {
+				continue
+			}
+			var parents []string
+			if pStr := strings.TrimSpace(parts[2]); pStr != "" {
+				parents = strings.Fields(pStr)
+			}
+			var refs []string
+			if rStr := strings.TrimSpace(parts[7]); rStr != "" {
+				for _, r := range strings.Split(rStr, ",") {
+					rt := strings.TrimSpace(r)
+					if rt != "" {
+						refs = append(refs, rt)
+					}
 				}
 			}
+			iso := strings.TrimSpace(parts[6])
+			shortDate := ""
+			if len(iso) >= 16 {
+				shortDate = strings.ReplaceAll(iso[:16], "-", "/")
+			}
+			commits = append(commits, GitCommit{
+				Hash:      strings.TrimSpace(parts[0]),
+				FullHash:  strings.TrimSpace(parts[1]),
+				Parents:   parents,
+				Author:    strings.TrimSpace(parts[3]),
+				Email:     strings.TrimSpace(parts[4]),
+				Date:      strings.TrimSpace(parts[5]),
+				ShortDate: shortDate,
+				ISO:       iso,
+				Refs:      refs,
+				Subject:   strings.TrimSpace(parts[8]),
+			})
+			continue
 		}
-		commits = append(commits, GitCommit{
-			Hash:     strings.TrimSpace(parts[0]),
-			FullHash: strings.TrimSpace(parts[1]),
-			Parents:  parents,
-			Author:   strings.TrimSpace(parts[3]),
-			Email:    strings.TrimSpace(parts[4]),
-			Date:     strings.TrimSpace(parts[5]),
-			ISO:      strings.TrimSpace(parts[6]),
-			Refs:     refs,
-			Subject:  strings.TrimSpace(parts[8]),
-		})
+		if len(commits) > 0 {
+			if f, a, d, ok := parseGitShortStat(trimmed); ok {
+				last := &commits[len(commits)-1]
+				last.FilesChanged = f
+				last.Additions = a
+				last.Deletions = d
+			}
+		}
 	}
 	return commits, nil
 }
