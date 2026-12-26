@@ -216,15 +216,28 @@ func (s *IDEServer) registerRoutes() {
 	s.mux.HandleFunc("/api/search", s.handleSearch)
 	s.mux.HandleFunc("/api/search/replace", s.handleSearchReplace)
 
-	// Git Source Control
+	// Git Source Control, History, Branches, Remotes & Network Sync
 	s.mux.HandleFunc("/api/git/status", s.handleGitStatus)
 	s.mux.HandleFunc("/api/git/init", s.handleGitInit)
+	s.mux.HandleFunc("/api/git/config", s.handleGitConfig)
+	s.mux.HandleFunc("/api/git/clone", s.handleGitClone)
 	s.mux.HandleFunc("/api/git/stage", s.handleGitStage)
 	s.mux.HandleFunc("/api/git/unstage", s.handleGitUnstage)
 	s.mux.HandleFunc("/api/git/discard", s.handleGitDiscard)
 	s.mux.HandleFunc("/api/git/diff", s.handleGitDiff)
 	s.mux.HandleFunc("/api/git/commit", s.handleGitCommit)
+	s.mux.HandleFunc("/api/git/revert", s.handleGitRevert)
+	s.mux.HandleFunc("/api/git/log", s.handleGitLog)
+	s.mux.HandleFunc("/api/git/show", s.handleGitShow)
+	s.mux.HandleFunc("/api/git/file-at", s.handleGitFileAt)
 	s.mux.HandleFunc("/api/git/checkout", s.handleGitCheckout)
+	s.mux.HandleFunc("/api/git/branch", s.handleGitBranchOp)
+	s.mux.HandleFunc("/api/git/remote", s.handleGitRemoteOp)
+	s.mux.HandleFunc("/api/git/fetch", s.handleGitFetch)
+	s.mux.HandleFunc("/api/git/pull", s.handleGitPull)
+	s.mux.HandleFunc("/api/git/push", s.handleGitPush)
+	s.mux.HandleFunc("/api/git/stash", s.handleGitStash)
+	s.mux.HandleFunc("/api/git/tag", s.handleGitTag)
 
 	// Hex Package Manager
 	s.mux.HandleFunc("/api/packages/catalog", s.handlePackageCatalog)
@@ -1324,8 +1337,12 @@ func (s *IDEServer) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *IDEServer) handleGitInit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DefaultBranch string `json:"defaultBranch"`
+	}
+	_ = decodeJSON(r, &req)
 	s.mu.Lock()
-	err := s.ws.GitInit()
+	err := s.ws.GitInit(req.DefaultBranch)
 	st := s.ws.GetGitStatus()
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
 	s.mu.Unlock()
@@ -1334,6 +1351,66 @@ func (s *IDEServer) handleGitInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"git": st, "tree": tree})
+}
+
+func (s *IDEServer) handleGitConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UserName  string `json:"userName"`
+		UserEmail string `json:"userEmail"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	err := s.ws.GitSetUserConfig(req.UserName, req.UserEmail)
+	st := s.ws.GetGitStatus()
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"git": st})
+}
+
+func (s *IDEServer) handleGitClone(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL     string `json:"url"`
+		DestDir string `json:"destDir"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	dest := strings.TrimSpace(req.DestDir)
+	if dest == "" {
+		s.mu.Lock()
+		parent := filepath.Dir(s.ws.RootDir)
+		s.mu.Unlock()
+		base := strings.TrimSuffix(filepath.Base(strings.TrimRight(req.URL, "/\\")), ".git")
+		if base == "" || base == "." {
+			base = "cloned_repo"
+		}
+		dest = filepath.Join(parent, base)
+	}
+	clonedDir, err := workspace.GitClone(req.URL, dest)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	newWS, err := workspace.NewManager(clonedDir)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.mu.Lock()
+	s.ws = newWS
+	s.tc.WorkspaceDir = newWS.RootDir
+	s.termCwd = newWS.RootDir
+	s.repl.Reset()
+	s.mu.Unlock()
+
+	s.handleState(w, r)
 }
 
 func (s *IDEServer) handleGitStage(w http.ResponseWriter, r *http.Request) {
@@ -1374,11 +1451,12 @@ func (s *IDEServer) handleGitUnstage(w http.ResponseWriter, r *http.Request) {
 
 func (s *IDEServer) handleGitDiscard(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Path string `json:"path"`
+		Path      string `json:"path"`
+		Untracked bool   `json:"untracked"`
 	}
 	_ = decodeJSON(r, &req)
 	s.mu.Lock()
-	err := s.ws.GitDiscard(req.Path)
+	err := s.ws.GitDiscard(req.Path, req.Untracked)
 	st := s.ws.GetGitStatus()
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
 	s.mu.Unlock()
@@ -1405,13 +1483,14 @@ func (s *IDEServer) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 func (s *IDEServer) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Message string `json:"message"`
+		Amend   bool   `json:"amend"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	s.mu.Lock()
-	out, err := s.ws.GitCommit(req.Message)
+	out, err := s.ws.GitCommit(req.Message, req.Amend)
 	st := s.ws.GetGitStatus()
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
 	s.mu.Unlock()
@@ -1422,17 +1501,16 @@ func (s *IDEServer) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st, "tree": tree})
 }
 
-func (s *IDEServer) handleGitCheckout(w http.ResponseWriter, r *http.Request) {
+func (s *IDEServer) handleGitRevert(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Branch string `json:"branch"`
-		Create bool   `json:"create"`
+		Hash string `json:"hash"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	s.mu.Lock()
-	err := s.ws.GitCheckout(req.Branch, req.Create)
+	out, err := s.ws.GitRevertCommit(req.Hash)
 	st := s.ws.GetGitStatus()
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
 	s.mu.Unlock()
@@ -1440,7 +1518,243 @@ func (s *IDEServer) handleGitCheckout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"git": st, "tree": tree})
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st, "tree": tree})
+}
+
+func (s *IDEServer) handleGitLog(w http.ResponseWriter, r *http.Request) {
+	ref := r.URL.Query().Get("ref")
+	search := r.URL.Query().Get("search")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 80
+	}
+	s.mu.Lock()
+	commits, err := s.ws.GitLog(ref, search, limit)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"commits": commits})
+}
+
+func (s *IDEServer) handleGitShow(w http.ResponseWriter, r *http.Request) {
+	hash := r.URL.Query().Get("hash")
+	s.mu.Lock()
+	detail, err := s.ws.GitShowCommit(hash)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *IDEServer) handleGitFileAt(w http.ResponseWriter, r *http.Request) {
+	hash := r.URL.Query().Get("hash")
+	path := r.URL.Query().Get("path")
+	s.mu.Lock()
+	content, err := s.ws.GitFileAtCommit(hash, path)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hash": hash, "path": path, "content": content})
+}
+
+func (s *IDEServer) handleGitCheckout(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Branch     string `json:"branch"`
+		Create     bool   `json:"create"`
+		StartPoint string `json:"startPoint"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	out, err := s.ws.GitCheckout(req.Branch, req.Create, req.StartPoint)
+	st := s.ws.GetGitStatus()
+	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st, "tree": tree})
+}
+
+func (s *IDEServer) handleGitBranchOp(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action  string `json:"action"` // "rename" | "delete" | "merge"
+		Branch  string `json:"branch"`
+		NewName string `json:"newName"`
+		Force   bool   `json:"force"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	var out string
+	var err error
+	switch req.Action {
+	case "rename":
+		out, err = s.ws.GitBranchRename(req.Branch, req.NewName)
+	case "delete":
+		out, err = s.ws.GitBranchDelete(req.Branch, req.Force)
+	case "merge":
+		out, err = s.ws.GitMerge(req.Branch)
+	default:
+		err = fmt.Errorf("unknown branch action: %s", req.Action)
+	}
+	st := s.ws.GetGitStatus()
+	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st, "tree": tree})
+}
+
+func (s *IDEServer) handleGitRemoteOp(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action  string `json:"action"` // "add" | "set-url" | "rename" | "remove"
+		Name    string `json:"name"`
+		NewName string `json:"newName"`
+		URL     string `json:"url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	out, err := s.ws.GitRemoteOp(req.Action, req.Name, req.NewName, req.URL)
+	st := s.ws.GetGitStatus()
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st})
+}
+
+func (s *IDEServer) handleGitFetch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Remote string `json:"remote"`
+		Prune  bool   `json:"prune"`
+	}
+	_ = decodeJSON(r, &req)
+	s.mu.Lock()
+	ws := s.ws
+	s.mu.Unlock()
+
+	out, err := ws.GitFetch(req.Remote, req.Prune)
+
+	s.mu.Lock()
+	st := s.ws.GetGitStatus()
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st})
+}
+
+func (s *IDEServer) handleGitPull(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Remote string `json:"remote"`
+		Branch string `json:"branch"`
+		Rebase bool   `json:"rebase"`
+	}
+	_ = decodeJSON(r, &req)
+	s.mu.Lock()
+	ws := s.ws
+	s.mu.Unlock()
+
+	out, err := ws.GitPull(req.Remote, req.Branch, req.Rebase)
+
+	s.mu.Lock()
+	st := s.ws.GetGitStatus()
+	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st, "tree": tree})
+}
+
+func (s *IDEServer) handleGitPush(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Remote         string `json:"remote"`
+		Branch         string `json:"branch"`
+		SetUpstream    bool   `json:"setUpstream"`
+		PushTags       bool   `json:"pushTags"`
+		ForceWithLease bool   `json:"forceWithLease"`
+	}
+	_ = decodeJSON(r, &req)
+	s.mu.Lock()
+	ws := s.ws
+	s.mu.Unlock()
+
+	out, err := ws.GitPush(req.Remote, req.Branch, req.SetUpstream, req.PushTags, req.ForceWithLease)
+
+	s.mu.Lock()
+	st := s.ws.GetGitStatus()
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st})
+}
+
+func (s *IDEServer) handleGitStash(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action           string `json:"action"` // "push" | "pop" | "apply" | "drop" | "show"
+		Ref              string `json:"ref"`
+		Message          string `json:"message"`
+		IncludeUntracked bool   `json:"includeUntracked"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	out, err := s.ws.GitStashOp(req.Action, req.Ref, req.Message, req.IncludeUntracked)
+	st := s.ws.GetGitStatus()
+	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st, "tree": tree})
+}
+
+func (s *IDEServer) handleGitTag(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action  string `json:"action"` // "create" | "delete"
+		Name    string `json:"name"`
+		Target  string `json:"target"`
+		Message string `json:"message"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.mu.Lock()
+	out, err := s.ws.GitTagOp(req.Action, req.Name, req.Target, req.Message)
+	st := s.ws.GetGitStatus()
+	s.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "git": st})
 }
 
 func (s *IDEServer) handlePackageCatalog(w http.ResponseWriter, r *http.Request) {

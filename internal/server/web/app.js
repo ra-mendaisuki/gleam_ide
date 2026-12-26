@@ -26,7 +26,17 @@
     lastExecution: null,
     tests: [],
     lastTestComparison: null,
-    git: { available: false, isRepo: false, branch: "main", changes: [], recentCommits: [] },
+    git: { available: false, isRepo: false, branch: "main", changes: [], recentCommits: [], remotes: [], branchDetails: [], remoteBranches: [], stashes: [], tags: [], repo: {} },
+    gitSubtab: "history", // "history" | "branches" | "remotes" | "repo"
+    gitLogRef: "--all",
+    gitLogSearch: "",
+    gitLogCommits: null,
+    gitSelectedHash: "", // commit hash or "__working__"
+    gitCommitDetail: null,
+    gitDiffMode: "split", // "split" (Before/After) | "unified"
+    gitFilterFile: "",
+    gitLastOpLog: "",
+    gitBusy: false,
     pkgCatalog: [],
     pkgFilter: "all",
     activePkgSubtab: "details", // "details" | "modules" | "examples" | "changelog"
@@ -91,7 +101,7 @@
   }
 
   function isTabUsingCodeEditor(tab) {
-    if (!tab || tab.kind === "package") return false;
+    if (!tab || tab.kind === "package" || tab.kind === "git") return false;
     if (tab.forceHex) return false;
     const fk = tab.fileKind || "text";
     if (fk === "pdf" || fk === "image" || fk === "binary") return false;
@@ -100,7 +110,7 @@
   }
 
   function isTabDirty(tab) {
-    if (!tab || tab.kind === "package") return false;
+    if (!tab || tab.kind === "package" || tab.kind === "git") return false;
     if (tab.fileKind === "binary" || tab.forceHex) {
       return Boolean(tab.hexPatches && tab.hexPatches.size > 0);
     }
@@ -127,7 +137,7 @@
   function collectUnsavedMap() {
     const map = {};
     for (const t of state.tabs) {
-      if (t.kind === "package") continue;
+      if (t.kind === "package" || t.kind === "git") continue;
       const fk = t.fileKind || "text";
       if (fk !== "text" && fk !== "json" && fk !== "csv") continue;
       if (t.fileMeta?.truncated) continue;
@@ -136,7 +146,7 @@
       }
     }
     const cur = getActiveTab();
-    if (cur && cur.kind !== "package" && !cur.fileMeta?.truncated) {
+    if (cur && cur.kind !== "package" && cur.kind !== "git" && !cur.fileMeta?.truncated) {
       const fk = cur.fileKind || "text";
       if (fk === "text" || fk === "json" || fk === "csv") {
         map[cur.path] = cur.content;
@@ -146,11 +156,11 @@
   }
 
   function getActiveOrLastFilePath() {
-    if (state.activePath && !state.activePath.startsWith("pkg:")) {
+    if (state.activePath && !state.activePath.startsWith("pkg:") && !state.activePath.startsWith("git:")) {
       return state.activePath;
     }
     for (let i = state.tabs.length - 1; i >= 0; i--) {
-      if (state.tabs[i].kind !== "package") return state.tabs[i].path;
+      if (state.tabs[i].kind !== "package" && state.tabs[i].kind !== "git") return state.tabs[i].path;
     }
     return "";
   }
@@ -272,6 +282,8 @@
     if (cur) {
       if (cur.kind === "package") {
         prefix = `Hex: ${cur.pkgName} — `;
+      } else if (cur.kind === "git") {
+        prefix = `Git: ${state.git?.repo?.name || state.config.name || "Repository"} — `;
       } else {
         const dirty = isTabDirty(cur) ? "● " : "";
         prefix = `${dirty}${cur.path.split("/").pop()} — `;
@@ -532,6 +544,7 @@
     if (isPackageView) {
       $("editorsSplit").classList.add("hidden");
       $("specialFileView").classList.add("hidden");
+      $("gitCenterView").classList.add("hidden");
       $("fileModeBar").classList.add("hidden");
       $("packageDetailView").classList.remove("hidden");
       $("findWidget").classList.add("hidden");
@@ -547,11 +560,13 @@
     const editorsSplit = $("editorsSplit");
     const pkgView = $("packageDetailView");
     const specialView = $("specialFileView");
+    const gitView = $("gitCenterView");
     const modeBar = $("fileModeBar");
 
     if (!tab) {
       pkgView.classList.add("hidden");
       specialView.classList.add("hidden");
+      gitView.classList.add("hidden");
       modeBar.classList.add("hidden");
       editorsSplit.classList.remove("hidden");
       return;
@@ -560,6 +575,7 @@
     if (tab.kind === "package") {
       editorsSplit.classList.add("hidden");
       specialView.classList.add("hidden");
+      gitView.classList.add("hidden");
       modeBar.classList.add("hidden");
       pkgView.classList.remove("hidden");
       $("findWidget").classList.add("hidden");
@@ -567,7 +583,20 @@
       return;
     }
 
+    if (tab.kind === "git") {
+      editorsSplit.classList.add("hidden");
+      pkgView.classList.add("hidden");
+      specialView.classList.add("hidden");
+      modeBar.classList.add("hidden");
+      $("findWidget").classList.add("hidden");
+      $("quickFixBar").classList.add("hidden");
+      gitView.classList.remove("hidden");
+      renderGitCenterView();
+      return;
+    }
+
     pkgView.classList.add("hidden");
+    gitView.classList.add("hidden");
     const fk = tab.fileKind || "text";
 
     // 1. Hex / Binary / Executable (.exe, .dll, etc.) or explicit Hex override
@@ -640,6 +669,10 @@
   async function openFile(path, jumpLine = 0, jumpCol = 1, opts = {}) {
     if (path && path.startsWith("pkg:")) {
       openPackageDetail(path.slice(4));
+      return;
+    }
+    if (path === "git:center") {
+      openGitCenter();
       return;
     }
     saveCurrentTabScroll();
@@ -775,6 +808,7 @@
       const next = state.tabs[idx] || state.tabs[idx - 1] || null;
       if (next) {
         if (next.kind === "package") openPackageDetail(next.pkgName);
+        else if (next.kind === "git") openGitCenter();
         else openFile(next.path);
       } else {
         state.activePath = "";
@@ -797,16 +831,21 @@
       el.className = "tab-item" + (tab.path === state.activePath ? " active" : "");
 
       const isPkg = tab.kind === "package";
-      const name = isPkg ? `Hex: ${tab.pkgName}` : tab.path.split("/").pop();
+      const isGit = tab.kind === "git";
+      const name = isPkg
+        ? `Hex: ${tab.pkgName}`
+        : isGit
+        ? `Git: ${state.git?.repo?.name || state.config.name || "管理センター"}`
+        : tab.path.split("/").pop();
       const dirty = isTabDirty(tab);
 
       const ico = document.createElement("span");
-      ico.textContent = isPkg ? "📦" : fileIcon(name, false, false);
-      if (!isPkg && name.endsWith(".gleam")) ico.style.color = "var(--gleam-star)";
+      ico.textContent = isPkg ? "📦" : isGit ? "🌿" : fileIcon(name, false, false);
+      if (!isPkg && !isGit && name.endsWith(".gleam")) ico.style.color = "var(--gleam-star)";
 
       const lbl = document.createElement("span");
       lbl.textContent = name;
-      lbl.title = isPkg ? `Hex Package: ${tab.pkgName}` : tab.path;
+      lbl.title = isPkg ? `Hex Package: ${tab.pkgName}` : isGit ? "Git 管理センター & 変更履歴・コード差分" : tab.path;
 
       el.append(ico, lbl);
       if (dirty) {
@@ -827,6 +866,7 @@
 
       el.onclick = () => {
         if (isPkg) openPackageDetail(tab.pkgName);
+        else if (isGit) openGitCenter();
         else openFile(tab.path);
       };
       bar.appendChild(el);
@@ -836,7 +876,7 @@
 
   async function saveActiveFile() {
     const tab = getActiveTab();
-    if (!tab || tab.kind === "package") return;
+    if (!tab || tab.kind === "package" || tab.kind === "git") return;
 
     // 1. Save Binary / Hex Byte Patches (.exe, .dll, .pdf in Hex mode, etc.)
     if (tab.fileKind === "binary" || tab.forceHex) {
@@ -1653,7 +1693,7 @@
     try {
       const stateSnap = await api("/api/state");
       for (const tab of state.tabs) {
-        if (tab.kind === "package") continue;
+        if (tab.kind === "package" || tab.kind === "git") continue;
         const fileRes = await api(`/api/files/read?path=${encodeURIComponent(tab.path)}`).catch(() => null);
         if (fileRes) {
           tab.fileKind = fileRes.kind || tab.fileKind || "text";
@@ -1685,6 +1725,8 @@
       const cur = getActiveTab();
       if (cur && cur.kind === "package") {
         renderPackageDetailView(cur.pkgName);
+      } else if (cur && cur.kind === "git") {
+        renderGitCenterView();
       } else if (cur) {
         updateWorkspaceSurface(cur);
         if (isTabUsingCodeEditor(cur)) renderEditorLayer();
@@ -1724,7 +1766,7 @@
 
   async function formatActiveDocument() {
     const tab = getActiveTab();
-    if (!tab || tab.kind === "package") return;
+    if (!tab || tab.kind === "package" || tab.kind === "git") return;
 
     if (tab.fileKind === "json") {
       const check = validateJSONStrict(tab.content);
@@ -1875,7 +1917,7 @@
 
   // Prevent browser default right-click menu outside custom areas in desktop mode
   window.addEventListener("contextmenu", (e) => {
-    if (!e.target.closest(".tree-row") && e.target !== textarea && !e.target.closest("input")) {
+    if (!e.target.closest(".tree-row") && e.target !== textarea && !e.target.closest("input") && !e.target.closest("textarea")) {
       e.preventDefault();
     }
   });
@@ -2593,148 +2635,2079 @@
     }
   }
 
-  // ==================== GIT SOURCE CONTROL & UNIFIED DIFF VIEW ====================
+  // ==================== GIT GUI SOURCE CONTROL & COMMIT DIFF STUDIO ====================
+  function updateGitStatusBar() {
+    const g = state.git || {};
+    const stBranch = $("stBranch");
+    const stSync = $("stGitSync");
+    if (!g.available || !g.isRepo) {
+      stBranch.textContent = "🌿 No Git";
+      stBranch.title = "クリックして Git リポジトリ初期化 / 管理を開く";
+      if (stSync) stSync.classList.add("hidden");
+      return;
+    }
+    const br = g.branch || "HEAD";
+    const banner = g.repo?.stateBanner ? ` [${g.repo.stateBanner}]` : "";
+    stBranch.textContent = `🌿 ${br}${banner}`;
+    stBranch.title = `現在のブランチ: ${br} (クリックしてブランチ管理を開く)`;
+
+    if (stSync) {
+      stSync.classList.remove("hidden");
+      const ahead = g.repo?.ahead || 0;
+      const behind = g.repo?.behind || 0;
+      if (g.repo?.upstream) {
+        stSync.textContent = `⇄ ↑${ahead} ↓${behind}`;
+        stSync.title = `追跡リモート: ${g.repo.upstream} (Push待ち: ${ahead} / Pull待ち: ${behind}) — クリックして同期画面を開く`;
+      } else if ((g.remotes || []).length > 0) {
+        stSync.textContent = "⇄ Push / Pull";
+        stSync.title = "上流ブランチ未設定 — クリックして Push / Pull 同期画面を開く";
+      } else {
+        stSync.textContent = "🌐 リモート追加";
+        stSync.title = "クリックして Git リモート (origin 等) を設定";
+      }
+    }
+  }
+
+  async function refreshGitAndWorkspace(opts = {}) {
+    await reloadWorkspaceAndOpenTabsFromDisk();
+    if (opts.reloadHistory || (getActiveTab()?.kind === "git" && state.gitSubtab === "history")) {
+      await loadGitHistoryData(opts.preferredHash || state.gitSelectedHash);
+      const cur = getActiveTab();
+      if (cur && cur.kind === "git") renderGitCenterView();
+    }
+  }
+
+  async function ensureRemoteConfiguredInteractive() {
+    const g = state.git || {};
+    if ((g.remotes || []).length > 0) return true;
+    const url = await askInputModal({
+      title: "🌐 Git リモート (origin) の設定",
+      label: "まだリモートリポジトリが登録されていません。origin の URL (HTTPS / SSH / ローカルパス) を入力してください:",
+      defaultValue: "",
+      placeholder: "例: https://github.com/username/my_gleam_app.git",
+    });
+    if (!url) return false;
+    try {
+      const res = await api("/api/git/remote", {
+        body: { action: "add", name: "origin", url },
+      });
+      state.git = res.git;
+      state.gitLastOpLog = `[git remote add origin ${url}]\n${res.output || "登録完了"}`;
+      renderGitPanel();
+      if (getActiveTab()?.kind === "git") renderGitCenterView();
+      toast("リモート 'origin' を追加しました");
+      return true;
+    } catch (err) {
+      toast("リモート追加エラー: " + err.message);
+      return false;
+    }
+  }
+
+  async function runGitQuickSync(op, extraOpts = {}) {
+    const g = state.git || {};
+    if (!g.available) {
+      toast("システムに Git がインストールされていません");
+      return;
+    }
+    if (!g.isRepo) {
+      openGitCenter("repo");
+      toast("先に Git リポジトリを初期化または Clone してください");
+      return;
+    }
+    if (!(await ensureRemoteConfiguredInteractive())) return;
+
+    const labelMap = { fetch: "Fetch", pull: "Pull", push: "Push" };
+    const label = labelMap[op] || op;
+    state.gitBusy = true;
+    toast(`Git ${label} を実行中...`);
+    try {
+      let res;
+      if (op === "fetch") {
+        res = await api("/api/git/fetch", {
+          body: { remote: extraOpts.remote || "", prune: extraOpts.prune !== false },
+        });
+      } else if (op === "pull") {
+        res = await api("/api/git/pull", {
+          body: {
+            remote: extraOpts.remote || "",
+            branch: extraOpts.branch || "",
+            rebase: Boolean(extraOpts.rebase),
+          },
+        });
+      } else if (op === "push") {
+        res = await api("/api/git/push", {
+          body: {
+            remote: extraOpts.remote || "",
+            branch: extraOpts.branch || "",
+            setUpstream: extraOpts.setUpstream !== undefined ? Boolean(extraOpts.setUpstream) : !g.repo?.upstream,
+            pushTags: Boolean(extraOpts.pushTags),
+            forceWithLease: Boolean(extraOpts.forceWithLease),
+          },
+        });
+      }
+      if (res?.git) state.git = res.git;
+      if (res?.tree) state.tree = res.tree;
+      state.gitLastOpLog = `[git ${op}] (${new Date().toLocaleTimeString()})\n${(res?.output || "✓ 正常に完了しました").trim()}`;
+      await refreshGitAndWorkspace({ reloadHistory: true });
+      toast(`✓ Git ${label} が完了しました`);
+    } catch (err) {
+      state.gitLastOpLog = `[git ${op} エラー] (${new Date().toLocaleTimeString()})\n${err.message}`;
+      if (getActiveTab()?.kind === "git") renderGitCenterView();
+      toast(`✕ Git ${label} 失敗: ${err.message}`);
+    } finally {
+      state.gitBusy = false;
+    }
+  }
+
+  async function promptGitCloneModal() {
+    const url = await askInputModal({
+      title: "📥 Git リポジトリを Clone して開く",
+      label: "クローン元の Git リポジトリ URL (またはローカルパス):",
+      defaultValue: "",
+      placeholder: "例: https://github.com/gleam-lang/example.git",
+    });
+    if (!url) return;
+
+    let parentDir = "";
+    try {
+      const pick = await api("/api/desktop/pick-folder", { method: "POST" });
+      if (pick.supported) {
+        if (pick.cancelled) return;
+        parentDir = pick.path || "";
+      }
+    } catch (_) {}
+
+    const repoLeaf = url.replace(/[\\/]+$/, "").split(/[\\/]/).pop().replace(/\.git$/i, "") || "cloned_repo";
+    const suggestedDest = parentDir
+      ? `${parentDir.replace(/[\\/]+$/, "")}\\${repoLeaf}`
+      : "";
+
+    const destDir = await askInputModal({
+      title: "📥 Clone 保存先フォルダーの確認",
+      label: "クローン先のディレクトリパス (空欄で現在の親フォルダ配下に自動作成):",
+      defaultValue: suggestedDest,
+      placeholder: "例: C:\\Projects\\my_gleam_repo",
+    });
+    if (destDir === null) return;
+
+    toast("Git Clone 実行中...");
+    try {
+      const data = await api("/api/git/clone", { body: { url, destDir } });
+      state.tabs = [];
+      state.activePath = "";
+      state.clientDiagnostics = {};
+      state.gitLogCommits = null;
+      state.gitSelectedHash = "";
+      state.gitCommitDetail = null;
+      applyFullState(data);
+      if (data.defaultFile) await openFile(data.defaultFile);
+      toast(`✓ Clone 完了: ${data.workspaceDir}`);
+    } catch (err) {
+      toast("✕ Clone 失敗: " + err.message);
+    }
+  }
+
+  async function promptNewBranchModal(startPoint = "") {
+    const g = state.git || {};
+    const titleSuffix = startPoint ? ` (作成元: ${startPoint.slice(0, 12)})` : "";
+    const br = await askInputModal({
+      title: `🌿 新規ブランチの作成 / 切替${titleSuffix}`,
+      label: "ブランチ名を入力してください:",
+      defaultValue: "",
+      placeholder: "例: feature/beam-supervisor",
+    });
+    if (!br) return;
+    try {
+      const exists = (g.branches || []).includes(br);
+      const res = await api("/api/git/checkout", {
+        body: { branch: br, create: !exists, startPoint: exists ? "" : startPoint },
+      });
+      state.gitLastOpLog = `[git checkout ${exists ? "" : "-b "}${br}]\n${res.output || "完了"}`;
+      await refreshGitAndWorkspace({ reloadHistory: true });
+      toast(exists ? `ブランチ '${br}' に切り替えました` : `新規ブランチ '${br}' を作成して切り替えました`);
+    } catch (err) {
+      toast("ブランチ操作エラー: " + err.message);
+    }
+  }
+
   function renderGitPanel() {
     const g = state.git || {};
     const badge = $("gitBadge");
     const count = (g.changes || []).length;
     badge.textContent = String(count);
     badge.classList.toggle("hidden", count === 0);
-    $("stBranch").textContent = g.isRepo ? `🌿 ${g.branch || "main"}` : "🌿 No Git";
+    updateGitStatusBar();
 
     const body = $("gitPanelBody");
+    if (!body) return;
+
     if (!g.available) {
-      body.innerHTML = '<div class="debug-banner">システムに Git が見つかりません。</div>';
+      body.innerHTML = `
+        <div class="debug-banner">システムに <code>git</code> コマンドが見つかりません。Git for Windows をインストール後に再読み込みしてください。</div>
+      `;
       return;
     }
+
     if (!g.isRepo) {
       body.innerHTML = `
-        <div class="debug-banner">このワークスペースはまだ Git リポジトリとして初期化されていません。</div>
-        <button class="small-primary-btn" id="btnGitInit">🌿 Git リポジトリを初期化 (git init)</button>
+        <div class="git-side-card">
+          <div style="font-weight:600;color:var(--text-main)">🏛 Git 未初期化のワークスペース</div>
+          <div style="color:var(--text-muted);line-height:1.45">このフォルダーはまだ Git リポジトリとして管理されていません。GUI からすぐに初期化または別リポジトリを Clone できます。</div>
+          <button class="small-primary-btn" id="btnGitInit">🌿 Git リポジトリを初期化 (git init)</button>
+          <button class="small-btn" id="btnGitCloneSide">📥 リポジトリを Clone して開く...</button>
+        </div>
       `;
       $("btnGitInit").onclick = async () => {
-        const res = await api("/api/git/init", { method: "POST" });
-        state.git = res.git;
-        state.tree = res.tree;
-        renderGitPanel();
-        renderFileTree();
-        toast("Git リポジトリを初期化しました");
+        try {
+          const res = await api("/api/git/init", { body: { defaultBranch: "main" } });
+          state.git = res.git;
+          state.tree = res.tree;
+          renderGitPanel();
+          renderFileTree();
+          if (getActiveTab()?.kind === "git") renderGitCenterView();
+          toast("Git リポジトリを初期化しました (branch: main)");
+        } catch (err) {
+          toast("初期化エラー: " + err.message);
+        }
       };
+      $("btnGitCloneSide").onclick = () => promptGitCloneModal();
       return;
     }
 
     const staged = (g.changes || []).filter((c) => c.staged);
     const unstaged = (g.changes || []).filter((c) => !c.staged);
+    const ahead = g.repo?.ahead || 0;
+    const behind = g.repo?.behind || 0;
+    const primaryRemote = (g.remotes || [])[0];
+    const remoteSummary = g.repo?.upstream
+      ? `追跡: ${g.repo.upstream} (↑${ahead} ↓${behind})`
+      : primaryRemote
+      ? `リモート: ${primaryRemote.name} (上流未設定)`
+      : "リモート未設定 (クリックして設定)";
+
+    const branchOptions = (g.branches || [g.branch || "main"])
+      .map((b) => `<option value="${escapeHTML(b)}" ${b === g.branch ? "selected" : ""}>🌿 ${escapeHTML(b)}</option>`)
+      .join("");
 
     body.innerHTML = `
+      <div class="git-side-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHTML(g.repo?.rootDir || "")}">🏛 ${escapeHTML(g.repo?.name || state.config.name || "repo")}</strong>
+          <span class="git-hash-pill" title="現在の HEAD コミット">${escapeHTML(g.repo?.headHash || "未コミット")}</span>
+        </div>
+        <div id="gitSideRemoteLink" style="color:var(--text-muted);font-size:11px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="クリックしてリモート管理・Push/Pull設定を開く">
+          🌐 ${escapeHTML(remoteSummary)}
+        </div>
+        ${g.repo?.stateBanner ? `<div style="color:var(--warn-amber);font-weight:600">⚠ 状態: ${escapeHTML(g.repo.stateBanner)}</div>` : ""}
+        <div style="display:flex;gap:4px;align-items:center">
+          <select id="gitBranchQuickSelect" class="ide-select" style="flex:1;min-width:0" title="ブランチを切り替え">${branchOptions}</select>
+          <button class="small-btn" id="btnNewBranch" title="新規ブランチを作成">+ 新規</button>
+          <button class="mini-btn" id="btnManageBranchesSide" title="ブランチ管理・マージ画面を開く">⚙</button>
+        </div>
+        <div class="git-sync-row">
+          <button class="git-sync-btn" id="btnSidePull" title="リモートから変更を取得して統合 (git pull)">⬇ Pull${behind > 0 ? ` (${behind})` : ""}</button>
+          <button class="git-sync-btn ${ahead > 0 ? "primary" : ""}" id="btnSidePush" title="ローカルコミットをリモートへ送信 (git push)">⬆ Push${ahead > 0 ? ` (${ahead})` : ""}</button>
+          <button class="git-sync-btn" id="btnSideFetch" title="リモートの最新ブランチ情報を取得 (git fetch)">↻ Fetch</button>
+        </div>
+        <button class="small-btn" id="btnOpenGitStudioFull" style="width:100%;justify-content:center">
+          📜 変更履歴・コード差分・管理センターを開く
+        </button>
+      </div>
+
+      <div class="git-side-card">
+        <textarea id="gitCommitMsg" class="ide-input" rows="2" placeholder="コミットメッセージを入力..."></textarea>
+        <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);cursor:pointer">
+          <input type="checkbox" id="chkGitAmend" />
+          <span>直前のコミットを修正 (--amend)</span>
+        </label>
+        <div class="git-sync-row">
+          <button class="git-sync-btn primary" id="btnGitCommit">✓ コミット</button>
+          <button class="git-sync-btn" id="btnGitCommitAndPush" title="コミットして続けてリモートへ Push">⬆ Commit &amp; Push</button>
+        </div>
+        <div class="git-sync-row">
+          <button class="git-sync-btn" id="btnStageAll" title="すべての変更をステージ (+)">+ 全Stage</button>
+          <button class="git-sync-btn" id="btnQuickStash" title="作業ツリーの変更を一時退避 (git stash)">📦 Stash</button>
+        </div>
+      </div>
+
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <span>ブランチ: <strong>${escapeHTML(g.branch)}</strong></span>
-        <button class="small-btn" id="btnNewBranch">+ ブランチ</button>
+        <span class="dbg-sec-title" style="margin:0">ステージ済み (${staged.length})</span>
+        ${staged.length > 0 ? `<button class="mini-btn" id="btnUnstageAll" title="すべてアンステージ">− 全解除</button>` : ""}
       </div>
-      <textarea id="gitCommitMsg" class="ide-input" rows="2" placeholder="コミットメッセージを入力..."></textarea>
-      <div class="btn-row">
-        <button class="small-primary-btn" id="btnGitCommit">✓ コミット</button>
-        <button class="small-btn" id="btnStageAll" title="全変更をステージ">+ 全てStage</button>
-      </div>
-      <div class="dbg-sec-title">ステージ済み (${staged.length})</div>
       <div id="gitStagedList" class="dbg-list"></div>
-      <div class="dbg-sec-title">変更 (${unstaged.length})</div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span class="dbg-sec-title" style="margin:0">変更・未追跡 (${unstaged.length})</span>
+        ${count > 0 ? `<button class="mini-btn" id="btnInspectWorkingDiff" title="未コミット変更の左右比較差分を開く">◫ 一覧差分</button>` : ""}
+      </div>
       <div id="gitUnstagedList" class="dbg-list"></div>
-      <div class="dbg-sec-title">直近のコミット履歴</div>
+
+      ${(g.stashes || []).length > 0 ? `
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span class="dbg-sec-title" style="margin:0">一時退避 Stash (${g.stashes.length})</span>
+          <div style="display:flex;gap:4px">
+            <button class="mini-btn" id="btnPopLatestStash" title="最新の Stash を復元して削除 (stash pop)">Pop</button>
+            <button class="mini-btn" id="btnOpenStashTab" title="Stash 管理を開く">一覧</button>
+          </div>
+        </div>
+      ` : ""}
+
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span class="dbg-sec-title" style="margin:0">直近の変更履歴 (クリックでコード差分)</span>
+        <button class="mini-btn" id="btnMoreHistory" title="全変更履歴を中央画面で開く">すべて表示 ›</button>
+      </div>
       <div id="gitCommitsList" class="dbg-list"></div>
     `;
 
-    $("btnNewBranch").onclick = async () => {
-      const br = await askInputModal({
-        title: "Git ブランチの作成 / 切替",
-        label: "作成またはチェックアウトするブランチ名:",
-        defaultValue: "",
-        placeholder: "例: feature/actor-pool",
-      });
-      if (!br) return;
-      const exists = (g.branches || []).includes(br);
-      await api("/api/git/checkout", { body: { branch: br, create: !exists } });
-      await reloadWorkspaceAndOpenTabsFromDisk();
+    $("gitSideRemoteLink").onclick = () => openGitCenter("remotes");
+    $("btnManageBranchesSide").onclick = () => openGitCenter("branches");
+    $("btnOpenGitStudioFull").onclick = () => openGitCenter("history");
+    $("btnMoreHistory").onclick = () => openGitCenter("history");
+    $("btnNewBranch").onclick = () => promptNewBranchModal("");
+    $("btnSidePull").onclick = () => runGitQuickSync("pull");
+    $("btnSidePush").onclick = () => runGitQuickSync("push");
+    $("btnSideFetch").onclick = () => runGitQuickSync("fetch");
+
+    $("gitBranchQuickSelect").onchange = async (e) => {
+      const targetBr = e.target.value;
+      if (!targetBr || targetBr === g.branch) return;
+      try {
+        await api("/api/git/checkout", { body: { branch: targetBr, create: false } });
+        await refreshGitAndWorkspace({ reloadHistory: true });
+        toast(`ブランチ '${targetBr}' に切り替えました`);
+      } catch (err) {
+        e.target.value = g.branch;
+        toast("ブランチ切替失敗: " + err.message);
+      }
     };
 
     $("btnStageAll").onclick = async () => {
-      const res = await api("/api/git/stage", { body: { all: true } });
-      state.git = res.git;
-      state.tree = res.tree;
-      renderGitPanel();
-      renderFileTree();
-    };
-
-    $("btnGitCommit").onclick = async () => {
-      const msg = $("gitCommitMsg").value.trim();
-      if (!msg) { toast("コミットメッセージを入力してください"); return; }
       try {
-        if (staged.length === 0 && unstaged.length > 0) {
-          await api("/api/git/stage", { body: { all: true } });
-        }
-        const res = await api("/api/git/commit", { body: { message: msg } });
+        const res = await api("/api/git/stage", { body: { all: true } });
         state.git = res.git;
         state.tree = res.tree;
         renderGitPanel();
         renderFileTree();
-        toast("コミットしました");
+      } catch (err) {
+        toast("ステージ失敗: " + err.message);
+      }
+    };
+
+    const btnUnstageAll = $("btnUnstageAll");
+    if (btnUnstageAll) {
+      btnUnstageAll.onclick = async () => {
+        try {
+          const res = await api("/api/git/unstage", { body: { all: true } });
+          state.git = res.git;
+          state.tree = res.tree;
+          renderGitPanel();
+          renderFileTree();
+        } catch (err) {
+          toast("アンステージ失敗: " + err.message);
+        }
+      };
+    }
+
+    const btnInspectWorking = $("btnInspectWorkingDiff");
+    if (btnInspectWorking) {
+      btnInspectWorking.onclick = () => openGitCenter("history", "__working__");
+    }
+
+    $("btnQuickStash").onclick = async () => {
+      if (count === 0) {
+        toast("退避する変更がありません");
+        return;
+      }
+      const msg = await askInputModal({
+        title: "📦 作業変更の一時退避 (git stash)",
+        label: "Stash メモ (空欄可 — 未追跡ファイルも一緒に退避します):",
+        defaultValue: "",
+        placeholder: "例: WIP: リファクタリング途中の変更",
+      });
+      if (msg === null) return;
+      try {
+        await api("/api/git/stash", {
+          body: { action: "push", message: msg, includeUntracked: true },
+        });
+        await refreshGitAndWorkspace({ reloadHistory: true });
+        toast("変更を Stash に退避しました");
+      } catch (err) {
+        toast("Stash 失敗: " + err.message);
+      }
+    };
+
+    const btnPopStash = $("btnPopLatestStash");
+    if (btnPopStash) {
+      btnPopStash.onclick = async () => {
+        try {
+          await api("/api/git/stash", { body: { action: "pop", ref: "stash@{0}" } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          toast("最新の Stash を復元しました");
+        } catch (err) {
+          toast("Stash 復元失敗: " + err.message);
+        }
+      };
+    }
+    const btnOpenStashTab = $("btnOpenStashTab");
+    if (btnOpenStashTab) btnOpenStashTab.onclick = () => openGitCenter("repo");
+
+    const doCommitFlow = async (alsoPush) => {
+      const msg = $("gitCommitMsg").value.trim();
+      const amend = $("chkGitAmend").checked;
+      if (!msg) {
+        toast("コミットメッセージを入力してください");
+        $("gitCommitMsg").focus();
+        return;
+      }
+      try {
+        if (staged.length === 0 && unstaged.length > 0) {
+          await api("/api/git/stage", { body: { all: true } });
+        }
+        const res = await api("/api/git/commit", { body: { message: msg, amend } });
+        state.git = res.git;
+        state.tree = res.tree;
+        state.gitLastOpLog = `[git commit${amend ? " --amend" : ""}]\n${res.output || ""}`;
+        $("gitCommitMsg").value = "";
+        $("chkGitAmend").checked = false;
+        renderGitPanel();
+        renderFileTree();
+        toast(amend ? "直前のコミットを修正 (Amend) しました" : "✓ コミットしました");
+        if (alsoPush) {
+          await runGitQuickSync("push");
+        } else if (getActiveTab()?.kind === "git") {
+          await loadGitHistoryData("");
+          renderGitCenterView();
+        }
       } catch (err) {
         toast("コミット失敗: " + err.message);
       }
     };
 
+    $("btnGitCommit").onclick = () => doCommitFlow(false);
+    $("btnGitCommitAndPush").onclick = () => doCommitFlow(true);
+
     const stList = $("gitStagedList");
+    if (staged.length === 0) {
+      stList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(ステージ済みのファイルなし)</div>';
+    }
     for (const c of staged) {
-      const el = document.createElement("div");
-      el.className = "dbg-item";
-      el.style.display = "flex";
-      el.style.justifyContent = "space-between";
-      el.innerHTML = `<span class="c-diff">[${c.status}] ${escapeHTML(c.path)}</span><button class="mini-btn c-unstage">−</button>`;
-      el.querySelector(".c-diff").onclick = () => showGitDiff(c.path, true);
-      el.querySelector(".c-unstage").onclick = async () => {
+      const stKey = (c.status || "M")[0];
+      const row = document.createElement("div");
+      row.className = "git-change-row";
+      row.innerHTML = `
+        <div class="git-change-left" title="クリックしてコード差分を表示: ${escapeHTML(c.oldPath ? `${c.oldPath} → ${c.path}` : c.path)}">
+          <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(c.status)}</span>
+          <span class="git-change-path">${escapeHTML(c.path)}</span>
+        </div>
+        <div class="git-change-actions">
+          ${c.status !== "D" ? `<button class="mini-btn c-open" title="ファイルをエディタで開く">📄</button>` : ""}
+          <button class="mini-btn c-unstage" title="アンステージ (−)">−</button>
+        </div>
+      `;
+      row.querySelector(".git-change-left").onclick = () => showGitDiff(c.path, true);
+      const openBtn = row.querySelector(".c-open");
+      if (openBtn) openBtn.onclick = () => openFile(c.path);
+      row.querySelector(".c-unstage").onclick = async () => {
         const res = await api("/api/git/unstage", { body: { path: c.path } });
         state.git = res.git;
         state.tree = res.tree;
         renderGitPanel();
         renderFileTree();
       };
-      stList.appendChild(el);
+      stList.appendChild(row);
     }
 
     const unList = $("gitUnstagedList");
+    if (unstaged.length === 0) {
+      unList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(未ステージの変更なし)</div>';
+    }
     for (const c of unstaged) {
-      const el = document.createElement("div");
-      el.className = "dbg-item";
-      el.style.display = "flex";
-      el.style.justifyContent = "space-between";
-      el.innerHTML = `<span class="c-diff">[${c.status}] ${escapeHTML(c.path)}</span><button class="mini-btn c-stage">+</button>`;
-      el.querySelector(".c-diff").onclick = () => showGitDiff(c.path, false);
-      el.querySelector(".c-stage").onclick = async () => {
+      const stKey = (c.status || "M")[0];
+      const row = document.createElement("div");
+      row.className = "git-change-row";
+      row.innerHTML = `
+        <div class="git-change-left" title="クリックしてコード差分を表示: ${escapeHTML(c.path)}">
+          <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(c.status)}</span>
+          <span class="git-change-path">${escapeHTML(c.path)}</span>
+        </div>
+        <div class="git-change-actions">
+          ${c.status !== "D" ? `<button class="mini-btn c-open" title="ファイルをエディタで開く">📄</button>` : ""}
+          <button class="mini-btn c-discard" title="変更を破棄して元に戻す">↺</button>
+          <button class="mini-btn c-stage" title="ステージ (+)">+</button>
+        </div>
+      `;
+      row.querySelector(".git-change-left").onclick = () => showGitDiff(c.path, false);
+      const openBtn = row.querySelector(".c-open");
+      if (openBtn) openBtn.onclick = () => openFile(c.path);
+      row.querySelector(".c-discard").onclick = async () => {
+        const isUntracked = c.status === "U";
+        const ok = await askConfirmModal({
+          title: "変更の破棄",
+          message: isUntracked
+            ? `未追跡ファイル '${c.path}' をディスクから削除しますか？この操作は取り消せません。`
+            : `'${c.path}' の未コミット変更をすべて破棄し、HEAD の状態に戻しますか？`,
+          okLabel: "変更を破棄",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api("/api/git/discard", { body: { path: c.path, untracked: isUntracked } });
+          if (isUntracked) closeTab(c.path, true);
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          toast(`'${c.path}' の変更を破棄しました`);
+        } catch (err) {
+          toast("破棄失敗: " + err.message);
+        }
+      };
+      row.querySelector(".c-stage").onclick = async () => {
         const res = await api("/api/git/stage", { body: { path: c.path } });
         state.git = res.git;
         state.tree = res.tree;
         renderGitPanel();
         renderFileTree();
       };
-      unList.appendChild(el);
+      unList.appendChild(row);
     }
 
     const cmList = $("gitCommitsList");
-    for (const cm of g.recentCommits || []) {
+    const recent = g.recentCommits || [];
+    if (recent.length === 0) {
+      cmList.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(まだコミットがありません)</div>';
+    }
+    for (const cm of recent.slice(0, 15)) {
+      const targetHash = cm.fullHash || cm.hash;
+      const isSel = state.gitSelectedHash && (state.gitSelectedHash === cm.fullHash || state.gitSelectedHash === cm.hash);
       const el = document.createElement("div");
-      el.className = "dbg-item";
-      el.innerHTML = `<span style="color:var(--lucy-pink)">${escapeHTML(cm.hash)}</span> ${escapeHTML(cm.subject)} <span style="color:var(--text-dim)">(${escapeHTML(cm.date)})</span>`;
+      el.className = "git-commit-mini" + (isSel ? " selected" : "");
+      el.title = "クリックしてこのコミットで変更されたコード差分を表示";
+      el.innerHTML = `
+        <div style="display:flex;justify-content:space-between;gap:6px;align-items:center">
+          <span class="git-hash-pill">${escapeHTML(cm.hash)}</span>
+          <span style="font-size:10.5px;color:var(--text-dim)">${escapeHTML(cm.date)}</span>
+        </div>
+        <div style="font-weight:500;color:var(--text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHTML(cm.subject)}</div>
+        <div style="font-size:10.5px;color:var(--text-muted)">${escapeHTML(cm.author || "")}</div>
+      `;
+      el.onclick = () => openGitCenter("history", targetHash);
       cmList.appendChild(el);
     }
   }
 
   async function showGitDiff(path, staged) {
+    // If user is currently viewing Git Center, jump directly to working-tree rich side-by-side diff filtered to that file!
+    if (getActiveTab()?.kind === "git") {
+      state.gitSubtab = "history";
+      state.gitFilterFile = path;
+      await loadGitHistoryData("__working__");
+      renderGitCenterView();
+      return;
+    }
     const res = await api(`/api/git/diff?path=${encodeURIComponent(path)}&staged=${staged}`);
     state.splitOpen = true;
     state.secondaryMode = "diff";
-    state.secondaryDiffTitle = `Git Diff: ${path}`;
-    state.secondaryDiffText = res.diff || "(差分なし / 新規Untrackedファイル)";
+    state.secondaryDiffTitle = `Git Diff (${staged ? "ステージ済み" : "未ステージ"}): ${path}`;
+    state.secondaryDiffText = res.diff || "(差分なし)";
     renderSecondarySplit();
+  }
+
+  async function showHistoricalFileSnapshot(commitHash, filePath) {
+    try {
+      const res = await api(`/api/git/file-at?hash=${encodeURIComponent(commitHash)}&path=${encodeURIComponent(filePath)}`);
+      const shortHash = commitHash.slice(0, 8);
+      // Display in a modal or open split editor if switching to editor, or show right inside a floating preview modal / read-only tab
+      // Even better: open/update a dedicated read-only preview in split pane OR download/copy, and switch to split if editor is visible;
+      // Since Git Center covers the main pane when active, let's render an inline snapshot modal or open as split alongside the current file!
+      state.gitSnapshotPreview = {
+        hash: shortHash,
+        fullHash: commitHash,
+        path: filePath,
+        content: res.content || "",
+      };
+      renderGitCenterView();
+      requestAnimationFrame(() => {
+        const snapEl = $("gitSnapshotCard");
+        if (snapEl) snapEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    } catch (err) {
+      toast("コミット時点のファイル取得に失敗: " + err.message);
+    }
+  }
+
+  // ==================== CENTER GIT STUDIO (COMMIT HISTORY, SIDE-BY-SIDE CODE DIFF, BRANCHES, REMOTES, REPO) ====================
+  async function openGitCenter(subtab = "", selectCommitHash = "") {
+    saveCurrentTabScroll();
+    if (subtab) state.gitSubtab = subtab;
+    if (selectCommitHash) {
+      state.gitSelectedHash = selectCommitHash;
+      state.gitFilterFile = "";
+      state.gitSnapshotPreview = null;
+    }
+
+    let tab = state.tabs.find((t) => t.kind === "git");
+    if (!tab) {
+      tab = { kind: "git", path: "git:center" };
+      state.tabs.push(tab);
+    }
+    state.activePath = "git:center";
+    $("stLang").textContent = "Git Source Control";
+    $("stCursor").textContent = state.git?.branch ? `Branch: ${state.git.branch}` : "Git";
+
+    // Refresh latest git status seamlessly
+    try {
+      const freshGit = await api("/api/git/status");
+      state.git = freshGit;
+      renderGitPanel();
+    } catch (_) {}
+
+    if (state.git?.isRepo && state.gitSubtab === "history") {
+      await loadGitHistoryData(selectCommitHash || state.gitSelectedHash);
+    }
+
+    updateWorkspaceSurface(tab);
+    renderTabs();
+    renderGitCenterBreadcrumbs();
+  }
+
+  function renderGitCenterBreadcrumbs() {
+    const bc = $("breadcrumbs");
+    if (!bc) return;
+    const subLabels = {
+      history: "📜 変更履歴 & コード変更差分",
+      branches: "🌿 ブランチ管理",
+      remotes: "🌐 リモート & Push / Pull",
+      repo: "🏛 レポジトリ・Stash・タグ",
+    };
+    const repoName = state.git?.repo?.name || state.config.name || "Workspace";
+    const parts = ["Git ソース管理", repoName, subLabels[state.gitSubtab] || "管理"];
+    bc.innerHTML = parts.map((p) => `<span>${escapeHTML(p)}</span>`).join('<span style="opacity:0.45">›</span>');
+    $("quickFixBar").classList.add("hidden");
+  }
+
+  async function loadWorkingTreeAsPseudoCommit() {
+    const g = state.git || {};
+    const changes = g.changes || [];
+    const files = [];
+    let totalAdd = 0;
+    let totalDel = 0;
+
+    for (const ch of changes) {
+      try {
+        const d = await api(`/api/git/diff?path=${encodeURIComponent(ch.path)}&staged=${ch.staged}`);
+        const patch = d.diff || "";
+        let add = 0;
+        let del = 0;
+        for (const ln of patch.split("\n")) {
+          if (ln.startsWith("+") && !ln.startsWith("+++")) add++;
+          else if (ln.startsWith("-") && !ln.startsWith("---")) del++;
+        }
+        totalAdd += add;
+        totalDel += del;
+        files.push({
+          path: ch.staged ? `${ch.path} (ステージ済み)` : ch.path,
+          rawPath: ch.path,
+          oldPath: ch.oldPath || "",
+          status: ch.status === "U" ? "A" : (ch.status || "M")[0],
+          additions: add,
+          deletions: del,
+          binary: patch.includes("Binary files "),
+          patch,
+        });
+      } catch (_) {}
+    }
+
+    return {
+      isWorkingTree: true,
+      hash: "WORKING",
+      fullHash: "__working__",
+      parents: g.repo?.headHash ? [g.repo.headHash] : [],
+      author: g.repo?.userName || "Working Tree",
+      email: g.repo?.userEmail || "",
+      date: "現在 (未コミット)",
+      iso: "ステージ済み + 作業ツリーの未コミット変更",
+      subject: `📝 現在の未コミット変更 (${changes.length} 件)`,
+      body: "まだコミットされていないステージ済み・作業ツリーのコード変更差分です。",
+      totalAdditions: totalAdd,
+      totalDeletions: totalDel,
+      files,
+    };
+  }
+
+  async function loadGitHistoryData(preferredHash = "") {
+    const g = state.git || {};
+    if (!g.isRepo) {
+      state.gitLogCommits = [];
+      state.gitCommitDetail = null;
+      return;
+    }
+
+    try {
+      const refParam = state.gitLogRef || "--all";
+      const q = `/api/git/log?ref=${encodeURIComponent(refParam)}&search=${encodeURIComponent(state.gitLogSearch || "")}&limit=120`;
+      const logRes = await api(q);
+      const commits = logRes.commits || [];
+      state.gitLogCommits = commits;
+
+      let pick = preferredHash || state.gitSelectedHash;
+      if (pick === "__working__") {
+        state.gitSelectedHash = "__working__";
+        state.gitCommitDetail = await loadWorkingTreeAsPseudoCommit();
+        return;
+      }
+
+      if (pick) {
+        const match = commits.find((c) => c.fullHash === pick || c.hash === pick || (c.fullHash && c.fullHash.startsWith(pick)));
+        if (match) pick = match.fullHash || match.hash;
+      }
+      if (!pick && commits.length > 0) {
+        pick = commits[0].fullHash || commits[0].hash;
+      }
+
+      if (!pick) {
+        if ((g.changes || []).length > 0) {
+          state.gitSelectedHash = "__working__";
+          state.gitCommitDetail = await loadWorkingTreeAsPseudoCommit();
+        } else {
+          state.gitSelectedHash = "";
+          state.gitCommitDetail = null;
+        }
+        return;
+      }
+
+      state.gitSelectedHash = pick;
+      state.gitCommitDetail = await api(`/api/git/show?hash=${encodeURIComponent(pick)}`);
+    } catch (err) {
+      toast("Git 履歴の取得エラー: " + err.message);
+    }
+  }
+
+  function parseUnifiedDiffHunks(patchText) {
+    if (!patchText) return [];
+    const lines = patchText.replace(/\r\n/g, "\n").split("\n");
+    const hunks = [];
+    let current = null;
+    let oldLn = 0;
+    let newLn = 0;
+
+    for (const line of lines) {
+      if (line.startsWith("@@")) {
+        const m = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/);
+        oldLn = m ? parseInt(m[1], 10) : 1;
+        newLn = m ? parseInt(m[2], 10) : 1;
+        current = { header: line, rows: [] };
+        hunks.push(current);
+        continue;
+      }
+      if (!current) continue;
+      if (line.startsWith("\\ No newline at end of file")) continue;
+      if (line === "" && lines[lines.length - 1] === line) continue;
+
+      const prefix = line[0];
+      const text = line.slice(1);
+      if (prefix === "+") {
+        current.rows.push({ type: "add", oldLn: null, newLn: newLn++, text });
+      } else if (prefix === "-") {
+        current.rows.push({ type: "del", oldLn: oldLn++, newLn: null, text });
+      } else if (prefix === " ") {
+        current.rows.push({ type: "ctx", oldLn: oldLn++, newLn: newLn++, text });
+      }
+    }
+    return hunks;
+  }
+
+  function renderParsedDiffHTML(patchText, mode = "split") {
+    const hunks = parseUnifiedDiffHunks(patchText);
+    if (hunks.length === 0) {
+      return '<div style="padding:12px 14px;color:var(--text-dim);font-size:12px">(表示できるテキスト行差分はありません — 空ファイルまたはモード変更のみ)</div>';
+    }
+
+    if (mode === "unified") {
+      let html = '<div class="git-diff-table-wrap"><table class="git-diff-table"><tbody>';
+      for (const hk of hunks) {
+        html += `<tr class="git-diff-hunk"><td colspan="4">${escapeHTML(hk.header)}</td></tr>`;
+        for (const r of hk.rows) {
+          const cls = r.type === "add" ? "git-diff-add" : r.type === "del" ? "git-diff-del" : "";
+          const sign = r.type === "add" ? "+" : r.type === "del" ? "-" : " ";
+          html += `
+            <tr>
+              <td class="git-diff-ln ${cls}">${r.oldLn ?? ""}</td>
+              <td class="git-diff-ln ${cls}">${r.newLn ?? ""}</td>
+              <td class="git-diff-sign ${cls}">${sign}</td>
+              <td class="git-diff-code full ${cls}">${escapeHTML(r.text)}</td>
+            </tr>
+          `;
+        }
+      }
+      html += "</tbody></table></div>";
+      return html;
+    }
+
+    // Side-by-Side (Before / After) paired hunk renderer
+    let html = `
+      <div class="git-diff-table-wrap">
+        <table class="git-diff-table">
+          <thead>
+            <tr style="background:var(--bg-panel);border-bottom:1px solid var(--border);color:var(--text-muted);font-size:11px">
+              <th class="git-diff-ln" style="padding:4px 6px">旧行</th>
+              <th style="text-align:left;padding:4px 10px;border-right:1px solid var(--border)">変更前 (Before)</th>
+              <th class="git-diff-ln" style="padding:4px 6px">新行</th>
+              <th style="text-align:left;padding:4px 10px">変更後 (After)</th>
+            </tr>
+          </thead>
+          <tbody>
+    `;
+
+    for (const hk of hunks) {
+      html += `<tr class="git-diff-hunk"><td colspan="4">${escapeHTML(hk.header)}</td></tr>`;
+      let i = 0;
+      const rows = hk.rows;
+      while (i < rows.length) {
+        if (rows[i].type === "ctx") {
+          const r = rows[i];
+          const esc = escapeHTML(r.text);
+          html += `
+            <tr>
+              <td class="git-diff-ln">${r.oldLn}</td>
+              <td class="git-diff-code" style="border-right:1px solid var(--border)">${esc}</td>
+              <td class="git-diff-ln">${r.newLn}</td>
+              <td class="git-diff-code">${esc}</td>
+            </tr>
+          `;
+          i++;
+          continue;
+        }
+        const dels = [];
+        const adds = [];
+        while (i < rows.length && rows[i].type === "del") dels.push(rows[i++]);
+        while (i < rows.length && rows[i].type === "add") adds.push(rows[i++]);
+        const maxLen = Math.max(dels.length, adds.length);
+        for (let k = 0; k < maxLen; k++) {
+          const d = dels[k];
+          const a = adds[k];
+          const leftLnCls = d ? "git-diff-ln git-diff-del" : "git-diff-ln git-diff-empty";
+          const leftCodeCls = d ? "git-diff-code git-diff-del" : "git-diff-code git-diff-empty";
+          const rightLnCls = a ? "git-diff-ln git-diff-add" : "git-diff-ln git-diff-empty";
+          const rightCodeCls = a ? "git-diff-code git-diff-add" : "git-diff-code git-diff-empty";
+          html += `
+            <tr>
+              <td class="${leftLnCls}">${d ? d.oldLn : ""}</td>
+              <td class="${leftCodeCls}" style="border-right:1px solid var(--border)">${d ? escapeHTML(d.text) : ""}</td>
+              <td class="${rightLnCls}">${a ? a.newLn : ""}</td>
+              <td class="${rightCodeCls}">${a ? escapeHTML(a.text) : ""}</td>
+            </tr>
+          `;
+        }
+      }
+    }
+
+    html += "</tbody></table></div>";
+    return html;
+  }
+
+  function renderRefBadgeHTML(refStr) {
+    const clean = (refStr || "").trim();
+    if (!clean) return "";
+    let cls = "git-ref-tag";
+    if (clean.startsWith("tag:")) cls += " tag";
+    else if (clean.includes("/") && !clean.startsWith("HEAD")) cls += " remote";
+    return `<span class="${cls}">${escapeHTML(clean)}</span>`;
+  }
+
+  function renderGitCenterView() {
+    const container = $("gitCenterView");
+    if (!container) return;
+    renderGitCenterBreadcrumbs();
+
+    const g = state.git || {};
+    if (!g.available) {
+      container.innerHTML = `
+        <div class="git-mgmt-page">
+          <div class="git-mgmt-card">
+            <h3>⚠ Git コマンドが見つかりません</h3>
+            <p style="font-size:12.5px;color:var(--text-muted)">システム PATH 上に <code>git</code> が見つかりませんでした。Git for Windows をインストールしてください。</p>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (!g.isRepo) {
+      container.innerHTML = `
+        <div class="git-mgmt-page">
+          <div class="git-mgmt-card">
+            <h3>🏛 Git リポジトリの初期化 / クローン</h3>
+            <p style="font-size:12.5px;color:var(--text-muted);line-height:1.6">
+              現在のワークスペース (<code>${escapeHTML(state.workspaceDir)}</code>) はまだ Git リポジトリではありません。<br/>
+              下のボタンから新規 Git リポジトリとして初期化するか、既存のリモートリポジトリを Clone して開くことができます。
+            </p>
+            <div class="git-form-inline">
+              <button class="fmb-btn primary" id="btnCenterGitInit">🌿 このフォルダーで git init (初期ブランチ: main)</button>
+              <button class="fmb-btn" id="btnCenterGitClone">📥 リモートリポジトリを Clone して開く...</button>
+            </div>
+          </div>
+        </div>
+      `;
+      $("btnCenterGitInit").onclick = async () => {
+        const res = await api("/api/git/init", { body: { defaultBranch: "main" } });
+        state.git = res.git;
+        state.tree = res.tree;
+        renderGitPanel();
+        renderFileTree();
+        await loadGitHistoryData("");
+        renderGitCenterView();
+        toast("Git リポジトリを初期化しました");
+      };
+      $("btnCenterGitClone").onclick = () => promptGitCloneModal();
+      return;
+    }
+
+    const ahead = g.repo?.ahead || 0;
+    const behind = g.repo?.behind || 0;
+    const changeCount = (g.changes || []).length;
+    const branchCount = (g.branchDetails || g.branches || []).length;
+    const remoteCount = (g.remotes || []).length;
+
+    container.innerHTML = `
+      <div class="git-hero-bar">
+        <div class="git-hero-left">
+          <div class="git-hero-title">
+            <span>🌿</span>
+            <span>${escapeHTML(g.repo?.name || state.config.name || "Repository")}</span>
+          </div>
+          <span class="sfv-pill">ブランチ: <strong>${escapeHTML(g.branch || "HEAD")}</strong></span>
+          <span class="sfv-pill">HEAD: ${escapeHTML(g.repo?.headHash || "未コミット")} (${g.repo?.totalCommits || 0} commits)</span>
+          ${g.repo?.upstream
+            ? `<span class="sfv-pill ${ahead > 0 || behind > 0 ? "dirty" : "safe"}">🌐 ${escapeHTML(g.repo.upstream)} (↑${ahead} ↓${behind})</span>`
+            : `<span class="sfv-pill">🌐 ${remoteCount > 0 ? `${escapeHTML(g.remotes[0].name)} (上流未設定)` : "リモート未設定"}</span>`}
+          ${g.repo?.stateBanner ? `<span class="sfv-pill dirty">⚠ ${escapeHTML(g.repo.stateBanner)}</span>` : ""}
+        </div>
+        <div class="git-form-inline">
+          <button class="fmb-btn" id="btnHeroFetch" title="リモート最新情報を取得">↻ Fetch</button>
+          <button class="fmb-btn" id="btnHeroPull" title="リモートから取得してマージ">⬇ Pull${behind > 0 ? ` (${behind})` : ""}</button>
+          <button class="fmb-btn ${ahead > 0 ? "primary" : ""}" id="btnHeroPush" title="ローカルコミットをリモートへ送信">⬆ Push${ahead > 0 ? ` (${ahead})` : ""}</button>
+          <button class="fmb-btn" id="btnHeroRefresh" title="Git 状態を再読み込み">⟳ 更新</button>
+        </div>
+      </div>
+
+      <div class="git-subtabs-bar">
+        <button class="git-subtab ${state.gitSubtab === "history" ? "active" : ""}" data-gsub="history">
+          📜 変更履歴 &amp; コード変更差分
+        </button>
+        <button class="git-subtab ${state.gitSubtab === "branches" ? "active" : ""}" data-gsub="branches">
+          🌿 ブランチ管理 (${branchCount})
+        </button>
+        <button class="git-subtab ${state.gitSubtab === "remotes" ? "active" : ""}" data-gsub="remotes">
+          🌐 リモート &amp; Push / Pull (${remoteCount})
+        </button>
+        <button class="git-subtab ${state.gitSubtab === "repo" ? "active" : ""}" data-gsub="repo">
+          🏛 レポジトリ・Stash (${(g.stashes || []).length})・タグ (${(g.tags || []).length})
+        </button>
+      </div>
+
+      <div id="gitCenterBody" class="git-center-body"></div>
+    `;
+
+    $("btnHeroFetch").onclick = () => runGitQuickSync("fetch");
+    $("btnHeroPull").onclick = () => runGitQuickSync("pull");
+    $("btnHeroPush").onclick = () => runGitQuickSync("push");
+    $("btnHeroRefresh").onclick = async () => {
+      await refreshGitAndWorkspace({ reloadHistory: true });
+      toast("Git 状態を最新化しました");
+    };
+
+    container.querySelectorAll(".git-subtab").forEach((btn) => {
+      btn.onclick = async () => {
+        state.gitSubtab = btn.dataset.gsub;
+        if (state.gitSubtab === "history" && state.gitLogCommits === null) {
+          await loadGitHistoryData(state.gitSelectedHash);
+        }
+        renderGitCenterView();
+      };
+    });
+
+    const bodyEl = $("gitCenterBody");
+    if (state.gitSubtab === "history") {
+      renderGitHistorySubtab(bodyEl, g, changeCount);
+    } else if (state.gitSubtab === "branches") {
+      renderGitBranchesSubtab(bodyEl, g);
+    } else if (state.gitSubtab === "remotes") {
+      renderGitRemotesSubtab(bodyEl, g);
+    } else {
+      renderGitRepoSubtab(bodyEl, g);
+    }
+  }
+
+  function renderGitHistorySubtab(bodyEl, g, changeCount) {
+    const refOpts = [
+      `<option value="--all" ${state.gitLogRef === "--all" ? "selected" : ""}>すべてのブランチ・タグ (--all)</option>`,
+      ...(g.branches || []).map((b) => `<option value="${escapeHTML(b)}" ${state.gitLogRef === b ? "selected" : ""}>🌿 ${escapeHTML(b)}</option>`),
+      ...(g.remoteBranches || []).map((rb) => `<option value="${escapeHTML(rb.name)}" ${state.gitLogRef === rb.name ? "selected" : ""}>🌐 ${escapeHTML(rb.name)}</option>`),
+      ...(g.tags || []).map((tg) => `<option value="${escapeHTML(tg.name)}" ${state.gitLogRef === tg.name ? "selected" : ""}>🏷 tag: ${escapeHTML(tg.name)}</option>`),
+    ].join("");
+
+    const commits = state.gitLogCommits || g.recentCommits || [];
+    const detail = state.gitCommitDetail;
+
+    bodyEl.innerHTML = `
+      <div class="git-history-toolbar">
+        <div class="git-form-inline">
+          <label style="color:var(--text-muted)">表示対象:</label>
+          <select id="gitHistRefSelect" class="ide-select">${refOpts}</select>
+          <input type="text" id="gitHistSearchInput" class="ide-input small" style="width:210px" value="${escapeHTML(state.gitLogSearch || "")}" placeholder="コミットメッセージで検索..." />
+          <button class="fmb-btn" id="btnGitHistSearch">🔍 検索</button>
+          ${state.gitLogSearch ? `<button class="fmb-btn" id="btnGitHistClear">✕ クリア</button>` : ""}
+          ${changeCount > 0 ? `
+            <button class="fmb-btn ${state.gitSelectedHash === "__working__" ? "active" : ""}" id="btnShowWorkingChanges">
+              📝 未コミット変更 (${changeCount})
+            </button>
+          ` : ""}
+        </div>
+        <div class="git-form-inline">
+          <span style="color:var(--text-muted)">コード差分表示:</span>
+          <button class="fmb-btn ${state.gitDiffMode === "split" ? "active" : ""}" id="btnDiffModeSplit" title="変更前 (Before) と変更後 (After) を左右に並べて比較">◫ 左右比較 (変更前 / 変更後)</button>
+          <button class="fmb-btn ${state.gitDiffMode === "unified" ? "active" : ""}" id="btnDiffModeUnified" title="1つの列で追加(+)・削除(-)を統合表示">☰ 統合差分 (Unified)</button>
+        </div>
+      </div>
+
+      <div class="git-history-split">
+        <div class="git-commits-timeline" id="gitTimelinePane"></div>
+        <div class="git-commit-detail-pane" id="gitCommitDetailPane"></div>
+      </div>
+    `;
+
+    $("gitHistRefSelect").onchange = async (e) => {
+      state.gitLogRef = e.target.value;
+      state.gitFilterFile = "";
+      state.gitSnapshotPreview = null;
+      await loadGitHistoryData("");
+      renderGitCenterView();
+    };
+    const triggerSearch = async () => {
+      state.gitLogSearch = $("gitHistSearchInput").value.trim();
+      state.gitFilterFile = "";
+      await loadGitHistoryData("");
+      renderGitCenterView();
+    };
+    $("btnGitHistSearch").onclick = triggerSearch;
+    $("gitHistSearchInput").onkeydown = (e) => {
+      if (e.key === "Enter") triggerSearch();
+    };
+    const btnClear = $("btnGitHistClear");
+    if (btnClear) {
+      btnClear.onclick = async () => {
+        state.gitLogSearch = "";
+        await loadGitHistoryData("");
+        renderGitCenterView();
+      };
+    }
+    const btnWorking = $("btnShowWorkingChanges");
+    if (btnWorking) {
+      btnWorking.onclick = async () => {
+        state.gitFilterFile = "";
+        state.gitSnapshotPreview = null;
+        await loadGitHistoryData("__working__");
+        renderGitCenterView();
+      };
+    }
+    $("btnDiffModeSplit").onclick = () => {
+      state.gitDiffMode = "split";
+      renderGitCenterView();
+    };
+    $("btnDiffModeUnified").onclick = () => {
+      state.gitDiffMode = "unified";
+      renderGitCenterView();
+    };
+
+    // Render Left Commit Timeline
+    const tlPane = $("gitTimelinePane");
+    if (changeCount > 0) {
+      const wkItem = document.createElement("div");
+      wkItem.className = "git-tl-item" + (state.gitSelectedHash === "__working__" ? " active" : "");
+      wkItem.innerHTML = `
+        <div class="git-tl-rail">
+          <div class="git-tl-dot" style="background:var(--warn-amber);box-shadow:0 0 0 1px var(--warn-amber)"></div>
+          <div class="git-tl-line"></div>
+        </div>
+        <div class="git-tl-content">
+          <div class="git-tl-subject">📝 現在の未コミット変更 (${changeCount} 件)</div>
+          <div class="git-tl-meta">
+            <span class="git-hash-pill" style="color:var(--warn-amber)">WORKING</span>
+            <span>ステージ済み + 未ステージ差分</span>
+          </div>
+        </div>
+      `;
+      wkItem.onclick = async () => {
+        state.gitFilterFile = "";
+        state.gitSnapshotPreview = null;
+        await loadGitHistoryData("__working__");
+        renderGitCenterView();
+      };
+      tlPane.appendChild(wkItem);
+    }
+
+    if (commits.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.style.padding = "18px 14px";
+      emptyEl.style.color = "var(--text-muted)";
+      emptyEl.style.fontSize = "12px";
+      emptyEl.textContent = state.gitLogSearch
+        ? `「${state.gitLogSearch}」に一致するコミット履歴はありません。`
+        : "まだコミット履歴がありません。左のソース管理パネルから最初のコミットを作成してください。";
+      tlPane.appendChild(emptyEl);
+    }
+
+    commits.forEach((cm, idx) => {
+      const full = cm.fullHash || cm.hash;
+      const isSelected = state.gitSelectedHash === full || state.gitSelectedHash === cm.hash;
+      const item = document.createElement("div");
+      item.className = "git-tl-item" + (isSelected ? " active" : "");
+      const refBadges = (cm.refs || []).map(renderRefBadgeHTML).join("");
+      item.innerHTML = `
+        <div class="git-tl-rail">
+          <div class="git-tl-dot"></div>
+          ${idx < commits.length - 1 ? '<div class="git-tl-line"></div>' : ""}
+        </div>
+        <div class="git-tl-content">
+          <div class="git-tl-subject">${escapeHTML(cm.subject || "(no message)")}</div>
+          ${refBadges ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${refBadges}</div>` : ""}
+          <div class="git-tl-meta">
+            <span class="git-hash-pill">${escapeHTML(cm.hash)}</span>
+            <span>👤 ${escapeHTML(cm.author || "")}</span>
+            <span>🕒 ${escapeHTML(cm.date || "")}</span>
+          </div>
+        </div>
+      `;
+      item.onclick = async () => {
+        state.gitFilterFile = "";
+        state.gitSnapshotPreview = null;
+        await loadGitHistoryData(full);
+        renderGitCenterView();
+      };
+      tlPane.appendChild(item);
+    });
+
+    // Render Right Selected Commit Detail & Per-File Code Diffs
+    const detailPane = $("gitCommitDetailPane");
+    if (!detail) {
+      detailPane.innerHTML = `
+        <div class="git-commit-meta-card">
+          <div style="color:var(--text-muted);font-size:12.5px">左側のタイムラインからコミットを選択すると、そのコミットで変更されたファイル一覧と具体的なコード変更差分が表示されます。</div>
+        </div>
+      `;
+      return;
+    }
+
+    const files = detail.files || [];
+    const shownFiles = state.gitFilterFile
+      ? files.filter((f) => (f.rawPath || f.path) === state.gitFilterFile || f.path === state.gitFilterFile)
+      : files;
+
+    const parentPills = (detail.parents || [])
+      .map((p) => `<button class="fmb-btn git-parent-jump" data-parent="${escapeHTML(p)}" title="親コミットの差分へ移動">親: ${escapeHTML(p.slice(0, 8))}</button>`)
+      .join("");
+    const refBadges = (detail.refs || []).map(renderRefBadgeHTML).join("");
+
+    let rightHTML = `
+      <div class="git-commit-meta-card">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+          <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1">
+            <div style="font-size:15px;font-weight:700;color:var(--text-main);line-height:1.4">${escapeHTML(detail.subject || "(no subject)")}</div>
+            ${refBadges ? `<div style="display:flex;flex-wrap:wrap;gap:5px">${refBadges}</div>` : ""}
+          </div>
+          ${!detail.isWorkingTree ? `
+            <div class="git-form-inline">
+              <button class="fmb-btn" id="btnCopyCommitSha" title="40文字の完全コミットハッシュをコピー">📋 SHA: ${escapeHTML((detail.fullHash || detail.hash || "").slice(0, 10))}</button>
+              <button class="fmb-btn" id="btnBranchFromCommit" title="このコミットを起点にして新しいブランチを作成">🌿 ブランチ作成</button>
+              <button class="fmb-btn" id="btnTagCommit" title="このコミットにタグを付与">🏷 タグ追加</button>
+              <button class="fmb-btn" id="btnRevertCommit" title="このコミットの変更を打ち消す新しいコミットを作成 (git revert)">↩ Revert</button>
+            </div>
+          ` : `
+            <div class="git-form-inline">
+              <button class="fmb-btn primary" id="btnFocusCommitSidebar">✓ 左サイドバーでコミットする</button>
+            </div>
+          `}
+        </div>
+
+        ${detail.body ? `<pre style="margin:2px 0 0;padding:8px 10px;background:var(--bg-panel);border:1px solid var(--border);border-radius:5px;font-family:var(--editor-font);font-size:12px;white-space:pre-wrap;color:var(--text-muted)">${escapeHTML(detail.body)}</pre>` : ""}
+
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--text-muted);padding-top:4px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px">
+            <span>👤 <strong>${escapeHTML(detail.author || "")}</strong>${detail.email ? ` &lt;${escapeHTML(detail.email)}&gt;` : ""}</span>
+            <span>🕒 ${escapeHTML(detail.iso || detail.date || "")}</span>
+            ${parentPills}
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span>変更ファイル: <strong>${files.length}</strong></span>
+            <span class="git-stat-add">+${detail.totalAdditions || 0} 追加</span>
+            <span class="git-stat-del">-${detail.totalDeletions || 0} 削除</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Optional historical full-file snapshot viewer card
+    if (state.gitSnapshotPreview && !detail.isWorkingTree) {
+      const snap = state.gitSnapshotPreview;
+      rightHTML += `
+        <div class="git-diff-file-card" id="gitSnapshotCard" style="border-color:var(--accent)">
+          <div class="git-diff-file-hdr">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="sfv-pill">🕒 コミット ${escapeHTML(snap.hash)} 時点のファイル全文</span>
+              <strong style="font-family:var(--editor-font)">${escapeHTML(snap.path)}</strong>
+            </div>
+            <div class="git-form-inline">
+              <button class="fmb-btn" id="btnCopySnapshotCode">📋 コードをコピー</button>
+              <button class="fmb-btn" id="btnOpenCurrentFromSnap">📄 現在のファイルを開く</button>
+              <button class="fmb-btn" id="btnCloseSnapshotCard">✕ 閉じる</button>
+            </div>
+          </div>
+          <pre style="margin:0;padding:12px 14px;max-height:340px;overflow:auto;background:var(--bg-editor);font-family:var(--editor-font);font-size:12px;line-height:1.55">${escapeHTML(snap.content)}</pre>
+        </div>
+      `;
+    }
+
+    // Changed Files summary card
+    rightHTML += `
+      <div class="git-changed-files-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg-panel);border-bottom:1px solid var(--border);font-size:12px;font-weight:600">
+          <span>📁 この${detail.isWorkingTree ? "作業ツリー" : "コミット"}で変更されたファイル (${files.length})</span>
+          ${state.gitFilterFile ? `<button class="fmb-btn" id="btnClearFileFilter">すべてのファイル差分を表示 (${files.length})</button>` : `<span style="font-weight:400;color:var(--text-dim)">ファイルをクリックすると該当コード差分へジャンプ</span>`}
+        </div>
+        ${files.length === 0 ? `<div style="padding:12px;color:var(--text-dim);font-size:12px">(ファイル変更なし)</div>` : files.map((f, idx) => {
+          const stKey = (f.status || "M")[0];
+          const labelPath = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
+          const realPath = f.rawPath || f.path;
+          const isFiltered = state.gitFilterFile === f.path;
+          return `
+            <div class="git-changed-file-item ${isFiltered ? "active" : ""}" data-diff-target="gitDiffCard_${idx}" data-filter-path="${escapeHTML(f.path)}">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+                <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
+                <span style="font-family:var(--editor-font);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHTML(labelPath)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+                ${f.binary ? `<span class="sfv-pill">Binary</span>` : `<span class="git-stat-add">+${f.additions || 0}</span><span class="git-stat-del">-${f.deletions || 0}</span>`}
+                ${!detail.isWorkingTree && f.status !== "D" ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}" title="このコミット時点のソースコード全文を表示">🕒 当時のコード</button>` : ""}
+                ${f.status !== "D" ? `<button class="fmb-btn git-btn-open-cur" data-fpath="${escapeHTML(realPath)}" title="現在のワークスペース上のファイルをエディタで開く">📄 開く</button>` : ""}
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+
+    // Per-File Code Diff Cards
+    shownFiles.forEach((f, idx) => {
+      const origIdx = files.indexOf(f);
+      const stKey = (f.status || "M")[0];
+      const realPath = f.rawPath || f.path;
+      const labelPath = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
+      rightHTML += `
+        <div class="git-diff-file-card" id="gitDiffCard_${origIdx >= 0 ? origIdx : idx}">
+          <div class="git-diff-file-hdr">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0">
+              <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
+              <strong style="font-family:var(--editor-font);word-break:break-all">${escapeHTML(labelPath)}</strong>
+              ${f.binary ? `<span class="sfv-pill">バイナリファイル</span>` : `<span class="git-stat-add">+${f.additions || 0}</span><span class="git-stat-del">-${f.deletions || 0}</span>`}
+            </div>
+            <div class="git-form-inline">
+              ${!detail.isWorkingTree && f.status !== "D" ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}">🕒 コミット時点の全文</button>` : ""}
+              ${f.status !== "D" ? `<button class="fmb-btn git-btn-open-cur" data-fpath="${escapeHTML(realPath)}">📄 エディタで開く</button>` : ""}
+            </div>
+          </div>
+          ${f.binary
+            ? `<div style="padding:14px;color:var(--text-muted);font-size:12px">バイナリファイルのため行単位テキスト差分は省略されています（エディタの Hex ビューでバイナリ参照可能）。</div>`
+            : renderParsedDiffHTML(f.patch, state.gitDiffMode)}
+        </div>
+      `;
+    });
+
+    detailPane.innerHTML = rightHTML;
+
+    // Bind Commit Detail Actions
+    const btnCopySha = $("btnCopyCommitSha");
+    if (btnCopySha) {
+      btnCopySha.onclick = () => {
+        navigator.clipboard?.writeText(detail.fullHash || detail.hash || "");
+        toast(`コミットハッシュをコピーしました: ${detail.fullHash || detail.hash}`);
+      };
+    }
+    const btnBrFrom = $("btnBranchFromCommit");
+    if (btnBrFrom) btnBrFrom.onclick = () => promptNewBranchModal(detail.fullHash || detail.hash);
+
+    const btnTag = $("btnTagCommit");
+    if (btnTag) {
+      btnTag.onclick = async () => {
+        const tagName = await askInputModal({
+          title: `🏷 コミット ${(detail.hash || "").slice(0, 8)} にタグを追加`,
+          label: "作成するタグ名 (例: v0.2.0):",
+          defaultValue: "",
+          placeholder: "v0.2.0",
+        });
+        if (!tagName) return;
+        const msg = await askInputModal({
+          title: "🏷 タグ注釈メッセージ (任意)",
+          label: "注釈付きタグにする場合はメッセージを入力 (空欄で軽量タグ):",
+          defaultValue: "",
+          placeholder: "Release v0.2.0",
+        });
+        if (msg === null) return;
+        try {
+          await api("/api/git/tag", {
+            body: { action: "create", name: tagName, target: detail.fullHash || detail.hash, message: msg },
+          });
+          await refreshGitAndWorkspace({ reloadHistory: true, preferredHash: detail.fullHash || detail.hash });
+          toast(`タグ '${tagName}' を作成しました`);
+        } catch (err) {
+          toast("タグ作成失敗: " + err.message);
+        }
+      };
+    }
+
+    const btnRevert = $("btnRevertCommit");
+    if (btnRevert) {
+      btnRevert.onclick = async () => {
+        const ok = await askConfirmModal({
+          title: "↩ コミットの打ち消し (git revert)",
+          message: `コミット [${detail.hash}] "${detail.subject}" の変更内容を打ち消す新しいコミットを作成しますか？`,
+          okLabel: "Revert を実行",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          const res = await api("/api/git/revert", { body: { hash: detail.fullHash || detail.hash } });
+          state.gitLastOpLog = `[git revert ${detail.hash}]\n${res.output || ""}`;
+          await refreshGitAndWorkspace({ reloadHistory: true, preferredHash: "" });
+          toast(`コミット ${detail.hash} を Revert しました`);
+        } catch (err) {
+          toast("Revert 失敗: " + err.message);
+        }
+      };
+    }
+
+    const btnFocusSide = $("btnFocusCommitSidebar");
+    if (btnFocusSide) {
+      btnFocusSide.onclick = () => {
+        activateSidebar("git");
+        $("gitCommitMsg")?.focus();
+      };
+    }
+
+    detailPane.querySelectorAll(".git-parent-jump").forEach((btn) => {
+      btn.onclick = async () => {
+        state.gitFilterFile = "";
+        state.gitSnapshotPreview = null;
+        await loadGitHistoryData(btn.dataset.parent);
+        renderGitCenterView();
+      };
+    });
+
+    const btnClearFilter = $("btnClearFileFilter");
+    if (btnClearFilter) {
+      btnClearFilter.onclick = () => {
+        state.gitFilterFile = "";
+        renderGitCenterView();
+      };
+    }
+
+    const btnCopySnap = $("btnCopySnapshotCode");
+    if (btnCopySnap) {
+      btnCopySnap.onclick = () => {
+        navigator.clipboard?.writeText(state.gitSnapshotPreview?.content || "");
+        toast("コミット時点のソースコードをコピーしました");
+      };
+    }
+    const btnOpenFromSnap = $("btnOpenCurrentFromSnap");
+    if (btnOpenFromSnap) {
+      btnOpenFromSnap.onclick = () => {
+        if (state.gitSnapshotPreview?.path) openFile(state.gitSnapshotPreview.path);
+      };
+    }
+    const btnCloseSnap = $("btnCloseSnapshotCard");
+    if (btnCloseSnap) {
+      btnCloseSnap.onclick = () => {
+        state.gitSnapshotPreview = null;
+        renderGitCenterView();
+      };
+    }
+
+    detailPane.querySelectorAll(".git-changed-file-item").forEach((row) => {
+      row.onclick = (e) => {
+        if (e.target.closest("button")) return;
+        const card = $(row.dataset.diffTarget);
+        if (card) {
+          card.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      };
+    });
+
+    detailPane.querySelectorAll(".git-btn-file-at").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        showHistoricalFileSnapshot(detail.fullHash || detail.hash, btn.dataset.fpath);
+      };
+    });
+
+    detailPane.querySelectorAll(".git-btn-open-cur").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openFile(btn.dataset.fpath);
+      };
+    });
+  }
+
+  function renderGitBranchesSubtab(bodyEl, g) {
+    const localBranches = g.branchDetails?.length
+      ? g.branchDetails
+      : (g.branches || []).map((b) => ({ name: b, isCurrent: b === g.branch }));
+    const remoteBranches = g.remoteBranches || [];
+
+    const baseOpts = [
+      `<option value="">現在の HEAD (${escapeHTML(g.branch || "HEAD")})</option>`,
+      ...localBranches.map((b) => `<option value="${escapeHTML(b.name)}">🌿 ${escapeHTML(b.name)}</option>`),
+      ...remoteBranches.map((rb) => `<option value="${escapeHTML(rb.name)}">🌐 ${escapeHTML(rb.name)}</option>`),
+      ...(g.tags || []).map((t) => `<option value="${escapeHTML(t.name)}">🏷 tag: ${escapeHTML(t.name)}</option>`),
+    ].join("");
+
+    bodyEl.innerHTML = `
+      <div class="git-mgmt-page">
+        <div class="git-mgmt-card">
+          <h3>🌿 新規ブランチを作成して切り替え</h3>
+          <div class="git-form-inline">
+            <input type="text" id="gitNewBrNameInput" class="ide-input" style="min-width:240px;flex:1" placeholder="新しいブランチ名 (例: feature/gleam-actor)" />
+            <label style="font-size:12px;color:var(--text-muted)">作成元:</label>
+            <select id="gitNewBrBaseSelect" class="ide-select">${baseOpts}</select>
+            <button class="fmb-btn primary" id="btnCreateBranchExec">+ 作成してチェックアウト</button>
+          </div>
+        </div>
+
+        <div class="git-mgmt-card">
+          <h3>📌 ローカルブランチ一覧 (${localBranches.length})</h3>
+          ${localBranches.map((b) => `
+            <div class="git-list-row" style="${b.isCurrent ? "border-color:var(--accent)" : ""}">
+              <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1">
+                <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">
+                  <strong style="font-family:var(--editor-font);font-size:13px">${b.isCurrent ? "✓ " : "🌿 "}${escapeHTML(b.name)}</strong>
+                  ${b.isCurrent ? `<span class="json-badge-ok" style="font-size:10.5px;padding:1px 7px">現在のブランチ</span>` : ""}
+                  ${b.upstream ? `<span class="sfv-pill">🌐 ${escapeHTML(b.upstream)}${b.trackInfo ? ` (${escapeHTML(b.trackInfo)})` : ""}</span>` : ""}
+                </div>
+                ${b.lastHash || b.lastCommit ? `
+                  <div style="font-size:11.5px;color:var(--text-muted)">
+                    ${b.lastHash ? `<span class="git-hash-pill">${escapeHTML(b.lastHash)}</span> ` : ""}
+                    ${escapeHTML(b.lastCommit || "")}
+                    ${b.lastDate ? ` <span style="color:var(--text-dim)">(${escapeHTML(b.lastDate)})</span>` : ""}
+                  </div>
+                ` : ""}
+              </div>
+              <div class="git-form-inline">
+                <button class="fmb-btn git-br-log" data-br="${escapeHTML(b.name)}">📜 履歴</button>
+                ${!b.isCurrent ? `<button class="fmb-btn primary git-br-checkout" data-br="${escapeHTML(b.name)}">切替 (Checkout)</button>` : ""}
+                ${!b.isCurrent ? `<button class="fmb-btn git-br-merge" data-br="${escapeHTML(b.name)}" title="'${escapeHTML(b.name)}' を現在の '${escapeHTML(g.branch)}' にマージ">現在のブランチへマージ</button>` : ""}
+                <button class="fmb-btn git-br-push" data-br="${escapeHTML(b.name)}">⬆ Push</button>
+                <button class="fmb-btn git-br-rename" data-br="${escapeHTML(b.name)}">名前変更</button>
+                ${!b.isCurrent ? `<button class="fmb-btn git-br-delete" data-br="${escapeHTML(b.name)}">🗑 削除</button>` : ""}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+
+        <div class="git-mgmt-card">
+          <h3>
+            <span>🌐 リモート追跡ブランチ一覧 (${remoteBranches.length})</span>
+            <button class="fmb-btn" id="btnFetchRemoteBranches">↻ Fetch で最新化</button>
+          </h3>
+          ${remoteBranches.length === 0
+            ? `<div style="font-size:12px;color:var(--text-muted)">リモート追跡ブランチはまだありません。「リモート &amp; Push / Pull」タブで origin を追加して Fetch または Push してください。</div>`
+            : remoteBranches.map((rb) => `
+              <div class="git-list-row">
+                <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <strong style="font-family:var(--editor-font)">🌐 ${escapeHTML(rb.name)}</strong>
+                    ${rb.lastHash ? `<span class="git-hash-pill">${escapeHTML(rb.lastHash)}</span>` : ""}
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-muted)">${escapeHTML(rb.lastCommit || "")} ${rb.lastDate ? `(${escapeHTML(rb.lastDate)})` : ""}</div>
+                </div>
+                <div class="git-form-inline">
+                  <button class="fmb-btn git-br-log" data-br="${escapeHTML(rb.name)}">📜 履歴</button>
+                  <button class="fmb-btn primary git-br-checkout" data-br="${escapeHTML(rb.name)}">ローカルへチェックアウトして追跡</button>
+                  <button class="fmb-btn git-br-merge" data-br="${escapeHTML(rb.name)}">現在のブランチへマージ</button>
+                </div>
+              </div>
+            `).join("")}
+        </div>
+      </div>
+    `;
+
+    $("btnCreateBranchExec").onclick = async () => {
+      const name = $("gitNewBrNameInput").value.trim();
+      const base = $("gitNewBrBaseSelect").value;
+      if (!name) {
+        toast("新しいブランチ名を入力してください");
+        $("gitNewBrNameInput").focus();
+        return;
+      }
+      try {
+        await api("/api/git/checkout", { body: { branch: name, create: true, startPoint: base } });
+        await refreshGitAndWorkspace({ reloadHistory: true });
+        renderGitCenterView();
+        toast(`新規ブランチ '${name}' を作成して切り替えました`);
+      } catch (err) {
+        toast("ブランチ作成失敗: " + err.message);
+      }
+    };
+    $("gitNewBrNameInput").onkeydown = (e) => {
+      if (e.key === "Enter") $("btnCreateBranchExec").click();
+    };
+    $("btnFetchRemoteBranches").onclick = () => runGitQuickSync("fetch");
+
+    bodyEl.querySelectorAll(".git-br-log").forEach((btn) => {
+      btn.onclick = async () => {
+        state.gitLogRef = btn.dataset.br;
+        state.gitSubtab = "history";
+        await loadGitHistoryData("");
+        renderGitCenterView();
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-br-checkout").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api("/api/git/checkout", { body: { branch: btn.dataset.br, create: false } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`ブランチ '${btn.dataset.br}' に切り替えました`);
+        } catch (err) {
+          toast("チェックアウト失敗: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-br-merge").forEach((btn) => {
+      btn.onclick = async () => {
+        const srcBr = btn.dataset.br;
+        const ok = await askConfirmModal({
+          title: "🌿 ブランチのマージ (git merge)",
+          message: `ブランチ '${srcBr}' の変更を現在のブランチ '${g.branch}' にマージしますか？`,
+          okLabel: "マージを実行",
+        });
+        if (!ok) return;
+        try {
+          const res = await api("/api/git/branch", { body: { action: "merge", branch: srcBr } });
+          state.gitLastOpLog = `[git merge ${srcBr}]\n${res.output || ""}`;
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`'${srcBr}' を '${g.branch}' にマージしました`);
+        } catch (err) {
+          toast("マージ失敗: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-br-push").forEach((btn) => {
+      btn.onclick = () => runGitQuickSync("push", { branch: btn.dataset.br, setUpstream: true });
+    });
+
+    bodyEl.querySelectorAll(".git-br-rename").forEach((btn) => {
+      btn.onclick = async () => {
+        const oldName = btn.dataset.br;
+        const newName = await askInputModal({
+          title: "🌿 ブランチ名の変更",
+          label: `'${oldName}' の新しいブランチ名:`,
+          defaultValue: oldName,
+        });
+        if (!newName || newName === oldName) return;
+        try {
+          await api("/api/git/branch", { body: { action: "rename", branch: oldName, newName } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`ブランチ名を '${newName}' に変更しました`);
+        } catch (err) {
+          toast("名前変更失敗: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-br-delete").forEach((btn) => {
+      btn.onclick = async () => {
+        const target = btn.dataset.br;
+        const ok = await askConfirmModal({
+          title: "🗑 ブランチの削除",
+          message: `ローカルブランチ '${target}' を削除しますか？`,
+          okLabel: "削除する",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api("/api/git/branch", { body: { action: "delete", branch: target, force: false } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`ブランチ '${target}' を削除しました`);
+        } catch (err) {
+          const forceOk = await askConfirmModal({
+            title: "⚠ 未マージブランチの強制削除 (-D)",
+            message: `${err.message}\n\n強制削除 (git branch -D ${target}) を実行しますか？`,
+            okLabel: "強制削除 (-D)",
+            danger: true,
+          });
+          if (!forceOk) return;
+          try {
+            await api("/api/git/branch", { body: { action: "delete", branch: target, force: true } });
+            await refreshGitAndWorkspace({ reloadHistory: true });
+            renderGitCenterView();
+            toast(`ブランチ '${target}' を強制削除しました`);
+          } catch (err2) {
+            toast("削除失敗: " + err2.message);
+          }
+        }
+      };
+    });
+  }
+
+  function renderGitRemotesSubtab(bodyEl, g) {
+    const remotes = g.remotes || [];
+    const remoteOpts = remotes.length
+      ? remotes.map((r) => `<option value="${escapeHTML(r.name)}">${escapeHTML(r.name)} (${escapeHTML(r.pushUrl || r.fetchUrl)})</option>`).join("")
+      : `<option value="">(先に下からリモートを追加してください)</option>`;
+    const branchOpts = (g.branches || [g.branch || "main"])
+      .map((b) => `<option value="${escapeHTML(b)}" ${b === g.branch ? "selected" : ""}>${escapeHTML(b)}</option>`)
+      .join("");
+
+    bodyEl.innerHTML = `
+      <div class="git-mgmt-page">
+        <div class="git-mgmt-card">
+          <h3>⇄ GUI リモート同期 (Fetch / Pull / Push)</h3>
+          <div class="git-form-inline">
+            <label style="font-size:12px;color:var(--text-muted)">対象リモート:</label>
+            <select id="gitSyncRemoteSel" class="ide-select">${remoteOpts}</select>
+            <label style="font-size:12px;color:var(--text-muted)">ブランチ:</label>
+            <select id="gitSyncBranchSel" class="ide-select">${branchOpts}</select>
+          </div>
+          <div class="git-form-inline" style="font-size:12px;color:var(--text-muted);gap:16px">
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer">
+              <input type="checkbox" id="chkPullRebase" />
+              <span>Pull 時に Rebase (--rebase)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer">
+              <input type="checkbox" id="chkPushSetUpstream" ${!g.repo?.upstream ? "checked" : ""} />
+              <span>Push 時に上流追跡を設定 (-u)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer">
+              <input type="checkbox" id="chkPushTags" />
+              <span>タグも一緒に送信 (--tags)</span>
+            </label>
+          </div>
+          <div class="git-form-inline">
+            <button class="fmb-btn" id="btnExecFetch">↻ Fetch (最新情報を取得)</button>
+            <button class="fmb-btn" id="btnExecPull">⬇ Pull (リモートから取得・統合)</button>
+            <button class="fmb-btn primary" id="btnExecPush">⬆ Push (リモートへ送信)</button>
+          </div>
+        </div>
+
+        <div class="git-mgmt-card">
+          <h3>🌐 登録済みリモート一覧 (${remotes.length})</h3>
+          ${remotes.length === 0
+            ? `<div style="font-size:12px;color:var(--text-muted)">まだリモートリポジトリが登録されていません。下のフォームから <code>origin</code> 等を追加してください。</div>`
+            : remotes.map((rm) => `
+              <div class="git-list-row">
+                <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1">
+                  <strong style="font-size:13px">🌐 ${escapeHTML(rm.name)}</strong>
+                  <div style="font-family:var(--editor-font);font-size:11.5px;color:var(--text-muted);word-break:break-all">Fetch: ${escapeHTML(rm.fetchUrl)}</div>
+                  ${rm.pushUrl && rm.pushUrl !== rm.fetchUrl ? `<div style="font-family:var(--editor-font);font-size:11.5px;color:var(--text-muted);word-break:break-all">Push : ${escapeHTML(rm.pushUrl)}</div>` : ""}
+                </div>
+                <div class="git-form-inline">
+                  <button class="fmb-btn git-rm-fetch" data-rm="${escapeHTML(rm.name)}">↻ Fetch</button>
+                  <button class="fmb-btn git-rm-seturl" data-rm="${escapeHTML(rm.name)}" data-url="${escapeHTML(rm.pushUrl || rm.fetchUrl)}">URL 変更</button>
+                  <button class="fmb-btn git-rm-rename" data-rm="${escapeHTML(rm.name)}">名前変更</button>
+                  <button class="fmb-btn git-rm-remove" data-rm="${escapeHTML(rm.name)}">🗑 削除</button>
+                </div>
+              </div>
+            `).join("")}
+
+          <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:12px;font-weight:600">+ 新しいリモートを追加 (git remote add)</div>
+            <div class="git-form-inline">
+              <input type="text" id="gitAddRemoteName" class="ide-input" style="width:140px" value="${remotes.some((r) => r.name === "origin") ? "upstream" : "origin"}" placeholder="リモート名 (origin)" />
+              <input type="text" id="gitAddRemoteUrl" class="ide-input" style="flex:1;min-width:240px" placeholder="リモート URL (例: https://github.com/user/repo.git またはローカルベアリポジトリパス)" />
+              <button class="fmb-btn primary" id="btnAddRemoteExec">+ リモートを追加</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="git-mgmt-card">
+          <h3>
+            <span>🖥 Git 通信・操作ログ</span>
+            ${state.gitLastOpLog ? `<button class="fmb-btn" id="btnClearGitOpLog">クリア</button>` : ""}
+          </h3>
+          <div class="git-log-output">${escapeHTML(state.gitLastOpLog || "(Fetch / Pull / Push / Commit などの実行結果ログがここに表示されます)")}</div>
+        </div>
+      </div>
+    `;
+
+    $("btnExecFetch").onclick = () => runGitQuickSync("fetch", { remote: $("gitSyncRemoteSel").value });
+    $("btnExecPull").onclick = () => runGitQuickSync("pull", {
+      remote: $("gitSyncRemoteSel").value,
+      branch: $("gitSyncBranchSel").value,
+      rebase: $("chkPullRebase").checked,
+    });
+    $("btnExecPush").onclick = () => runGitQuickSync("push", {
+      remote: $("gitSyncRemoteSel").value,
+      branch: $("gitSyncBranchSel").value,
+      setUpstream: $("chkPushSetUpstream").checked,
+      pushTags: $("chkPushTags").checked,
+    });
+
+    $("btnAddRemoteExec").onclick = async () => {
+      const name = $("gitAddRemoteName").value.trim();
+      const url = $("gitAddRemoteUrl").value.trim();
+      if (!name || !url) {
+        toast("リモート名と URL を入力してください");
+        return;
+      }
+      try {
+        const res = await api("/api/git/remote", { body: { action: "add", name, url } });
+        state.git = res.git;
+        state.gitLastOpLog = `[git remote add ${name} ${url}]\n${res.output || "追加完了"}`;
+        renderGitPanel();
+        renderGitCenterView();
+        toast(`リモート '${name}' を追加しました`);
+      } catch (err) {
+        toast("リモート追加エラー: " + err.message);
+      }
+    };
+
+    const btnClearLog = $("btnClearGitOpLog");
+    if (btnClearLog) {
+      btnClearLog.onclick = () => {
+        state.gitLastOpLog = "";
+        renderGitCenterView();
+      };
+    }
+
+    bodyEl.querySelectorAll(".git-rm-fetch").forEach((btn) => {
+      btn.onclick = () => runGitQuickSync("fetch", { remote: btn.dataset.rm });
+    });
+
+    bodyEl.querySelectorAll(".git-rm-seturl").forEach((btn) => {
+      btn.onclick = async () => {
+        const rm = btn.dataset.rm;
+        const url = await askInputModal({
+          title: `🌐 リモート '${rm}' の URL 変更`,
+          label: "新しいリモート URL を入力:",
+          defaultValue: btn.dataset.url || "",
+        });
+        if (!url) return;
+        try {
+          const res = await api("/api/git/remote", { body: { action: "set-url", name: rm, url } });
+          state.git = res.git;
+          renderGitPanel();
+          renderGitCenterView();
+          toast(`リモート '${rm}' の URL を更新しました`);
+        } catch (err) {
+          toast("URL 変更エラー: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-rm-rename").forEach((btn) => {
+      btn.onclick = async () => {
+        const rm = btn.dataset.rm;
+        const newName = await askInputModal({
+          title: "🌐 リモート名の変更",
+          label: `'${rm}' の新しい名前:`,
+          defaultValue: rm,
+        });
+        if (!newName || newName === rm) return;
+        try {
+          const res = await api("/api/git/remote", { body: { action: "rename", name: rm, newName } });
+          state.git = res.git;
+          renderGitPanel();
+          renderGitCenterView();
+          toast(`リモート名を '${newName}' に変更しました`);
+        } catch (err) {
+          toast("リモート名変更エラー: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-rm-remove").forEach((btn) => {
+      btn.onclick = async () => {
+        const rm = btn.dataset.rm;
+        const ok = await askConfirmModal({
+          title: "🗑 リモートの削除",
+          message: `リモート設定 '${rm}' をこのレポジトリから削除しますか？`,
+          okLabel: "削除する",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          const res = await api("/api/git/remote", { body: { action: "remove", name: rm } });
+          state.git = res.git;
+          renderGitPanel();
+          renderGitCenterView();
+          toast(`リモート '${rm}' を削除しました`);
+        } catch (err) {
+          toast("削除エラー: " + err.message);
+        }
+      };
+    });
+  }
+
+  function renderGitRepoSubtab(bodyEl, g) {
+    const stashes = g.stashes || [];
+    const tags = g.tags || [];
+
+    bodyEl.innerHTML = `
+      <div class="git-mgmt-page">
+        <div class="git-mgmt-card">
+          <h3>
+            <span>🏛 Git レポジトリ情報 &amp; コミット署名者設定</span>
+            <div class="git-form-inline">
+              <button class="fmb-btn" id="btnRepoRevealExplorer">📂 エクスプローラーで開く</button>
+              <button class="fmb-btn" id="btnRepoCloneAnother">📥 別リポジトリを Clone して開く...</button>
+            </div>
+          </h3>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;font-size:12px">
+            <div class="pe-kv-box">
+              <span class="pe-kv-label">レポジトリ名</span>
+              <span class="pe-kv-val">${escapeHTML(g.repo?.name || "-")}</span>
+            </div>
+            <div class="pe-kv-box">
+              <span class="pe-kv-label">レポジトリ ルートディレクトリ</span>
+              <span class="pe-kv-val" title="${escapeHTML(g.repo?.rootDir || "")}">${escapeHTML(g.repo?.rootDir || state.workspaceDir)}</span>
+            </div>
+            <div class="pe-kv-box">
+              <span class="pe-kv-label">現在の HEAD SHA</span>
+              <span class="pe-kv-val">${escapeHTML(g.repo?.headFullHash || g.repo?.headHash || "(未コミット)")}</span>
+            </div>
+            <div class="pe-kv-box">
+              <span class="pe-kv-label">総コミット数 / Git エンジン</span>
+              <span class="pe-kv-val">${g.repo?.totalCommits || 0} commits · ${escapeHTML(g.gitVersion || "git")}</span>
+            </div>
+          </div>
+
+          <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:12px;font-weight:600">👤 このレポジトリの Git Author 設定 (git config user.name / user.email)</div>
+            <div class="git-form-inline">
+              <input type="text" id="gitCfgUserName" class="ide-input" style="min-width:190px;flex:1" value="${escapeHTML(g.repo?.userName || "")}" placeholder="user.name (例: Gleam Developer)" />
+              <input type="text" id="gitCfgUserEmail" class="ide-input" style="min-width:220px;flex:1" value="${escapeHTML(g.repo?.userEmail || "")}" placeholder="user.email (例: dev@example.com)" />
+              <button class="fmb-btn primary" id="btnSaveGitUserCfg">💾 設定を保存</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="git-mgmt-card">
+          <h3>📦 Stash (作業変更の一時退避: ${stashes.length})</h3>
+          <div class="git-form-inline">
+            <input type="text" id="gitStashMsgInput" class="ide-input" style="flex:1;min-width:220px" placeholder="Stash メモ (例: WIP: BEAM アクター調整中)" />
+            <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted);cursor:pointer">
+              <input type="checkbox" id="chkStashUntracked" checked />
+              <span>未追跡ファイルも含める (-u)</span>
+            </label>
+            <button class="fmb-btn primary" id="btnStashPushExec">📦 現在の変更を Stash</button>
+          </div>
+          ${stashes.length === 0
+            ? `<div style="font-size:12px;color:var(--text-muted)">現在退避されている Stash はありません。</div>`
+            : stashes.map((st) => `
+              <div class="git-list-row">
+                <div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <span class="git-hash-pill">${escapeHTML(st.ref)}</span>
+                    <strong>${escapeHTML(st.message || "(no message)")}</strong>
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted)">ブランチ: ${escapeHTML(st.branch || "-")} · ${escapeHTML(st.date || "")}</div>
+                </div>
+                <div class="git-form-inline">
+                  <button class="fmb-btn git-stash-show" data-ref="${escapeHTML(st.ref)}">差分を表示</button>
+                  <button class="fmb-btn primary git-stash-pop" data-ref="${escapeHTML(st.ref)}">Pop (復元して削除)</button>
+                  <button class="fmb-btn git-stash-apply" data-ref="${escapeHTML(st.ref)}">Apply (残したまま復元)</button>
+                  <button class="fmb-btn git-stash-drop" data-ref="${escapeHTML(st.ref)}">🗑 Drop</button>
+                </div>
+              </div>
+            `).join("")}
+          <div id="gitStashDiffBox"></div>
+        </div>
+
+        <div class="git-mgmt-card">
+          <h3>🏷 タグ管理 (${tags.length})</h3>
+          <div class="git-form-inline">
+            <input type="text" id="gitTagNameInput" class="ide-input" style="width:150px" placeholder="タグ名 (例: v0.1.0)" />
+            <input type="text" id="gitTagTargetInput" class="ide-input" style="width:160px" placeholder="対象 (空欄で HEAD)" />
+            <input type="text" id="gitTagMsgInput" class="ide-input" style="flex:1;min-width:190px" placeholder="注釈メッセージ (任意)" />
+            <button class="fmb-btn primary" id="btnCreateTagExec">+ タグ作成</button>
+            ${tags.length > 0 ? `<button class="fmb-btn" id="btnPushAllTags">⬆ タグをリモートへ Push</button>` : ""}
+          </div>
+          ${tags.length === 0
+            ? `<div style="font-size:12px;color:var(--text-muted)">まだタグは作成されていません。</div>`
+            : tags.map((tg) => `
+              <div class="git-list-row">
+                <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;flex:1">
+                  <span class="git-ref-tag tag">🏷 ${escapeHTML(tg.name)}</span>
+                  ${tg.hash ? `<span class="git-hash-pill">${escapeHTML(tg.hash)}</span>` : ""}
+                  <span style="color:var(--text-muted)">${escapeHTML(tg.subject || "")}</span>
+                  ${tg.date ? `<span style="color:var(--text-dim);font-size:11px">(${escapeHTML(tg.date)})</span>` : ""}
+                </div>
+                <div class="git-form-inline">
+                  <button class="fmb-btn git-tag-inspect" data-tag="${escapeHTML(tg.name)}">📜 コミット差分を表示</button>
+                  <button class="fmb-btn git-tag-del" data-tag="${escapeHTML(tg.name)}">🗑 削除</button>
+                </div>
+              </div>
+            `).join("")}
+        </div>
+      </div>
+    `;
+
+    $("btnRepoRevealExplorer").onclick = () => revealInExplorer("");
+    $("btnRepoCloneAnother").onclick = () => promptGitCloneModal();
+
+    $("btnSaveGitUserCfg").onclick = async () => {
+      const userName = $("gitCfgUserName").value.trim();
+      const userEmail = $("gitCfgUserEmail").value.trim();
+      try {
+        const res = await api("/api/git/config", { body: { userName, userEmail } });
+        state.git = res.git;
+        renderGitPanel();
+        renderGitCenterView();
+        toast("Git ユーザー設定 (user.name / user.email) を保存しました");
+      } catch (err) {
+        toast("設定保存失敗: " + err.message);
+      }
+    };
+
+    $("btnStashPushExec").onclick = async () => {
+      if ((g.changes || []).length === 0) {
+        toast("退避する変更がありません");
+        return;
+      }
+      try {
+        await api("/api/git/stash", {
+          body: {
+            action: "push",
+            message: $("gitStashMsgInput").value.trim(),
+            includeUntracked: $("chkStashUntracked").checked,
+          },
+        });
+        await refreshGitAndWorkspace({ reloadHistory: true });
+        renderGitCenterView();
+        toast("変更を Stash に退避しました");
+      } catch (err) {
+        toast("Stash エラー: " + err.message);
+      }
+    };
+
+    bodyEl.querySelectorAll(".git-stash-show").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await api("/api/git/stash", { body: { action: "show", ref: btn.dataset.ref } });
+          $("gitStashDiffBox").innerHTML = `
+            <div class="git-diff-file-card" style="margin-top:6px">
+              <div class="git-diff-file-hdr">
+                <strong>📦 ${escapeHTML(btn.dataset.ref)} の退避コード差分</strong>
+              </div>
+              ${renderParsedDiffHTML(res.output || "", state.gitDiffMode)}
+            </div>
+          `;
+        } catch (err) {
+          toast("Stash 差分取得失敗: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-stash-pop").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api("/api/git/stash", { body: { action: "pop", ref: btn.dataset.ref } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`${btn.dataset.ref} を復元 (Pop) しました`);
+        } catch (err) {
+          toast("Stash Pop 失敗: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-stash-apply").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api("/api/git/stash", { body: { action: "apply", ref: btn.dataset.ref } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`${btn.dataset.ref} を適用 (Apply) しました`);
+        } catch (err) {
+          toast("Stash Apply 失敗: " + err.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-stash-drop").forEach((btn) => {
+      btn.onclick = async () => {
+        const ok = await askConfirmModal({
+          title: "🗑 Stash の削除",
+          message: `'${btn.dataset.ref}' を完全に破棄しますか？`,
+          okLabel: "破棄する",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api("/api/git/stash", { body: { action: "drop", ref: btn.dataset.ref } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`${btn.dataset.ref} を削除しました`);
+        } catch (err) {
+          toast("Stash 削除失敗: " + err.message);
+        }
+      };
+    });
+
+    $("btnCreateTagExec").onclick = async () => {
+      const name = $("gitTagNameInput").value.trim();
+      const target = $("gitTagTargetInput").value.trim();
+      const message = $("gitTagMsgInput").value.trim();
+      if (!name) {
+        toast("タグ名を入力してください");
+        $("gitTagNameInput").focus();
+        return;
+      }
+      try {
+        await api("/api/git/tag", { body: { action: "create", name, target, message } });
+        await refreshGitAndWorkspace({ reloadHistory: true });
+        renderGitCenterView();
+        toast(`タグ '${name}' を作成しました`);
+      } catch (err) {
+        toast("タグ作成失敗: " + err.message);
+      }
+    };
+
+    const btnPushTags = $("btnPushAllTags");
+    if (btnPushTags) {
+      btnPushTags.onclick = () => runGitQuickSync("push", { pushTags: true });
+    }
+
+    bodyEl.querySelectorAll(".git-tag-inspect").forEach((btn) => {
+      btn.onclick = async () => {
+        state.gitSubtab = "history";
+        await loadGitHistoryData(btn.dataset.tag);
+        renderGitCenterView();
+      };
+    });
+
+    bodyEl.querySelectorAll(".git-tag-del").forEach((btn) => {
+      btn.onclick = async () => {
+        const tg = btn.dataset.tag;
+        const ok = await askConfirmModal({
+          title: "🗑 タグの削除",
+          message: `ローカルタグ '${tg}' を削除しますか？`,
+          okLabel: "削除する",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api("/api/git/tag", { body: { action: "delete", name: tg } });
+          await refreshGitAndWorkspace({ reloadHistory: true });
+          renderGitCenterView();
+          toast(`タグ '${tg}' を削除しました`);
+        } catch (err) {
+          toast("タグ削除失敗: " + err.message);
+        }
+      };
+    });
   }
 
   // ==================== SPLIT EDITOR ====================
@@ -4785,6 +6758,15 @@
     { id: "edit.find", label: "Find: ファイル内検索と置換", kb: "Ctrl+F", run: () => toggleFindWidget(true) },
     { id: "sidebar.search", label: "Search: ワークスペース全文検索・一括置換", kb: "Ctrl+Shift+F", run: () => { activateSidebar("search"); $("wsSearchInput").focus(); } },
     { id: "sidebar.packages", label: "Extensions: Hex パッケージ・拡張機能マーケットプレイスを表示", kb: "Ctrl+Shift+X", run: () => { activateSidebar("packages"); $("pkgSearchInput").focus(); } },
+    { id: "git.history", label: "Git: 変更履歴 & コード変更差分インスペクタを開く", kb: "Ctrl+Shift+H", run: () => openGitCenter("history") },
+    { id: "git.panel", label: "Git: ソース管理サイドバーを表示", kb: "Ctrl+Shift+G", run: () => activateSidebar("git") },
+    { id: "git.push", label: "Git: Push (ローカルコミットをリモートへ送信)", run: () => runGitQuickSync("push") },
+    { id: "git.pull", label: "Git: Pull (リモートから変更を取得・統合)", run: () => runGitQuickSync("pull") },
+    { id: "git.fetch", label: "Git: Fetch (リモートの最新情報を取得)", run: () => runGitQuickSync("fetch") },
+    { id: "git.branches", label: "Git: ブランチ管理・切替・マージを開く", run: () => openGitCenter("branches") },
+    { id: "git.remotes", label: "Git: リモート管理 (origin 等) & Push/Pull 設定を開く", run: () => openGitCenter("remotes") },
+    { id: "git.repo", label: "Git: レポジトリ設定・Stash・タグ管理を開く", run: () => openGitCenter("repo") },
+    { id: "git.clone", label: "Git: リモートリポジトリを Clone して開く...", run: () => promptGitCloneModal() },
     { id: "view.split", label: "View: 分割エディタ切替", kb: "Ctrl+\\", run: () => { state.splitOpen = !state.splitOpen; state.secondaryMode = "file"; renderSecondarySplit(); } },
     { id: "view.inspector", label: "View: ターゲット変換コード & VM インスペクタ表示切替", run: () => toggleRightInspector() },
     { id: "view.minimap", label: "View: ミニマップ表示切替", run: () => { state.settings.minimap = !state.settings.minimap; applySettingsToDOM(); renderEditorLayer(); } },
@@ -5380,7 +7362,9 @@
     $("btnWsSearch").onclick = () => runWorkspaceSearch();
     $("wsSearchInput").onkeydown = (e) => { if (e.key === "Enter") runWorkspaceSearch(); };
     $("btnWsReplaceAll").onclick = () => runWorkspaceReplaceAll();
-    $("btnGitRefresh").onclick = () => refreshFileTree();
+    $("btnGitRefresh").onclick = () => refreshGitAndWorkspace({ reloadHistory: true });
+    const btnOpenGitCenter = $("btnOpenGitCenter");
+    if (btnOpenGitCenter) btnOpenGitCenter.onclick = () => openGitCenter("history");
 
     // Debugger Controls
     $("btnDbgStart").onclick = () => startDebugging();
@@ -5483,6 +7467,9 @@
     };
 
     // Statusbar Clicks
+    $("stBranch").onclick = () => openGitCenter(state.git?.isRepo ? "branches" : "repo");
+    const stGitSync = $("stGitSync");
+    if (stGitSync) stGitSync.onclick = () => openGitCenter("remotes");
     $("stDiagnostics").onclick = () => activateBottomTab("problems");
     $("stCursor").onclick = () => promptGoToLine();
     $("stTheme").onclick = () => cycleTheme();
@@ -5588,7 +7575,13 @@
         e.preventDefault();
         activateSidebar("packages");
         $("pkgSearchInput").focus();
-      } else if (ctrl && (e.key === "g" || e.key === "G")) {
+      } else if (ctrl && e.shiftKey && (e.key === "G" || e.key === "g")) {
+        e.preventDefault();
+        activateSidebar("git");
+      } else if (ctrl && e.shiftKey && (e.key === "H" || e.key === "h")) {
+        e.preventDefault();
+        openGitCenter("history");
+      } else if (ctrl && !e.shiftKey && (e.key === "g" || e.key === "G")) {
         e.preventDefault();
         promptGoToLine();
       } else if (ctrl && (e.key === "j" || e.key === "J")) {

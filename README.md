@@ -45,7 +45,7 @@
 | **Node.js** (`node`)<br>*(または `deno` / `bun`)* | 任意（推奨） | Node.js 18 LTS 以降 | **JavaScript モード**で生成した ES Modules (`.mjs`) および JS FFI を実機 V8 ランタイム上でネイティブ実行・ユニットテスト実行します。（未導入時は内蔵エバリュエータで評価） |
 | **Gleam CLI** (`gleam`) | 任意 | Gleam 1.0 以降 | 公式 `gleam build` / `gleam run` / `gleam format` と自動連携し、Hex.pm パッケージの実機取得・ビルドを行います。（未導入時は内蔵 Go コンパイラ & AST フォーマッタが処理） |
 | **Erlang/OTP** (`erl`) | 任意 | OTP 26 以降 | 公式 `gleam` CLI と組み合わせて **BEAM モード**の実機 Erlang VM 実行を行います。（未導入時は内蔵 Go BEAM アクター VM が軽量プロセス・PID・Subject 通信を実行・可視化） |
-| **Git** (`git`) | 任意（推奨） | Git 2.30 以降 | 左サイドバー「ソース管理 (Git)」パネルでの `git init`、Stage / Unstage、Unified Diff 差分表示、コミット、ブランチ作成・切替機能を有効化します。 |
+| **Git** (`git`) | 任意（推奨） | Git 2.30 以降 | GUI による完全な Git 操作（変更履歴タイムライン、コミットごとの左右比較 Before/After・統合コード差分、Stage / Unstage / 破棄、Commit / Amend / Revert、Push / Pull / Fetch、ブランチ作成・切替・マージ・削除、リモート `origin` 管理、Stash・タグ・`git init`・`git clone`）を有効化します。 |
 
 > **確認方法**: IDE 起動後、画面左下のステータスバー（例: `Go Native Gleam Engine · Node v24.x.x`）で現在自動検出されているランタイムを一目で確認できます。
 
@@ -107,7 +107,10 @@ Gleam コード以外の実務ファイルも同じワークスペース内で�
 - **言語インテリジェンス**: オートコンプリート (`Ctrl+Space`)、型シグネチャ＆ドキュメントホバー、定義へ移動 (`F12` / `Ctrl+Click`)、参照検索 (`Shift+F12`)、クロスファイル・シンボルリネーム (`F2`)、AST コード整形 (`Shift+Alt+F`)。
 - **ステップデバッガ & 両ターゲット比較テスト**: ブレークポイント、Step Over/Into/Out、ローカル変数・Watch 式評価、JavaScript vs BEAM 両ターゲット一括テスト比較。
 - **VS Code 風 Hex パッケージ拡張機能マーケットプレイス**: パッケージ概要、ターゲット対応状況、提供モジュールと API シグネチャ、実践サンプルコードのワンクリック展開、依存関係・更新履歴を詳細確認して `gleam.toml` を管理。
-- **対話型 Gleam REPL・統合ターミナル・Git ソース管理・5 種のカラーテーマ**（標準: `VS Code Dark Modern`）。
+- **完全 GUI 対応 Git 管理センター & 変更履歴コード差分インスペクタ (`Ctrl+Shift+H` / `Ctrl+Shift+G`)**:
+  - **変更履歴 & コード変更差分**: コミットタイムラインから任意の履歴を選択すると、変更ファイル一覧・追加/削除行数に加え、**左右比較（変更前 Before / 変更後 After）** と **統合差分（Unified Diff）** を切り替えて「どのコミットでどんなコード変更をしたか」や当時のファイル全文スナップショットを確認可能。
+  - **一通りの Git 操作を GUI 完結**: `git init` / `git clone`、Stage / Unstage / 変更破棄、Commit / `--amend` / `Commit & Push` / `Revert`、**Push / Pull / Fetch**（上流 `-u` 自動設定・`--rebase` 対応）、**ブランチ管理**（作成・切替・マージ・名前変更・削除・リモート追跡）、**リモート管理**（`origin` 等の追加・URL 変更・削除）、**レポジトリ設定・Stash・タグ管理**に対応。
+- **対話型 Gleam REPL・統合ターミナル・5 種のカラーテーマ**（標準: `VS Code Dark Modern`）。
 
 ---
 
@@ -131,6 +134,8 @@ Gleam コード以外の実務ファイルも同じワークスペース内で�
 | `Ctrl+F` / `Ctrl+Shift+F` | ファイル内検索・置換 / ワークスペース全文検索・一括置換 |
 | `Ctrl+\` / `Ctrl+J` | 分割エディタ表示切替 / 下部パネル表示切替 |
 | `Ctrl+Shift+X` | Hex パッケージ拡張機能パネルを表示 |
+| `Ctrl+Shift+G` | Git ソース管理サイドバーを表示 |
+| `Ctrl+Shift+H` | **Git 管理センター（変更履歴 & 左右比較コード差分・ブランチ・リモート）** を開く |
 | `Ctrl+,` | IDE 設定モーダルを開く |
 
 ---

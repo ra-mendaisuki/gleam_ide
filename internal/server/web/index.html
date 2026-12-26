@@ -84,6 +84,24 @@
             </div>
           </div>
 
+          <div class="menu-item" data-menu="git">
+            <span>Git</span>
+            <div class="menu-dropdown">
+              <button data-cmd="git.history">変更履歴 &amp; コード差分インスペクタ <kbd>Ctrl+Shift+H</kbd></button>
+              <button data-cmd="git.panel">ソース管理サイドバーを表示 <kbd>Ctrl+Shift+G</kbd></button>
+              <hr />
+              <button data-cmd="git.push">⬆ Push (リモートへ送信)</button>
+              <button data-cmd="git.pull">⬇ Pull (リモートから取得・統合)</button>
+              <button data-cmd="git.fetch">↻ Fetch (リモート最新情報を取得)</button>
+              <hr />
+              <button data-cmd="git.branches">🌿 ブランチ管理・切替・マージ...</button>
+              <button data-cmd="git.remotes">🌐 リモート管理 (origin 等)...</button>
+              <button data-cmd="git.repo">🏛 レポジトリ設定・Stash・タグ...</button>
+              <hr />
+              <button data-cmd="git.clone">📥 リポジトリを Clone して開く...</button>
+            </div>
+          </div>
+
           <div class="menu-item" data-menu="run">
             <span>実行・ビルド</span>
             <div class="menu-dropdown">
@@ -223,6 +241,7 @@
           <div class="side-header">
             <span>ソース管理 (GIT)</span>
             <div class="side-actions">
+              <button class="mini-btn" id="btnOpenGitCenter" title="Git 管理センター・変更履歴・コード差分を中央画面で開く (Ctrl+Shift+H)">📜 履歴・管理</button>
               <button class="mini-btn" id="btnGitRefresh" title="Git 状態更新">↻</button>
             </div>
           </div>
@@ -410,6 +429,9 @@
         <!-- MULTI-FORMAT SPECIALIZED VIEWERS & EDITORS (PDF / RAINBOW CSV TABLE / PE & BINARY HEX EDITOR / IMAGE) -->
         <div id="specialFileView" class="special-file-view hidden"></div>
 
+        <!-- COMPREHENSIVE GIT STUDIO CENTER (COMMIT HISTORY, SIDE-BY-SIDE CODE DIFFS, BRANCHES, REMOTES, PUSH/PULL, REPO) -->
+        <div id="gitCenterView" class="git-center-view hidden"></div>
+
         <div class="splitter-h" id="bottomPanelResizer" title="ドラッグしてボトムパネルの高さを調整 (ダブルクリックで標準高さにリセット)"></div>
 
         <!-- ==================== BOTTOM PANEL (PROBLEMS / OUTPUT / REPL / TERMINAL) ==================== -->
@@ -524,7 +546,8 @@
     <!-- ==================== BOTTOM STATUS BAR ==================== -->
     <footer class="statusbar">
       <div class="status-left">
-        <span class="status-item" id="stBranch" title="Git ブランチ">🌿 main</span>
+        <span class="status-item clickable" id="stBranch" title="クリックして Git ブランチ管理を開く">🌿 main</span>
+        <span class="status-item clickable hidden" id="stGitSync" title="クリックして Git Push / Pull 同期を開く">↑0 ↓0</span>
         <span class="status-item clickable" id="stDiagnostics" title="問題パネルを表示">✕ 0  ⚠ 0</span>
         <span class="status-item" id="stToolchain" title="検出されたランタイムとエンジン">Engine: Loading...</span>
       </div>

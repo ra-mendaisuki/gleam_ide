@@ -3,9 +3,13 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -326,5 +330,310 @@ func TestMultiFormatFilesPDFCSVJSONAndExeNoFreeze(t *testing.T) {
 	ide.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 Bad Request for invalid trailing-comma JSON format, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+}
+
+func TestGitFullWorkflowHistoryDiffBranchesRemotesPushPull(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not found in PATH")
+	}
+
+	cleanChmod := func(dir string) {
+		_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				_ = os.Chmod(p, 0666)
+			}
+			return nil
+		})
+	}
+
+	wsDir := t.TempDir()
+	remoteParent := t.TempDir()
+	remoteBareDir := filepath.Join(remoteParent, "origin.git")
+	cloneDestDir := filepath.Join(t.TempDir(), "cloned_workspace")
+	t.Cleanup(func() {
+		cleanChmod(wsDir)
+		cleanChmod(remoteParent)
+		cleanChmod(cloneDestDir)
+	})
+
+	// Create a real bare remote Git repository served over Smart HTTP (git http-backend)
+	// to exercise remotes, push, fetch, pull, and clone end-to-end without MSYS sh.exe!
+	if out, err := exec.Command(gitBin, "init", "--bare", remoteBareDir).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v (%s)", err, string(out))
+	}
+	_, _ = exec.Command(gitBin, "-C", remoteBareDir, "symbolic-ref", "HEAD", "refs/heads/main").CombinedOutput()
+	if out, err := exec.Command(gitBin, "-C", remoteBareDir, "config", "http.receivepack", "true").CombinedOutput(); err != nil {
+		t.Fatalf("git config http.receivepack failed: %v (%s)", err, string(out))
+	}
+	t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+	t.Setenv("no_proxy", "127.0.0.1,localhost")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("GCM_INTERACTIVE", "never")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "credential.helper")
+	t.Setenv("GIT_CONFIG_VALUE_0", "")
+
+	gitHTTPSrv := httptest.NewServer(&cgi.Handler{
+		Path:   gitBin,
+		Args:   []string{"http-backend"},
+		Dir:    remoteParent,
+		Stderr: io.Discard,
+		Env: []string{
+			"GIT_PROJECT_ROOT=" + filepath.ToSlash(remoteParent),
+			"GIT_HTTP_EXPORT_ALL=1",
+		},
+		InheritEnv: []string{"SYSTEMROOT", "SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "USERPROFILE"},
+	})
+	defer func() {
+		gitHTTPSrv.CloseClientConnections()
+		gitHTTPSrv.Close()
+	}()
+	remoteURL := gitHTTPSrv.URL + "/origin.git"
+
+	ide, err := NewIDEServer(wsDir)
+	if err != nil {
+		t.Fatalf("NewIDEServer failed: %v", err)
+	}
+
+	// 1. Initialize repository & configure local author via GUI API
+	initRes := doJSONReq(t, ide, http.MethodPost, "/api/git/init", map[string]any{"defaultBranch": "main"})
+	gitSt := initRes["git"].(map[string]any)
+	if gitSt["isRepo"] != true {
+		t.Fatalf("expected isRepo=true after /api/git/init, got %+v", gitSt)
+	}
+	primaryBranch := gitSt["branch"].(string)
+
+	cfgRes := doJSONReq(t, ide, http.MethodPost, "/api/git/config", map[string]any{
+		"userName":  "Gleam Studio Tester",
+		"userEmail": "tester@gleam-studio.local",
+	})
+	repoInfo := cfgRes["git"].(map[string]any)["repo"].(map[string]any)
+	if repoInfo["userName"] != "Gleam Studio Tester" || repoInfo["userEmail"] != "tester@gleam-studio.local" {
+		t.Fatalf("unexpected git user config: %+v", repoInfo)
+	}
+
+	// 2. Stage all & create initial commit
+	doJSONReq(t, ide, http.MethodPost, "/api/git/stage", map[string]any{"all": true})
+	c1Res := doJSONReq(t, ide, http.MethodPost, "/api/git/commit", map[string]any{
+		"message": "Initial project baseline",
+	})
+	commitsAfterC1 := c1Res["git"].(map[string]any)["recentCommits"].([]any)
+	if len(commitsAfterC1) != 1 {
+		t.Fatalf("expected 1 commit after initial commit, got %d", len(commitsAfterC1))
+	}
+	firstCommitHash := commitsAfterC1[0].(map[string]any)["fullHash"].(string)
+
+	// 3. Modify an existing Gleam source file AND create an untracked file; verify working-tree diff & commit history code diff!
+	origFile := doJSONReq(t, ide, http.MethodGet, "/api/files/read?path=src/gleam_showcase.gleam", nil)["content"].(string)
+	modifiedFile := origFile + "\npub fn git_history_probe() -> Int {\n  42\n}\n"
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/gleam_showcase.gleam",
+		"content": modifiedFile,
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/untracked_note.gleam",
+		"content": "pub const version_label = \"v2\"\n",
+	})
+
+	// Untracked diff should synthesize '+' lines cleanly
+	untrackedDiff := doJSONReq(t, ide, http.MethodGet, "/api/git/diff?path=src/untracked_note.gleam&staged=false", nil)
+	if !strings.Contains(untrackedDiff["diff"].(string), "+pub const version_label = \"v2\"") {
+		t.Fatalf("expected synthesized + diff for untracked file, got:\n%s", untrackedDiff["diff"])
+	}
+
+	doJSONReq(t, ide, http.MethodPost, "/api/git/stage", map[string]any{"all": true})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/commit", map[string]any{
+		"message": "Add git_history_probe and untracked_note",
+	})
+
+	// 4. Inspect commit history (/api/git/log) and exact per-commit code changes (/api/git/show & /api/git/file-at)
+	logRes := doJSONReq(t, ide, http.MethodGet, "/api/git/log?ref=--all&limit=20", nil)
+	logCommits := logRes["commits"].([]any)
+	if len(logCommits) < 2 {
+		t.Fatalf("expected >= 2 commits in /api/git/log, got %d", len(logCommits))
+	}
+	secondCommitHash := logCommits[0].(map[string]any)["fullHash"].(string)
+
+	showRes := doJSONReq(t, ide, http.MethodGet, "/api/git/show?hash="+url.QueryEscape(secondCommitHash), nil)
+	if showRes["subject"] != "Add git_history_probe and untracked_note" {
+		t.Fatalf("unexpected commit subject: %v", showRes["subject"])
+	}
+	if showRes["totalAdditions"].(float64) < 4 {
+		t.Fatalf("expected totalAdditions >= 4, got %v", showRes["totalAdditions"])
+	}
+	changedFiles := showRes["files"].([]any)
+	if len(changedFiles) != 2 {
+		t.Fatalf("expected 2 changed files in second commit, got %d", len(changedFiles))
+	}
+	foundProbePatch := false
+	for _, rawF := range changedFiles {
+		fm := rawF.(map[string]any)
+		if fm["path"] == "src/gleam_showcase.gleam" && strings.Contains(fm["patch"].(string), "+pub fn git_history_probe() -> Int {") {
+			foundProbePatch = true
+		}
+	}
+	if !foundProbePatch {
+		t.Fatalf("expected per-file patch in /api/git/show to contain '+pub fn git_history_probe() -> Int {', got %+v", changedFiles)
+	}
+
+	// Historical file snapshot at first commit must NOT contain git_history_probe
+	snapRes := doJSONReq(t, ide, http.MethodGet, "/api/git/file-at?hash="+url.QueryEscape(firstCommitHash)+"&path=src/gleam_showcase.gleam", nil)
+	if strings.Contains(snapRes["content"].(string), "git_history_probe") {
+		t.Fatalf("expected historical snapshot at first commit not to contain second commit's function")
+	}
+
+	// 5. Branch creation, rename, commit, merge back into primary branch, and delete feature branch
+	doJSONReq(t, ide, http.MethodPost, "/api/git/checkout", map[string]any{
+		"branch": "feature/draft-gui",
+		"create": true,
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/branch", map[string]any{
+		"action":  "rename",
+		"branch":  "feature/draft-gui",
+		"newName": "feature/branch-gui-test",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/feature_mod.gleam",
+		"content": "pub fn feature_flag() -> Bool {\n  True\n}\n",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/stage", map[string]any{"all": true})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/commit", map[string]any{"message": "Implement feature_mod on branch"})
+
+	doJSONReq(t, ide, http.MethodPost, "/api/git/checkout", map[string]any{
+		"branch": primaryBranch,
+		"create": false,
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/branch", map[string]any{
+		"action": "merge",
+		"branch": "feature/branch-gui-test",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/branch", map[string]any{
+		"action": "delete",
+		"branch": "feature/branch-gui-test",
+	})
+
+	// 6. Stash (push, show, pop), Discard, Tag (create/delete), Revert, and Remote CRUD (add/set-url/rename/remove)
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/stash_temp.gleam",
+		"content": "pub const temp_val = 99\n",
+	})
+	stashPush := doJSONReq(t, ide, http.MethodPost, "/api/git/stash", map[string]any{
+		"action":           "push",
+		"message":          "WIP stash test",
+		"includeUntracked": true,
+	})
+	if len(stashPush["git"].(map[string]any)["stashes"].([]any)) != 1 {
+		t.Fatalf("expected 1 stash entry after push")
+	}
+	stashShow := doJSONReq(t, ide, http.MethodPost, "/api/git/stash", map[string]any{
+		"action": "show",
+		"ref":    "stash@{0}",
+	})
+	if !strings.Contains(stashShow["output"].(string), "stash_temp.gleam") {
+		t.Fatalf("expected stash show diff to mention stash_temp.gleam, got: %s", stashShow["output"])
+	}
+	stashPop := doJSONReq(t, ide, http.MethodPost, "/api/git/stash", map[string]any{
+		"action": "pop",
+		"ref":    "stash@{0}",
+	})
+	if len(stashPop["git"].(map[string]any)["stashes"].([]any)) != 0 {
+		t.Fatalf("expected 0 stash entries after pop")
+	}
+	doJSONReq(t, ide, http.MethodPost, "/api/git/discard", map[string]any{
+		"path":      "src/stash_temp.gleam",
+		"untracked": true,
+	})
+
+	// Tag create -> delete -> create release tag
+	doJSONReq(t, ide, http.MethodPost, "/api/git/tag", map[string]any{
+		"action": "create",
+		"name":   "v0.0.1-temp",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/tag", map[string]any{
+		"action": "delete",
+		"name":   "v0.0.1-temp",
+	})
+	tagRes := doJSONReq(t, ide, http.MethodPost, "/api/git/tag", map[string]any{
+		"action":  "create",
+		"name":    "v0.1.0",
+		"message": "First tagged release",
+	})
+	if len(tagRes["git"].(map[string]any)["tags"].([]any)) != 1 {
+		t.Fatalf("expected 1 git tag created")
+	}
+
+	// Commit & Revert verification
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/revert_me.gleam",
+		"content": "pub const bad_change = 1\n",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/stage", map[string]any{"all": true})
+	revCommitRes := doJSONReq(t, ide, http.MethodPost, "/api/git/commit", map[string]any{"message": "Temporary bad commit"})
+	badCommitHash := revCommitRes["git"].(map[string]any)["recentCommits"].([]any)[0].(map[string]any)["fullHash"].(string)
+	revRes := doJSONReq(t, ide, http.MethodPost, "/api/git/revert", map[string]any{"hash": badCommitHash})
+	latestSubj := revRes["git"].(map[string]any)["recentCommits"].([]any)[0].(map[string]any)["subject"].(string)
+	if !strings.Contains(latestSubj, "Revert") {
+		t.Fatalf("expected revert commit subject, got %q", latestSubj)
+	}
+
+	// Remote management CRUD (add -> set-url -> rename -> remove -> add origin)
+	doJSONReq(t, ide, http.MethodPost, "/api/git/remote", map[string]any{
+		"action": "add",
+		"name":   "temp_rem",
+		"url":    "https://example.com/old.git",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/remote", map[string]any{
+		"action": "set-url",
+		"name":   "temp_rem",
+		"url":    "https://example.com/new.git",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/remote", map[string]any{
+		"action":  "rename",
+		"name":    "temp_rem",
+		"newName": "upstream_test",
+	})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/remote", map[string]any{
+		"action": "remove",
+		"name":   "upstream_test",
+	})
+	remRes := doJSONReq(t, ide, http.MethodPost, "/api/git/remote", map[string]any{
+		"action": "add",
+		"name":   "origin",
+		"url":    remoteURL,
+	})
+	remotes := remRes["git"].(map[string]any)["remotes"].([]any)
+	if len(remotes) != 1 || remotes[0].(map[string]any)["name"] != "origin" {
+		t.Fatalf("expected origin remote registered, got %+v", remotes)
+	}
+
+	// 7. Real HTTP Push (with automatic -u tracking & tags), Fetch, Pull, and Clone!
+	pushRes := doJSONReq(t, ide, http.MethodPost, "/api/git/push", map[string]any{
+		"remote":      "origin",
+		"branch":      primaryBranch,
+		"setUpstream": true,
+		"pushTags":    true,
+	})
+	pushedRepo := pushRes["git"].(map[string]any)["repo"].(map[string]any)
+	if pushedRepo["upstream"] != "origin/"+primaryBranch {
+		t.Fatalf("expected upstream 'origin/%s' after push, got %+v", primaryBranch, pushedRepo)
+	}
+
+	doJSONReq(t, ide, http.MethodPost, "/api/git/fetch", map[string]any{"remote": "origin", "prune": true})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/pull", map[string]any{"remote": "origin", "branch": primaryBranch})
+
+	cloneState := doJSONReq(t, ide, http.MethodPost, "/api/git/clone", map[string]any{
+		"url":     remoteURL,
+		"destDir": cloneDestDir,
+	})
+	clonedGit := cloneState["git"].(map[string]any)
+	if clonedGit["isRepo"] != true {
+		t.Fatalf("expected cloned workspace to be an active git repo")
+	}
+	featRead := doJSONReq(t, ide, http.MethodGet, "/api/files/read?path=src/feature_mod.gleam", nil)
+	if !strings.Contains(featRead["content"].(string), "pub fn feature_flag()") {
+		t.Fatalf("expected merged feature_mod.gleam present in cloned repository")
 	}
 }
