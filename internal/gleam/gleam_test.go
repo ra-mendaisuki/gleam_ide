@@ -219,3 +219,103 @@ func TestREPLFormatterAndTestRunner(t *testing.T) {
 	}
 }
 
+func TestStdlibExtensionsStructuralTypesAndImportedADTFields(t *testing.T) {
+	files := map[string]string{
+		"build/packages/custom_pkg/src/custom/helper.gleam": `
+pub type CustomBox(a) {
+  CustomBox(inner: a)
+}
+pub fn wrap_box(v: a) -> CustomBox(a) {
+  CustomBox(inner: v)
+}
+`,
+		"src/app/types.gleam": `
+pub type Coord {
+  Coord(x: Int, y: Int)
+}
+pub type ViewCtx {
+  ViewCtx(origin: Coord, label: String)
+}
+`,
+		"src/app/main.gleam": `
+import app/types.{type Coord, Coord, ViewCtx}
+import custom/helper
+import gleam/dict.{type Dict}
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/string
+
+pub fn build_ctx() -> types.ViewCtx {
+  ViewCtx(origin: Coord(3, 7), label: "ok")
+}
+
+pub fn partition_coords(xs: List(Coord)) -> #(Dict(Coord, List(Int)), List(Coord)) {
+  use #(m, rest), c <- list.fold(xs, #(dict.new(), []))
+  case c.x > 0 {
+    True -> #(dict.insert(m, c, [c.y]), rest)
+    False -> #(m, [c, ..rest])
+  }
+}
+
+pub fn inspect_opt(c: Coord) -> #(List(Coord), Option(Coord), Int, Option(String)) {
+  #([c], Some(c), c.x + c.y, None)
+}
+
+pub fn transform_query(raw: String) -> String {
+  let trimmed = string.drop_start(raw, 1)
+  let base = case string.split_once(trimmed, "?") {
+    Ok(#(path, _q)) -> path
+    Error(_) -> trimmed
+  }
+  let d =
+    dict.from_list([#(1, 10), #(2, 25)])
+    |> dict.filter(fn(k, _v) { k == 2 })
+    |> dict.map_values(fn(_k, v) { v * 2 })
+  let kept =
+    dict.values(d)
+    |> list.filter_map(fn(n) {
+      case n > 20 {
+        True -> Ok(base)
+        False -> Error(Nil)
+      }
+    })
+  let _boxed = helper.wrap_box(kept)
+  string.join(kept, ",")
+}
+`,
+		"test/app_test.gleam": `
+import app/main
+import app/types.{Coord}
+
+pub fn imported_adt_and_stdlib_test() {
+  let ctx = main.build_ctx()
+  assert ctx.origin.x == 3
+  assert ctx.origin.y == 7
+  let #(_m, negs) = main.partition_coords([Coord(1, 5), Coord(-2, 9)])
+  assert negs == [Coord(-2, 9)]
+  assert main.transform_query("/index.html?lang=ja") == "index.html"
+}
+`,
+	}
+
+	pa := AnalyzeWorkspace(files, nil, TargetJavaScript)
+	if len(pa.AllDiags) != 0 {
+		t.Fatalf("expected 0 diagnostics (no false E0208/E0202), got %d: %+v", len(pa.AllDiags), pa.AllDiags)
+	}
+
+	// Ensure real type mismatches are STILL caught by structural type unifier
+	badFiles := map[string]string{
+		"src/bad.gleam": "pub fn broken() -> #(Int, String) { #(1, 2) }\n",
+	}
+	paBad := AnalyzeWorkspace(badFiles, nil, TargetJavaScript)
+	if len(paBad.AllDiags) == 0 || paBad.AllDiags[0].Code != "E0202" {
+		t.Fatalf("expected E0202 on real tuple element type mismatch #(Int, String) vs #(Int, Int), got: %+v", paBad.AllDiags)
+	}
+
+	// Execute test suite in Go BEAM VM
+	suite := RunTestsInVM(pa, TargetBeam, "")
+	if suite.Total != 1 || suite.Passed != 1 || suite.Failed != 0 {
+		t.Fatalf("expected test to pass in VM, got: %+v", suite)
+	}
+}
+

@@ -131,7 +131,8 @@ func (m *Manager) buildNode(absPath, relPath string, includeBuild bool, gitStatu
 	return node, nil
 }
 
-// LoadGleamSources reads all .gleam files under src/ and test/ plus tracks all workspace files.
+// LoadGleamSources reads all .gleam files under src/ and test/ (plus installed packages under build/packages/*/src/)
+// and tracks all workspace files.
 func (m *Manager) LoadGleamSources(unsavedBuffers map[string]string) (map[string]string, map[string]bool) {
 	gleamFiles := map[string]string{}
 	allFiles := map[string]bool{}
@@ -146,16 +147,29 @@ func (m *Manager) LoadGleamSources(unsavedBuffers map[string]string) (map[string
 		}
 		relSlash := filepath.ToSlash(rel)
 		if info.IsDir() {
-			if relSlash == ".git" || relSlash == "build" || relSlash == "node_modules" {
+			if relSlash == ".git" || relSlash == "node_modules" {
+				return filepath.SkipDir
+			}
+			if relSlash == "build" {
+				return nil
+			}
+			if strings.HasPrefix(relSlash, "build/") && relSlash != "build/packages" && !strings.HasPrefix(relSlash, "build/packages/") {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		allFiles[relSlash] = true
-		if strings.HasSuffix(relSlash, ".gleam") &&
-			(strings.HasPrefix(relSlash, "src/") || strings.HasPrefix(relSlash, "test/")) {
-			if data, err := os.ReadFile(path); err == nil {
-				gleamFiles[relSlash] = string(data)
+		if !strings.HasPrefix(relSlash, "build/") {
+			allFiles[relSlash] = true
+		}
+		if strings.HasSuffix(relSlash, ".gleam") {
+			if strings.HasPrefix(relSlash, "src/") || strings.HasPrefix(relSlash, "test/") {
+				if data, err := os.ReadFile(path); err == nil {
+					gleamFiles[relSlash] = string(data)
+				}
+			} else if strings.HasPrefix(relSlash, "build/packages/") && strings.Contains(relSlash, "/src/") {
+				if data, err := os.ReadFile(path); err == nil {
+					gleamFiles[relSlash] = string(data)
+				}
 			}
 		}
 		return nil

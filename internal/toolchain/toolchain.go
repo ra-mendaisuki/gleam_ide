@@ -57,14 +57,44 @@ type DualTestComparison struct {
 
 // Manager orchestrates external Gleam/Node/Erlang CLIs alongside the built-in Go Gleam Engine.
 type Manager struct {
-	Custom CustomPaths
+	Custom       CustomPaths
+	WorkspaceDir string
 }
 
 func NewManager() *Manager {
 	return &Manager{}
 }
 
+// ResolveGleam locates gleam CLI from CustomPaths, workspace-local .tools/gleam(.exe), or system PATH.
+func (m *Manager) ResolveGleam() string {
+	if m.Custom.GleamPath != "" {
+		if _, err := os.Stat(m.Custom.GleamPath); err == nil {
+			return m.Custom.GleamPath
+		}
+	}
+	if m.WorkspaceDir != "" {
+		for _, rel := range []string{
+			filepath.Join(".tools", "gleam.exe"),
+			filepath.Join(".tools", "gleam"),
+			filepath.Join("tools", "gleam.exe"),
+			filepath.Join("tools", "gleam"),
+		} {
+			cand := filepath.Join(m.WorkspaceDir, rel)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
+		}
+	}
+	if p, err := exec.LookPath("gleam"); err == nil {
+		return p
+	}
+	return ""
+}
+
 func (m *Manager) resolveBin(override, name string) string {
+	if name == "gleam" && override == m.Custom.GleamPath {
+		return m.ResolveGleam()
+	}
 	if override != "" {
 		if _, err := os.Stat(override); err == nil {
 			return override
@@ -435,23 +465,42 @@ func (m *Manager) RunTests(workspaceDir string, cfg GleamConfig, pa *gleam.Proje
 	target = gleam.NormalizeTarget(string(target))
 	start := time.Now()
 
-	// In JavaScript Mode, if Node.js is available and project builds cleanly, execute tests on REAL Node.js!
+	// In JavaScript Mode, if Node.js is available and project has 0 compile errors, execute tests on REAL Node.js
+	// inside an isolated build/ide-js/<pkg>/ directory so official gleam build artifacts are never mixed or overwritten!
 	if target == gleam.TargetJavaScript {
-		buildOut := m.Build(workspaceDir, cfg, pa, gleam.TargetJavaScript)
-		jsBin, runtimeLabel := m.pickJSRuntime(cfg.JSRuntime)
-		if buildOut.Success && jsBin != "" && strings.HasPrefix(runtimeLabel, "Node.js") {
-			discovered := gleam.DiscoverTests(pa)
-			var filtered []gleam.TestCaseResult
-			for _, tc := range discovered {
-				fullName := tc.Module + "." + tc.Name
-				if filter != "" && !strings.Contains(fullName, filter) && !strings.Contains(tc.File, filter) {
-					continue
-				}
-				filtered = append(filtered, tc)
+		hasErrors := false
+		for _, d := range pa.AllDiags {
+			if d.Severity == gleam.SeverityError {
+				hasErrors = true
+				break
 			}
-			if suite, ok := runJSTestsViaNode(workspaceDir, cfg.Name, jsBin, runtimeLabel, filtered); ok {
-				suite.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
-				return suite
+		}
+		jsBin, runtimeLabel := m.pickJSRuntime(cfg.JSRuntime)
+		if !hasErrors && jsBin != "" && strings.HasPrefix(runtimeLabel, "Node.js") {
+			ideJSDir := filepath.Join(workspaceDir, "build", "ide-js", cfg.Name)
+			if jsRes, err := gleam.CompileProjectToJS(pa, cfg.Name); err == nil {
+				_ = os.MkdirAll(ideJSDir, 0755)
+				_ = os.WriteFile(filepath.Join(ideJSDir, "$gleam_prelude.mjs"), []byte(jsRes.PreludeMJS), 0644)
+				for modName, mjs := range jsRes.ModulesMJS {
+					outMJS := filepath.Join(ideJSDir, filepath.FromSlash(modName)+".mjs")
+					_ = os.MkdirAll(filepath.Dir(outMJS), 0755)
+					_ = os.WriteFile(outMJS, []byte(mjs), 0644)
+				}
+				copyWorkspaceFFI(workspaceDir, ideJSDir, []string{".mjs", ".js"})
+
+				discovered := gleam.DiscoverTests(pa)
+				var filtered []gleam.TestCaseResult
+				for _, tc := range discovered {
+					fullName := tc.Module + "." + tc.Name
+					if filter != "" && !strings.Contains(fullName, filter) && !strings.Contains(tc.File, filter) {
+						continue
+					}
+					filtered = append(filtered, tc)
+				}
+				if suite, ok := runJSTestsViaNodeDir(ideJSDir, jsBin, runtimeLabel, filtered); ok {
+					suite.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
+					return suite
+				}
 			}
 		}
 	}
@@ -459,8 +508,7 @@ func (m *Manager) RunTests(workspaceDir string, cfg GleamConfig, pa *gleam.Proje
 	return gleam.RunTestsInVM(pa, target, filter)
 }
 
-func runJSTestsViaNode(workspaceDir, pkgName, nodeBin, runtimeLabel string, cases []gleam.TestCaseResult) (gleam.TestSuiteResult, bool) {
-	jsBuildDir := filepath.Join(workspaceDir, "build", "dev", "javascript", pkgName)
+func runJSTestsViaNodeDir(jsBuildDir, nodeBin, runtimeLabel string, cases []gleam.TestCaseResult) (gleam.TestSuiteResult, bool) {
 	var sb strings.Builder
 	modAliases := map[string]string{}
 	idx := 0

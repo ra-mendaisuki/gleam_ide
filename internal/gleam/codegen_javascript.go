@@ -35,6 +35,21 @@ func CompileProjectToJS(pa *ProjectAnalysis, pkgName string) (*JSCompileResult, 
 		res.ModulesMJS[name] = mjs
 		res.ModulesDTS[name] = dts
 	}
+
+	// Also emit non-stdlib external pure-Gleam modules from build/packages/*/src/ if not already present
+	var extNames []string
+	for name := range pa.ExternalModules {
+		if _, isStd := stdlibRegistry[name]; !isStd {
+			if _, isUser := pa.Modules[name]; !isUser {
+				extNames = append(extNames, name)
+			}
+		}
+	}
+	sort.Strings(extNames)
+	for _, name := range extNames {
+		mjs, _ := CompileModuleToJS(pa.ExternalModules[name], pa, pkgName)
+		res.ModulesMJS[name] = mjs
+	}
 	return res, nil
 }
 
@@ -71,6 +86,17 @@ func CompileModuleToJS(mod *Module, pa *ProjectAnalysis, pkgName string) (string
 	g.ctors["Some"] = []string{"0"}
 	g.ctors["None"] = nil
 	if pa != nil {
+		for _, otherMod := range pa.ExternalModules {
+			for _, td := range otherMod.Types {
+				for _, v := range td.Variants {
+					var labels []string
+					for _, f := range v.Fields {
+						labels = append(labels, f.Label)
+					}
+					g.ctors[v.Name] = labels
+				}
+			}
+		}
 		for _, otherMod := range pa.Modules {
 			for _, td := range otherMod.Types {
 				for _, v := range td.Variants {
@@ -660,6 +686,8 @@ func (g *jsGen) reorderLabeledCallArgs(call *CallExpr) []string {
 				}
 			}
 		}
+	} else if fa, ok := call.Callee.(*FieldAccessExpr); ok && fa.IsConstructor {
+		expectedLabels = g.ctors[fa.Field]
 	}
 	hasAnyLabel := false
 	for _, a := range call.Args {
@@ -1034,12 +1062,31 @@ export const $std = {
     clamp: (x, min, max) => Math.min(Math.max(x, min), max),
   },
   "gleam/string": {
+    is_empty: (s) => s.length === 0,
     length: (s) => Array.from(s).length,
+    byte_size: (s) => new TextEncoder().encode(s).length,
     uppercase: (s) => s.toUpperCase(),
     lowercase: (s) => s.toLowerCase(),
+    capitalise: (s) => { const g = Array.from(s); return g.length === 0 ? "" : g[0].toUpperCase() + g.slice(1).join("").toLowerCase(); },
     trim: (s) => s.trim(),
+    trim_start: (s) => s.trimStart(),
+    trim_end: (s) => s.trimEnd(),
+    trim_left: (s) => s.trimStart(),
+    trim_right: (s) => s.trimEnd(),
+    drop_start: (s, n) => (n <= 0 ? s : Array.from(s).slice(n).join("")),
+    drop_end: (s, n) => { if (n <= 0) return s; const g = Array.from(s); return n >= g.length ? "" : g.slice(0, g.length - n).join(""); },
+    drop_left: (s, n) => (n <= 0 ? s : Array.from(s).slice(n).join("")),
+    drop_right: (s, n) => { if (n <= 0) return s; const g = Array.from(s); return n >= g.length ? "" : g.slice(0, g.length - n).join(""); },
+    slice: (s, idx, len) => { if (len <= 0) return ""; const g = Array.from(s); const start = idx < 0 ? Math.max(0, g.length + idx) : idx; return g.slice(start, start + len).join(""); },
+    crop: (s, sub) => { const idx = s.indexOf(sub); return idx < 0 ? s : s.slice(idx); },
     split: (s, sep) => s.split(sep),
+    split_once: (s, sep) => {
+      if (sep === "") return Ok(["", s]);
+      const idx = s.indexOf(sep);
+      return idx < 0 ? Error(undefined) : Ok([s.slice(0, idx), s.slice(idx + sep.length)]);
+    },
     join: (arr, sep) => arr.join(sep),
+    concat: (arr) => arr.join(""),
     replace: (s, pat, sub) => s.split(pat).join(sub),
     contains: (s, sub) => s.includes(sub),
     starts_with: (s, pre) => s.startsWith(pre),
@@ -1050,18 +1097,55 @@ export const $std = {
     append: (a, b) => a + b,
     pad_start: (s, len, pad) => s.padStart(len, pad),
     pad_end: (s, len, pad) => s.padEnd(len, pad),
+    pad_left: (s, len, pad) => s.padStart(len, pad),
+    pad_right: (s, len, pad) => s.padEnd(len, pad),
+    first: (s) => { const g = Array.from(s); return g.length === 0 ? Error(undefined) : Ok(g[0]); },
+    last: (s) => { const g = Array.from(s); return g.length === 0 ? Error(undefined) : Ok(g[g.length - 1]); },
+    pop_grapheme: (s) => { const g = Array.from(s); return g.length === 0 ? Error(undefined) : Ok([g[0], g.slice(1).join("")]); },
+    to_graphemes: (s) => Array.from(s),
+    to_option: (s) => (s === "" ? None() : Some(s)),
   },
   "gleam/list": {
+    is_empty: (xs) => xs.length === 0,
     map: (xs, fn) => xs.map((x) => fn(x)),
     filter: (xs, fn) => xs.filter((x) => fn(x)),
+    filter_map: (xs, fn) => {
+      const out = [];
+      for (const x of xs) { const r = fn(x); if (r && r.$type === "Ok") out.push(r[0]); }
+      return out;
+    },
+    flat_map: (xs, fn) => xs.flatMap((x) => fn(x)),
+    find_map: (xs, fn) => {
+      for (const x of xs) { const r = fn(x); if (r && r.$type === "Ok") return Ok(r[0]); }
+      return Error(undefined);
+    },
+    try_map: (xs, fn) => {
+      const out = [];
+      for (const x of xs) { const r = fn(x); if (!r || r.$type !== "Ok") return r; out.push(r[0]); }
+      return Ok(out);
+    },
+    try_fold: (xs, acc, fn) => {
+      let cur = acc;
+      for (const x of xs) { const r = fn(cur, x); if (!r || r.$type !== "Ok") return r; cur = r[0]; }
+      return Ok(cur);
+    },
+    try_each: (xs, fn) => {
+      for (const x of xs) { const r = fn(x); if (!r || r.$type !== "Ok") return r; }
+      return Ok(undefined);
+    },
     fold: (xs, init, fn) => xs.reduce((acc, x) => fn(acc, x), init),
+    fold_right: (xs, init, fn) => xs.reduceRight((acc, x) => fn(acc, x), init),
     each: (xs, fn) => { for (const x of xs) fn(x); return undefined; },
     length: (xs) => xs.length,
+    count: (xs, fn) => xs.reduce((n, x) => (fn(x) ? n + 1 : n), 0),
     reverse: (xs) => [...xs].reverse(),
+    prepend: (xs, item) => [item, ...xs],
     append: (a, b) => [...a, ...b],
     flatten: (xss) => xss.flat(1),
+    concat: (xss) => xss.flat(1),
     first: (xs) => (xs.length > 0 ? Ok(xs[0]) : Error(undefined)),
     last: (xs) => (xs.length > 0 ? Ok(xs[xs.length - 1]) : Error(undefined)),
+    rest: (xs) => (xs.length > 0 ? Ok(xs.slice(1)) : Error(undefined)),
     find: (xs, fn) => { for (const x of xs) { if (fn(x)) return Ok(x); } return Error(undefined); },
     contains: (xs, el) => xs.some((x) => $eq(x, el)),
     range: (from, to) => {
@@ -1070,13 +1154,35 @@ export const $std = {
       for (let i = from; step > 0 ? i <= to : i >= to; i += step) out.push(i);
       return out;
     },
+    repeat: (item, n) => (n <= 0 ? [] : Array(n).fill(item)),
+    wrap: (item) => [item],
     take: (xs, n) => xs.slice(0, Math.max(0, n)),
     drop: (xs, n) => xs.slice(Math.max(0, n)),
+    partition: (xs, fn) => {
+      const t = [], f = [];
+      for (const x of xs) (fn(x) ? t : f).push(x);
+      return [t, f];
+    },
+    unique: (xs) => {
+      const out = [];
+      for (const x of xs) if (!out.some((p) => $eq(p, x))) out.push(x);
+      return out;
+    },
+    intersperse: (xs, sep) => {
+      const out = [];
+      for (let i = 0; i < xs.length; i++) { if (i > 0) out.push(sep); out.push(xs[i]); }
+      return out;
+    },
     zip: (a, b) => {
       const len = Math.min(a.length, b.length);
       const out = [];
       for (let i = 0; i < len; i++) out.push([a[i], b[i]]);
       return out;
+    },
+    unzip: (xs) => [xs.map((p) => p[0]), xs.map((p) => p[1])],
+    key_find: (xs, k) => {
+      for (const pair of xs) if ($eq(pair[0], k)) return Ok(pair[1]);
+      return Error(undefined);
     },
     index_map: (xs, fn) => xs.map((x, idx) => fn(x, idx)),
     any: (xs, fn) => xs.some((x) => fn(x)),
@@ -1087,7 +1193,17 @@ export const $std = {
     map_error: (r, fn) => (r.$type === "Error" ? Error(fn(r[0])) : r),
     try$: (r, fn) => (r.$type === "Ok" ? fn(r[0]) : r),
     try: (r, fn) => (r.$type === "Ok" ? fn(r[0]) : r),
+    then: (r, fn) => (r.$type === "Ok" ? fn(r[0]) : r),
+    flatten: (r) => (r.$type === "Ok" ? r[0] : r),
+    or: (a, b) => (a.$type === "Ok" ? a : b),
+    lazy_or: (a, fn) => (a.$type === "Ok" ? a : fn()),
     unwrap: (r, def) => (r.$type === "Ok" ? r[0] : def),
+    lazy_unwrap: (r, fn) => (r.$type === "Ok" ? r[0] : fn()),
+    unwrap_error: (r, def) => (r.$type === "Error" ? r[0] : def),
+    unwrap_both: (r) => r[0],
+    nil_error: (r) => (r.$type === "Error" ? Error(undefined) : r),
+    replace: (r, v) => (r.$type === "Ok" ? Ok(v) : r),
+    replace_error: (r, e) => (r.$type === "Error" ? Error(e) : r),
     is_ok: (r) => r.$type === "Ok",
     is_error: (r) => r.$type === "Error",
   },
@@ -1095,19 +1211,44 @@ export const $std = {
     Some,
     None,
     unwrap: (o, def) => (o.$type === "Some" ? o[0] : def),
+    lazy_unwrap: (o, fn) => (o.$type === "Some" ? o[0] : fn()),
     map: (o, fn) => (o.$type === "Some" ? Some(fn(o[0])) : o),
+    then: (o, fn) => (o.$type === "Some" ? fn(o[0]) : o),
+    flatten: (o) => (o.$type === "Some" ? o[0] : o),
+    or: (a, b) => (a.$type === "Some" ? a : b),
+    lazy_or: (a, fn) => (a.$type === "Some" ? a : fn()),
     is_some: (o) => o.$type === "Some",
     is_none: (o) => o.$type === "None",
+    to_result: (o, e) => (o.$type === "Some" ? Ok(o[0]) : Error(e)),
     from_result: (r) => (r.$type === "Ok" ? Some(r[0]) : None()),
   },
   "gleam/bool": {
     to_string: (b) => (b ? "True" : "False"),
+    to_int: (b) => (b ? 1 : 0),
     negate: (b) => !b,
+    and: (a, b) => a && b,
+    or: (a, b) => a || b,
     guard: (cond, consequence, alt) => (cond ? consequence : alt()),
+    lazy_guard: (cond, consequence, alt) => (cond ? consequence() : alt()),
+  },
+  "gleam/pair": {
+    new$: (a, b) => [a, b],
+    new: (a, b) => [a, b],
+    first: (p) => p[0],
+    second: (p) => p[1],
+    swap: (p) => [p[1], p[0]],
+    map_first: (p, fn) => [fn(p[0]), p[1]],
+    map_second: (p, fn) => [p[0], fn(p[1])],
+  },
+  "gleam/function": {
+    identity: (x) => x,
+    tap: (x, fn) => { fn(x); return x; },
   },
   "gleam/dict": {
     new$: () => makeDict(),
     new: () => makeDict(),
+    is_empty: (d) => d.$map.size === 0,
+    has_key: (d, k) => d.$map.has($inspect(k)),
     from_list: (xs) => makeDict(xs),
     to_list: (d) => Array.from(d.$map.values()).map(({ k, v }) => [k, v]),
     insert: (d, k, v) => {
@@ -1129,6 +1270,49 @@ export const $std = {
       const next = makeDict();
       for (const [hk, entry] of d.$map.entries()) if (hk !== $inspect(k)) next.$map.set(hk, entry);
       return next;
+    },
+    filter: (d, fn) => {
+      const next = makeDict();
+      for (const [hk, entry] of d.$map.entries()) {
+        if (fn(entry.k, entry.v)) next.$map.set(hk, entry);
+      }
+      return next;
+    },
+    map_values: (d, fn) => {
+      const next = makeDict();
+      for (const [hk, entry] of d.$map.entries()) {
+        next.$map.set(hk, { k: entry.k, v: fn(entry.k, entry.v) });
+      }
+      return next;
+    },
+    merge: (d1, d2) => {
+      const next = makeDict();
+      for (const [hk, entry] of d1.$map.entries()) next.$map.set(hk, entry);
+      for (const [hk, entry] of d2.$map.entries()) next.$map.set(hk, entry);
+      return next;
+    },
+    take: (d, keys) => {
+      const next = makeDict();
+      for (const k of keys) {
+        const hk = $inspect(k);
+        if (d.$map.has(hk)) next.$map.set(hk, d.$map.get(hk));
+      }
+      return next;
+    },
+    drop: (d, keys) => {
+      const dropSet = new Set(keys.map($inspect));
+      const next = makeDict();
+      for (const [hk, entry] of d.$map.entries()) if (!dropSet.has(hk)) next.$map.set(hk, entry);
+      return next;
+    },
+    fold: (d, init, fn) => {
+      let acc = init;
+      for (const entry of d.$map.values()) acc = fn(acc, entry.k, entry.v);
+      return acc;
+    },
+    each: (d, fn) => {
+      for (const entry of d.$map.values()) fn(entry.k, entry.v);
+      return undefined;
     },
     size: (d) => d.$map.size,
     keys: (d) => Array.from(d.$map.values()).map((e) => e.k),

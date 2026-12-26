@@ -81,9 +81,11 @@ func NewIDEServer(workspaceDir string) (*IDEServer, error) {
 		return nil, err
 	}
 
+	tc := toolchain.NewManager()
+	tc.WorkspaceDir = ws.RootDir
 	s := &IDEServer{
 		ws:   ws,
-		tc:   toolchain.NewManager(),
+		tc:   tc,
 		repl: gleam.NewREPLSession(),
 		settings: IDESettings{
 			Theme:        "vscode-dark",
@@ -395,6 +397,7 @@ func (s *IDEServer) handleNewProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.ws = newWS
+	s.tc.WorkspaceDir = newWS.RootDir
 	s.termCwd = newWS.RootDir
 	s.repl.Reset()
 	s.mu.Unlock()
@@ -419,6 +422,7 @@ func (s *IDEServer) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) 
 
 	s.mu.Lock()
 	s.ws = newWS
+	s.tc.WorkspaceDir = newWS.RootDir
 	s.termCwd = newWS.RootDir
 	s.repl.Reset()
 	s.mu.Unlock()
@@ -838,6 +842,10 @@ func (s *IDEServer) handleFormat(w http.ResponseWriter, r *http.Request) {
 	var fmtErr error
 	lowerPath := strings.ToLower(req.Path)
 
+	s.mu.Lock()
+	gleamBin := s.tc.ResolveGleam()
+	s.mu.Unlock()
+
 	if strings.HasSuffix(lowerPath, ".json") || strings.HasSuffix(lowerPath, ".webmanifest") {
 		var prettyBuf bytes.Buffer
 		if err := json.Indent(&prettyBuf, []byte(req.Content), "", "  "); err != nil {
@@ -845,7 +853,7 @@ func (s *IDEServer) handleFormat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		formatted = prettyBuf.String() + "\n"
-	} else if gleamBin, err := exec.LookPath("gleam"); err == nil && gleamBin != "" && strings.HasSuffix(lowerPath, ".gleam") {
+	} else if gleamBin != "" && strings.HasSuffix(lowerPath, ".gleam") {
 		// Prefer external `gleam format --stdin` if installed, otherwise built-in AST formatter
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

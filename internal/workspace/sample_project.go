@@ -9,11 +9,13 @@ import (
 )
 
 // EnsureDemoProject creates a rich dual-target (JavaScript & BEAM) Gleam project if rootDir has no gleam.toml,
-// and gently seeds sample CSV, JSON, and PDF files if missing.
+// and gently seeds sample CSV, JSON, and PDF files only inside the built-in demo_project workspace.
 func EnsureDemoProject(rootDir string) error {
 	tomlPath := filepath.Join(rootDir, "gleam.toml")
 	if _, err := os.Stat(tomlPath); err == nil {
-		_ = ensureSampleRichFiles(rootDir)
+		if strings.EqualFold(filepath.Base(filepath.Clean(rootDir)), "demo_project") {
+			_ = ensureSampleRichFiles(rootDir)
+		}
 		return nil
 	}
 	return ScaffoldProject(rootDir, "gleam_showcase", "cross_platform")

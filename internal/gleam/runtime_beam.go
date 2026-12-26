@@ -329,7 +329,7 @@ func NewBeamVM(pa *ProjectAnalysis, target TargetMode) *BeamVM {
 		target:    target,
 		pidSeq:    79,
 		processes: map[string]*beamProc{},
-		maxSteps:  250_000,
+		maxSteps:  2_500_000,
 	}
 	return vm
 }
@@ -985,7 +985,7 @@ func (vm *BeamVM) applyCallee(pid string, mod *Module, callee Expr, args []Value
 			for _, imp := range mod.Imports {
 				if imp.Alias == v.Name {
 					if fa.IsConstructor {
-						if tMod, exists := vm.pa.Modules[imp.ModulePath]; exists {
+						if tMod, exists := vm.lookupModule(imp.ModulePath); exists {
 							return vm.constructADT(tMod, fa.Field, args, labels), nil
 						}
 						return vm.constructADT(mod, fa.Field, args, labels), nil
@@ -1067,28 +1067,74 @@ func (vm *BeamVM) constructADT(mod *Module, ctorName string, args []Value, callL
 	if ctorName == "Some" || ctorName == "None" {
 		return ADTVal{TypeName: "Option", Variant: ctorName, Fields: args}
 	}
+
+	buildFromVariant := func(typeName string, v Variant) ADTVal {
+		var defLabels []string
+		var fakeParams []Param
+		for _, f := range v.Fields {
+			defLabels = append(defLabels, f.Label)
+			fakeParams = append(fakeParams, Param{Label: f.Label, Name: f.Label})
+		}
+		ordered := reorderRuntimeArgs(fakeParams, args, callLabels)
+		return ADTVal{
+			TypeName: typeName,
+			Variant:  v.Name,
+			Fields:   ordered,
+			Labels:   defLabels,
+		}
+	}
+
 	if mod != nil {
 		for _, td := range mod.Types {
 			for _, v := range td.Variants {
 				if v.Name == ctorName {
-					var defLabels []string
-					var fakeParams []Param
-					for _, f := range v.Fields {
-						defLabels = append(defLabels, f.Label)
-						fakeParams = append(fakeParams, Param{Label: f.Label, Name: f.Label})
+					return buildFromVariant(td.Name, v)
+				}
+			}
+		}
+		if vm.pa != nil {
+			if cm, ok := vm.pa.Constructors[mod.Name+"."+ctorName]; ok {
+				return buildFromVariant(cm.TypeName, cm.Variant)
+			}
+			// Check unqualified imported constructors (including aliased imports)
+			for _, imp := range mod.Imports {
+				for _, uq := range imp.Unqual {
+					localName := uq.Name
+					if uq.Alias != "" {
+						localName = uq.Alias
 					}
-					ordered := reorderRuntimeArgs(fakeParams, args, callLabels)
-					return ADTVal{
-						TypeName: td.Name,
-						Variant:  ctorName,
-						Fields:   ordered,
-						Labels:   defLabels,
+					if localName == ctorName {
+						if cm, ok := vm.pa.Constructors[imp.ModulePath+"."+uq.Name]; ok {
+							return buildFromVariant(cm.TypeName, cm.Variant)
+						}
 					}
 				}
 			}
 		}
 	}
+
+	// Fallback scan across all indexed constructors in ProjectAnalysis
+	if vm.pa != nil {
+		for key, cm := range vm.pa.Constructors {
+			if strings.HasSuffix(key, "."+ctorName) {
+				return buildFromVariant(cm.TypeName, cm.Variant)
+			}
+		}
+	}
 	return ADTVal{TypeName: ctorName, Variant: ctorName, Fields: args, Labels: callLabels}
+}
+
+func (vm *BeamVM) lookupModule(modPath string) (*Module, bool) {
+	if vm.pa == nil {
+		return nil, false
+	}
+	if m, ok := vm.pa.Modules[modPath]; ok {
+		return m, true
+	}
+	if m, ok := vm.pa.ExternalModules[modPath]; ok {
+		return m, true
+	}
+	return nil, false
 }
 
 func (vm *BeamVM) resolveRemoteValue(pid, modPath, member string) (Value, error) {
@@ -1111,7 +1157,7 @@ func (vm *BeamVM) resolveRemoteValue(pid, modPath, member string) (Value, error)
 			},
 		}, nil
 	}
-	if tMod, ok := vm.pa.Modules[modPath]; ok {
+	if tMod, ok := vm.lookupModule(modPath); ok {
 		for _, cd := range tMod.Consts {
 			if cd.Name == member {
 				return vm.evalExpr(pid, tMod, cd.Value, newEvalEnv(nil))
@@ -1152,7 +1198,7 @@ func (vm *BeamVM) callModuleFunction(pid, modPath, fnName string, args []Value) 
 	if _, isStd := stdlibRegistry[modPath]; isStd {
 		return vm.callStdlib(pid, modPath, fnName, args)
 	}
-	if tMod, ok := vm.pa.Modules[modPath]; ok {
+	if tMod, ok := vm.lookupModule(modPath); ok {
 		for _, fd := range tMod.Functions {
 			if fd.Name == fnName {
 				return vm.invokeFnDecl(pid, tMod, fd, args)
@@ -1336,14 +1382,76 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 
 	case "gleam/string":
 		switch fn {
+		case "is_empty":
+			return BoolVal{V: args[0].(StringVal).V == ""}, nil
 		case "length":
 			return IntVal{V: int64(len([]rune(args[0].(StringVal).V)))}, nil
+		case "byte_size":
+			return IntVal{V: int64(len(args[0].(StringVal).V))}, nil
 		case "uppercase":
 			return StringVal{V: strings.ToUpper(args[0].(StringVal).V)}, nil
 		case "lowercase":
 			return StringVal{V: strings.ToLower(args[0].(StringVal).V)}, nil
+		case "capitalise":
+			rs := []rune(args[0].(StringVal).V)
+			if len(rs) == 0 {
+				return StringVal{V: ""}, nil
+			}
+			return StringVal{V: strings.ToUpper(string(rs[:1])) + strings.ToLower(string(rs[1:]))}, nil
 		case "trim":
 			return StringVal{V: strings.TrimSpace(args[0].(StringVal).V)}, nil
+		case "trim_start", "trim_left":
+			return StringVal{V: strings.TrimLeft(args[0].(StringVal).V, " \t\r\n")}, nil
+		case "trim_end", "trim_right":
+			return StringVal{V: strings.TrimRight(args[0].(StringVal).V, " \t\r\n")}, nil
+		case "drop_start", "drop_left":
+			rs := []rune(args[0].(StringVal).V)
+			n := int(args[1].(IntVal).V)
+			if n <= 0 {
+				return StringVal{V: string(rs)}, nil
+			}
+			if n >= len(rs) {
+				return StringVal{V: ""}, nil
+			}
+			return StringVal{V: string(rs[n:])}, nil
+		case "drop_end", "drop_right":
+			rs := []rune(args[0].(StringVal).V)
+			n := int(args[1].(IntVal).V)
+			if n <= 0 {
+				return StringVal{V: string(rs)}, nil
+			}
+			if n >= len(rs) {
+				return StringVal{V: ""}, nil
+			}
+			return StringVal{V: string(rs[:len(rs)-n])}, nil
+		case "slice":
+			rs := []rune(args[0].(StringVal).V)
+			idx := int(args[1].(IntVal).V)
+			ln := int(args[2].(IntVal).V)
+			if ln <= 0 || len(rs) == 0 {
+				return StringVal{V: ""}, nil
+			}
+			if idx < 0 {
+				idx = len(rs) + idx
+			}
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= len(rs) {
+				return StringVal{V: ""}, nil
+			}
+			end := idx + ln
+			if end > len(rs) {
+				end = len(rs)
+			}
+			return StringVal{V: string(rs[idx:end])}, nil
+		case "crop":
+			s, sub := args[0].(StringVal).V, args[1].(StringVal).V
+			pos := strings.Index(s, sub)
+			if pos < 0 {
+				return StringVal{V: s}, nil
+			}
+			return StringVal{V: s[pos:]}, nil
 		case "split":
 			parts := strings.Split(args[0].(StringVal).V, args[1].(StringVal).V)
 			var els []Value
@@ -1351,12 +1459,31 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				els = append(els, StringVal{V: p})
 			}
 			return ListVal{Elements: els}, nil
+		case "split_once":
+			s, sep := args[0].(StringVal).V, args[1].(StringVal).V
+			if sep == "" {
+				return okVal(TupleVal{Elements: []Value{StringVal{V: ""}, StringVal{V: s}}}), nil
+			}
+			pos := strings.Index(s, sep)
+			if pos < 0 {
+				return errNil(), nil
+			}
+			return okVal(TupleVal{Elements: []Value{
+				StringVal{V: s[:pos]},
+				StringVal{V: s[pos+len(sep):]},
+			}}), nil
 		case "join":
 			var strs []string
 			for _, el := range args[0].(ListVal).Elements {
 				strs = append(strs, el.(StringVal).V)
 			}
 			return StringVal{V: strings.Join(strs, args[1].(StringVal).V)}, nil
+		case "concat":
+			var sb strings.Builder
+			for _, el := range args[0].(ListVal).Elements {
+				sb.WriteString(el.(StringVal).V)
+			}
+			return StringVal{V: sb.String()}, nil
 		case "replace":
 			return StringVal{V: strings.ReplaceAll(args[0].(StringVal).V, args[1].(StringVal).V, args[2].(StringVal).V)}, nil
 		case "contains":
@@ -1381,7 +1508,7 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 			return StringVal{V: args[0].Inspect()}, nil
 		case "append":
 			return StringVal{V: args[0].(StringVal).V + args[1].(StringVal).V}, nil
-		case "pad_start":
+		case "pad_start", "pad_left":
 			s := args[0].(StringVal).V
 			target := int(args[1].(IntVal).V)
 			pad := args[2].(StringVal).V
@@ -1389,7 +1516,7 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				s = pad + s
 			}
 			return StringVal{V: s}, nil
-		case "pad_end":
+		case "pad_end", "pad_right":
 			s := args[0].(StringVal).V
 			target := int(args[1].(IntVal).V)
 			pad := args[2].(StringVal).V
@@ -1397,10 +1524,43 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				s = s + pad
 			}
 			return StringVal{V: s}, nil
+		case "first":
+			rs := []rune(args[0].(StringVal).V)
+			if len(rs) == 0 {
+				return errNil(), nil
+			}
+			return okVal(StringVal{V: string(rs[0])}), nil
+		case "last":
+			rs := []rune(args[0].(StringVal).V)
+			if len(rs) == 0 {
+				return errNil(), nil
+			}
+			return okVal(StringVal{V: string(rs[len(rs)-1])}), nil
+		case "pop_grapheme":
+			rs := []rune(args[0].(StringVal).V)
+			if len(rs) == 0 {
+				return errNil(), nil
+			}
+			return okVal(TupleVal{Elements: []Value{StringVal{V: string(rs[0])}, StringVal{V: string(rs[1:])}}}), nil
+		case "to_graphemes":
+			rs := []rune(args[0].(StringVal).V)
+			out := make([]Value, len(rs))
+			for i, r := range rs {
+				out[i] = StringVal{V: string(r)}
+			}
+			return ListVal{Elements: out}, nil
+		case "to_option":
+			s := args[0].(StringVal).V
+			if s == "" {
+				return noneVal(), nil
+			}
+			return someVal(StringVal{V: s}), nil
 		}
 
 	case "gleam/list":
 		switch fn {
+		case "is_empty":
+			return BoolVal{V: len(args[0].(ListVal).Elements) == 0}, nil
 		case "map":
 			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
 			var out []Value
@@ -1425,11 +1585,101 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				}
 			}
 			return ListVal{Elements: out}, nil
+		case "filter_map":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			var out []Value
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				if adt, ok := r.(ADTVal); ok && adt.Variant == "Ok" && len(adt.Fields) > 0 {
+					out = append(out, adt.Fields[0])
+				}
+			}
+			return ListVal{Elements: out}, nil
+		case "flat_map":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			var out []Value
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				if sub, ok := r.(ListVal); ok {
+					out = append(out, sub.Elements...)
+				}
+			}
+			return ListVal{Elements: out}, nil
+		case "find_map":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				if adt, ok := r.(ADTVal); ok && adt.Variant == "Ok" && len(adt.Fields) > 0 {
+					return okVal(adt.Fields[0]), nil
+				}
+			}
+			return errNil(), nil
+		case "try_map":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			var out []Value
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				adt := r.(ADTVal)
+				if adt.Variant != "Ok" {
+					return adt, nil
+				}
+				out = append(out, adt.Fields[0])
+			}
+			return okVal(ListVal{Elements: out}), nil
+		case "try_fold":
+			xs, acc, cb := args[0].(ListVal).Elements, args[1], args[2].(ClosureVal)
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{acc, el})
+				if err != nil {
+					return nil, err
+				}
+				adt := r.(ADTVal)
+				if adt.Variant != "Ok" {
+					return adt, nil
+				}
+				acc = adt.Fields[0]
+			}
+			return okVal(acc), nil
+		case "try_each":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				adt := r.(ADTVal)
+				if adt.Variant != "Ok" {
+					return adt, nil
+				}
+			}
+			return okVal(NilVal{}), nil
 		case "fold":
 			xs, acc, cb := args[0].(ListVal).Elements, args[1], args[2].(ClosureVal)
 			for _, el := range xs {
 				var err error
 				acc, err = cb.CallFn([]Value{acc, el})
+				if err != nil {
+					return nil, err
+				}
+			}
+			return acc, nil
+		case "fold_right":
+			xs, acc, cb := args[0].(ListVal).Elements, args[1], args[2].(ClosureVal)
+			for i := len(xs) - 1; i >= 0; i-- {
+				var err error
+				acc, err = cb.CallFn([]Value{acc, xs[i]})
 				if err != nil {
 					return nil, err
 				}
@@ -1445,6 +1695,19 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 			return NilVal{}, nil
 		case "length":
 			return IntVal{V: int64(len(args[0].(ListVal).Elements))}, nil
+		case "count":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			var cnt int64
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				if b, ok := r.(BoolVal); ok && b.V {
+					cnt++
+				}
+			}
+			return IntVal{V: cnt}, nil
 		case "reverse":
 			xs := args[0].(ListVal).Elements
 			out := make([]Value, len(xs))
@@ -1452,13 +1715,19 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				out[len(xs)-1-i] = xs[i]
 			}
 			return ListVal{Elements: out}, nil
+		case "prepend":
+			xs := args[0].(ListVal).Elements
+			out := make([]Value, 0, len(xs)+1)
+			out = append(out, args[1])
+			out = append(out, xs...)
+			return ListVal{Elements: out}, nil
 		case "append":
 			a, b := args[0].(ListVal).Elements, args[1].(ListVal).Elements
 			out := make([]Value, 0, len(a)+len(b))
 			out = append(out, a...)
 			out = append(out, b...)
 			return ListVal{Elements: out}, nil
-		case "flatten":
+		case "flatten", "concat":
 			var out []Value
 			for _, sub := range args[0].(ListVal).Elements {
 				out = append(out, sub.(ListVal).Elements...)
@@ -1476,6 +1745,12 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				return errNil(), nil
 			}
 			return okVal(xs[len(xs)-1]), nil
+		case "rest":
+			xs := args[0].(ListVal).Elements
+			if len(xs) == 0 {
+				return errNil(), nil
+			}
+			return okVal(ListVal{Elements: xs[1:]}), nil
 		case "find":
 			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
 			for _, el := range xs {
@@ -1509,6 +1784,15 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				}
 			}
 			return ListVal{Elements: out}, nil
+		case "repeat":
+			n := int(args[1].(IntVal).V)
+			var out []Value
+			for i := 0; i < n; i++ {
+				out = append(out, args[0])
+			}
+			return ListVal{Elements: out}, nil
+		case "wrap":
+			return ListVal{Elements: []Value{args[0]}}, nil
 		case "take":
 			xs := args[0].(ListVal).Elements
 			n := int(args[1].(IntVal).V)
@@ -1529,6 +1813,47 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				n = len(xs)
 			}
 			return ListVal{Elements: xs[n:]}, nil
+		case "partition":
+			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
+			var trues, falses []Value
+			for _, el := range xs {
+				r, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				if r.(BoolVal).V {
+					trues = append(trues, el)
+				} else {
+					falses = append(falses, el)
+				}
+			}
+			return TupleVal{Elements: []Value{ListVal{Elements: trues}, ListVal{Elements: falses}}}, nil
+		case "unique":
+			xs := args[0].(ListVal).Elements
+			var out []Value
+			for _, el := range xs {
+				dup := false
+				for _, prev := range out {
+					if valuesEqual(prev, el) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out = append(out, el)
+				}
+			}
+			return ListVal{Elements: out}, nil
+		case "intersperse":
+			xs := args[0].(ListVal).Elements
+			var out []Value
+			for i, el := range xs {
+				if i > 0 {
+					out = append(out, args[1])
+				}
+				out = append(out, el)
+			}
+			return ListVal{Elements: out}, nil
 		case "zip":
 			a, b := args[0].(ListVal).Elements, args[1].(ListVal).Elements
 			n := len(a)
@@ -1540,6 +1865,22 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				out = append(out, TupleVal{Elements: []Value{a[i], b[i]}})
 			}
 			return ListVal{Elements: out}, nil
+		case "unzip":
+			var lefts, rights []Value
+			for _, el := range args[0].(ListVal).Elements {
+				tup := el.(TupleVal).Elements
+				lefts = append(lefts, tup[0])
+				rights = append(rights, tup[1])
+			}
+			return TupleVal{Elements: []Value{ListVal{Elements: lefts}, ListVal{Elements: rights}}}, nil
+		case "key_find":
+			for _, el := range args[0].(ListVal).Elements {
+				tup := el.(TupleVal).Elements
+				if valuesEqual(tup[0], args[1]) {
+					return okVal(tup[1]), nil
+				}
+			}
+			return errNil(), nil
 		case "index_map":
 			xs, cb := args[0].(ListVal).Elements, args[1].(ClosureVal)
 			var out []Value
@@ -1598,16 +1939,58 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				return ADTVal{TypeName: "Result", Variant: "Error", Fields: []Value{v}}, nil
 			}
 			return r, nil
-		case "try":
+		case "try", "then":
 			if r.Variant == "Ok" {
 				return args[1].(ClosureVal).CallFn([]Value{r.Fields[0]})
 			}
 			return r, nil
+		case "flatten":
+			if r.Variant == "Ok" {
+				return r.Fields[0], nil
+			}
+			return r, nil
+		case "or":
+			if r.Variant == "Ok" {
+				return r, nil
+			}
+			return args[1], nil
+		case "lazy_or":
+			if r.Variant == "Ok" {
+				return r, nil
+			}
+			return args[1].(ClosureVal).CallFn(nil)
 		case "unwrap":
 			if r.Variant == "Ok" {
 				return r.Fields[0], nil
 			}
 			return args[1], nil
+		case "lazy_unwrap":
+			if r.Variant == "Ok" {
+				return r.Fields[0], nil
+			}
+			return args[1].(ClosureVal).CallFn(nil)
+		case "unwrap_error":
+			if r.Variant == "Error" {
+				return r.Fields[0], nil
+			}
+			return args[1], nil
+		case "unwrap_both":
+			return r.Fields[0], nil
+		case "nil_error":
+			if r.Variant == "Error" {
+				return errNil(), nil
+			}
+			return r, nil
+		case "replace":
+			if r.Variant == "Ok" {
+				return okVal(args[1]), nil
+			}
+			return r, nil
+		case "replace_error":
+			if r.Variant == "Error" {
+				return ADTVal{TypeName: "Result", Variant: "Error", Fields: []Value{args[1]}}, nil
+			}
+			return r, nil
 		case "is_ok":
 			return BoolVal{V: r.Variant == "Ok"}, nil
 		case "is_error":
@@ -1622,6 +2005,11 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				return o.Fields[0], nil
 			}
 			return args[1], nil
+		case "lazy_unwrap":
+			if o.Variant == "Some" {
+				return o.Fields[0], nil
+			}
+			return args[1].(ClosureVal).CallFn(nil)
 		case "map":
 			if o.Variant == "Some" {
 				v, err := args[1].(ClosureVal).CallFn([]Value{o.Fields[0]})
@@ -1631,10 +2019,35 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				return someVal(v), nil
 			}
 			return noneVal(), nil
+		case "then":
+			if o.Variant == "Some" {
+				return args[1].(ClosureVal).CallFn([]Value{o.Fields[0]})
+			}
+			return noneVal(), nil
+		case "flatten":
+			if o.Variant == "Some" {
+				return o.Fields[0], nil
+			}
+			return noneVal(), nil
+		case "or":
+			if o.Variant == "Some" {
+				return o, nil
+			}
+			return args[1], nil
+		case "lazy_or":
+			if o.Variant == "Some" {
+				return o, nil
+			}
+			return args[1].(ClosureVal).CallFn(nil)
 		case "is_some":
 			return BoolVal{V: o.Variant == "Some"}, nil
 		case "is_none":
 			return BoolVal{V: o.Variant == "None"}, nil
+		case "to_result":
+			if o.Variant == "Some" {
+				return okVal(o.Fields[0]), nil
+			}
+			return ADTVal{TypeName: "Result", Variant: "Error", Fields: []Value{args[1]}}, nil
 		case "from_result":
 			if o.Variant == "Ok" {
 				return someVal(o.Fields[0]), nil
@@ -1646,19 +2059,77 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 		switch fn {
 		case "to_string":
 			return StringVal{V: args[0].Inspect()}, nil
+		case "to_int":
+			if args[0].(BoolVal).V {
+				return IntVal{V: 1}, nil
+			}
+			return IntVal{V: 0}, nil
 		case "negate":
 			return BoolVal{V: !args[0].(BoolVal).V}, nil
+		case "and":
+			return BoolVal{V: args[0].(BoolVal).V && args[1].(BoolVal).V}, nil
+		case "or":
+			return BoolVal{V: args[0].(BoolVal).V || args[1].(BoolVal).V}, nil
 		case "guard":
 			if args[0].(BoolVal).V {
 				return args[1], nil
 			}
 			return args[2].(ClosureVal).CallFn(nil)
+		case "lazy_guard":
+			if args[0].(BoolVal).V {
+				return args[1].(ClosureVal).CallFn(nil)
+			}
+			return args[2].(ClosureVal).CallFn(nil)
+		}
+
+	case "gleam/pair":
+		switch fn {
+		case "new":
+			return TupleVal{Elements: []Value{args[0], args[1]}}, nil
+		case "first":
+			return args[0].(TupleVal).Elements[0], nil
+		case "second":
+			return args[0].(TupleVal).Elements[1], nil
+		case "swap":
+			t := args[0].(TupleVal).Elements
+			return TupleVal{Elements: []Value{t[1], t[0]}}, nil
+		case "map_first":
+			t := args[0].(TupleVal).Elements
+			v, err := args[1].(ClosureVal).CallFn([]Value{t[0]})
+			if err != nil {
+				return nil, err
+			}
+			return TupleVal{Elements: []Value{v, t[1]}}, nil
+		case "map_second":
+			t := args[0].(TupleVal).Elements
+			v, err := args[1].(ClosureVal).CallFn([]Value{t[1]})
+			if err != nil {
+				return nil, err
+			}
+			return TupleVal{Elements: []Value{t[0], v}}, nil
+		}
+
+	case "gleam/function":
+		switch fn {
+		case "identity":
+			return args[0], nil
+		case "tap":
+			_, err := args[1].(ClosureVal).CallFn([]Value{args[0]})
+			if err != nil {
+				return nil, err
+			}
+			return args[0], nil
 		}
 
 	case "gleam/dict":
 		switch fn {
 		case "new":
 			return DictVal{Entries: map[string][2]Value{}}, nil
+		case "is_empty":
+			return BoolVal{V: len(args[0].(DictVal).Entries) == 0}, nil
+		case "has_key":
+			_, exists := args[0].(DictVal).Entries[args[1].Inspect()]
+			return BoolVal{V: exists}, nil
 		case "from_list":
 			m := map[string][2]Value{}
 			for _, el := range args[0].(ListVal).Elements {
@@ -1697,6 +2168,81 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 				}
 			}
 			return DictVal{Entries: cp}, nil
+		case "filter":
+			d, cb := args[0].(DictVal), args[1].(ClosureVal)
+			cp := map[string][2]Value{}
+			for k, pair := range d.Entries {
+				r, err := cb.CallFn([]Value{pair[0], pair[1]})
+				if err != nil {
+					return nil, err
+				}
+				if b, ok := r.(BoolVal); ok && b.V {
+					cp[k] = pair
+				}
+			}
+			return DictVal{Entries: cp}, nil
+		case "map_values":
+			d, cb := args[0].(DictVal), args[1].(ClosureVal)
+			cp := map[string][2]Value{}
+			for k, pair := range d.Entries {
+				r, err := cb.CallFn([]Value{pair[0], pair[1]})
+				if err != nil {
+					return nil, err
+				}
+				cp[k] = [2]Value{pair[0], r}
+			}
+			return DictVal{Entries: cp}, nil
+		case "merge":
+			d1, d2 := args[0].(DictVal), args[1].(DictVal)
+			cp := map[string][2]Value{}
+			for k, v := range d1.Entries {
+				cp[k] = v
+			}
+			for k, v := range d2.Entries {
+				cp[k] = v
+			}
+			return DictVal{Entries: cp}, nil
+		case "take":
+			d := args[0].(DictVal)
+			cp := map[string][2]Value{}
+			for _, keyVal := range args[1].(ListVal).Elements {
+				k := keyVal.Inspect()
+				if pair, ok := d.Entries[k]; ok {
+					cp[k] = pair
+				}
+			}
+			return DictVal{Entries: cp}, nil
+		case "drop":
+			d := args[0].(DictVal)
+			dropSet := map[string]bool{}
+			for _, keyVal := range args[1].(ListVal).Elements {
+				dropSet[keyVal.Inspect()] = true
+			}
+			cp := map[string][2]Value{}
+			for k, pair := range d.Entries {
+				if !dropSet[k] {
+					cp[k] = pair
+				}
+			}
+			return DictVal{Entries: cp}, nil
+		case "fold":
+			d, acc, cb := args[0].(DictVal), args[1], args[2].(ClosureVal)
+			for _, pair := range d.Entries {
+				var err error
+				acc, err = cb.CallFn([]Value{acc, pair[0], pair[1]})
+				if err != nil {
+					return nil, err
+				}
+			}
+			return acc, nil
+		case "each":
+			d, cb := args[0].(DictVal), args[1].(ClosureVal)
+			for _, pair := range d.Entries {
+				if _, err := cb.CallFn([]Value{pair[0], pair[1]}); err != nil {
+					return nil, err
+				}
+			}
+			return NilVal{}, nil
 		case "size":
 			return IntVal{V: int64(len(args[0].(DictVal).Entries))}, nil
 		case "keys":
@@ -1797,6 +2343,11 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 			if ms > 0 && ms <= 5000 {
 				time.Sleep(time.Duration(ms) * time.Millisecond)
 			}
+			return NilVal{}, nil
+		}
+
+	case "gleeunit":
+		if fn == "main" {
 			return NilVal{}, nil
 		}
 
