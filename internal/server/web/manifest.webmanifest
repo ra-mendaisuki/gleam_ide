@@ -1,0 +1,17 @@
+{
+  "name": "Gleam Studio IDE",
+  "short_name": "Gleam IDE",
+  "description": "High-Performance Gleam IDE (BEAM & JavaScript Dual-Target)",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1e1e1e",
+  "theme_color": "#1f1f1f",
+  "icons": [
+    { "src": "/favicon.ico", "sizes": "16x16 32x32 48x48 64x64 256x256", "type": "image/x-icon" },
+    { "src": "/icon-32.png", "sizes": "32x32", "type": "image/png" },
+    { "src": "/icon-48.png", "sizes": "48x48", "type": "image/png" },
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-256.png", "sizes": "256x256", "type": "image/png", "purpose": "any" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

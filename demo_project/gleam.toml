@@ -1,0 +1,14 @@
+name = "gleam_showcase"
+version = "0.1.0"
+description = "Cross-target Gleam application built with Gleam Studio IDE"
+target = "erlang"
+
+[javascript]
+typescript_declarations = true
+runtime = "nodejs"
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.0.0 and < 2.0.0"

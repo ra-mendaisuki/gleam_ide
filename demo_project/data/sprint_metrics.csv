@@ -1,0 +1,7 @@
+task_id,module,target_mode,latency_ms,throughput_rps,memory_kb,owner,status
+101,task_engine,erlang,0.42,148000,640,beam_team,Verified
+102,task_engine,javascript,0.38,162500,1120,v8_team,Verified
+103,beam_actors,erlang,0.19,295000,480,otp_core,Active
+104,platform_ffi,javascript,0.25,210000,890,esm_bridge,Active
+105,json_codec,universal,0.61,98400,720,stdlib_wg,Review
+106,csv_pipeline,universal,0.54,115200,760,data_tools,Verified

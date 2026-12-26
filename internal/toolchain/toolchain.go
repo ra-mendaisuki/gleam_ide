@@ -1,0 +1,585 @@
+package toolchain
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gleam-ide/internal/gleam"
+	"gleam-ide/internal/procutil"
+)
+
+// ToolStatus reports detected external CLI binaries and built-in engine status.
+type ToolStatus struct {
+	GleamCLI      string `json:"gleamCli,omitempty"`
+	GleamVersion  string `json:"gleamVersion,omitempty"`
+	ErlangCLI     string `json:"erlangCli,omitempty"`
+	ErlangVersion string `json:"erlangVersion,omitempty"`
+	NodeCLI       string `json:"nodeCli,omitempty"`
+	NodeVersion   string `json:"nodeVersion,omitempty"`
+	DenoCLI       string `json:"denoCli,omitempty"`
+	BunCLI        string `json:"bunCli,omitempty"`
+	GitCLI        string `json:"gitCli,omitempty"`
+	GitVersion    string `json:"gitVersion,omitempty"`
+	BuiltinEngine string `json:"builtinEngine"`
+}
+
+// CustomPaths allows overriding CLI binary paths via IDE Settings.
+type CustomPaths struct {
+	GleamPath  string `json:"gleamPath"`
+	ErlangPath string `json:"erlangPath"`
+	NodePath   string `json:"nodePath"`
+}
+
+// BuildOutput describes the outcome of building a Gleam project for a specific target.
+type BuildOutput struct {
+	Success        bool              `json:"success"`
+	Target         gleam.TargetMode  `json:"target"`
+	Engine         string            `json:"engine"`
+	DurationMs     float64           `json:"durationMs"`
+	BuildDir       string            `json:"buildDir"`
+	GeneratedFiles []string          `json:"generatedFiles"`
+	Diagnostics    []gleam.Diagnostic `json:"diagnostics"`
+	Logs           string            `json:"logs"`
+}
+
+// DualTestComparison runs tests in both JavaScript Mode and BEAM Mode side-by-side.
+type DualTestComparison struct {
+	JavaScript gleam.TestSuiteResult `json:"javascript"`
+	Beam       gleam.TestSuiteResult `json:"beam"`
+}
+
+// Manager orchestrates external Gleam/Node/Erlang CLIs alongside the built-in Go Gleam Engine.
+type Manager struct {
+	Custom CustomPaths
+}
+
+func NewManager() *Manager {
+	return &Manager{}
+}
+
+func (m *Manager) resolveBin(override, name string) string {
+	if override != "" {
+		if _, err := os.Stat(override); err == nil {
+			return override
+		}
+	}
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+func quickVersion(bin string, args ...string) string {
+	if bin == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	procutil.HideWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	line := strings.Split(strings.TrimSpace(string(out)), "\n")[0]
+	return strings.TrimSpace(line)
+}
+
+// Detect probes available system toolchains.
+func (m *Manager) Detect() ToolStatus {
+	gleamBin := m.resolveBin(m.Custom.GleamPath, "gleam")
+	erlBin := m.resolveBin(m.Custom.ErlangPath, "erl")
+	nodeBin := m.resolveBin(m.Custom.NodePath, "node")
+	denoBin := m.resolveBin("", "deno")
+	bunBin := m.resolveBin("", "bun")
+	gitBin := m.resolveBin("", "git")
+
+	return ToolStatus{
+		GleamCLI:      gleamBin,
+		GleamVersion:  quickVersion(gleamBin, "--version"),
+		ErlangCLI:     erlBin,
+		ErlangVersion: quickVersion(erlBin, "-eval", "erlang:display(erlang:system_info(otp_release)), halt().", "-noshell"),
+		NodeCLI:       nodeBin,
+		NodeVersion:   quickVersion(nodeBin, "--version"),
+		DenoCLI:       denoBin,
+		BunCLI:        bunBin,
+		GitCLI:        gitBin,
+		GitVersion:    quickVersion(gitBin, "--version"),
+		BuiltinEngine: "Gleam Studio Native Go Engine v1.0 (JS ESM + BEAM Actor VM)",
+	}
+}
+
+// Build compiles the workspace into build/dev/<target>/<pkg>/ for the active target mode.
+func (m *Manager) Build(workspaceDir string, cfg GleamConfig, pa *gleam.ProjectAnalysis, target gleam.TargetMode) BuildOutput {
+	start := time.Now()
+	target = gleam.NormalizeTarget(string(target))
+
+	var errDiags []gleam.Diagnostic
+	for _, d := range pa.AllDiags {
+		if d.Severity == gleam.SeverityError {
+			errDiags = append(errDiags, d)
+		}
+	}
+	if len(errDiags) > 0 {
+		return BuildOutput{
+			Success:     false,
+			Target:      target,
+			Engine:      "Gleam Studio Native Compiler",
+			DurationMs:  float64(time.Since(start).Microseconds()) / 1000.0,
+			Diagnostics: pa.AllDiags,
+			Logs:        fmt.Sprintf("Build failed with %d error(s) for target '%s'.\n", len(errDiags), target),
+		}
+	}
+
+	var genFiles []string
+	var logBuf strings.Builder
+	var buildDir string
+
+	if target == gleam.TargetJavaScript {
+		buildDir = filepath.Join(workspaceDir, "build", "dev", "javascript", cfg.Name)
+		_ = os.MkdirAll(buildDir, 0755)
+
+		jsRes, err := gleam.CompileProjectToJS(pa, cfg.Name)
+		if err != nil {
+			return BuildOutput{Success: false, Target: target, Logs: err.Error()}
+		}
+
+		preludePath := filepath.Join(buildDir, "$gleam_prelude.mjs")
+		_ = os.WriteFile(preludePath, []byte(jsRes.PreludeMJS), 0644)
+		genFiles = append(genFiles, relSlash(workspaceDir, preludePath))
+
+		for modName, mjs := range jsRes.ModulesMJS {
+			outMJS := filepath.Join(buildDir, filepath.FromSlash(modName)+".mjs")
+			_ = os.MkdirAll(filepath.Dir(outMJS), 0755)
+			_ = os.WriteFile(outMJS, []byte(mjs), 0644)
+			genFiles = append(genFiles, relSlash(workspaceDir, outMJS))
+
+			if cfg.TypeScriptDeclarations {
+				if dts, ok := jsRes.ModulesDTS[modName]; ok {
+					outDTS := filepath.Join(buildDir, filepath.FromSlash(modName)+".d.ts")
+					_ = os.WriteFile(outDTS, []byte(dts), 0644)
+					genFiles = append(genFiles, relSlash(workspaceDir, outDTS))
+				}
+			}
+		}
+
+		// Copy local .mjs / .js FFI files from src/ and test/ into buildDir
+		copied := copyWorkspaceFFI(workspaceDir, buildDir, []string{".mjs", ".js"})
+		genFiles = append(genFiles, copied...)
+
+		logBuf.WriteString(fmt.Sprintf("  Compiling %s (Target: JavaScript / ES Modules, Runtime: %s)\n", cfg.Name, cfg.JSRuntime))
+		logBuf.WriteString(fmt.Sprintf("   Compiled %d Gleam module(s) -> %s\n", len(jsRes.ModulesMJS), relSlash(workspaceDir, buildDir)))
+	} else {
+		buildDir = filepath.Join(workspaceDir, "build", "dev", "erlang", cfg.Name, "build")
+		_ = os.MkdirAll(buildDir, 0755)
+
+		erlRes, err := gleam.CompileProjectToErlang(pa, cfg.Name)
+		if err != nil {
+			return BuildOutput{Success: false, Target: target, Logs: err.Error()}
+		}
+
+		appPath := filepath.Join(buildDir, cfg.Name+".app")
+		_ = os.WriteFile(appPath, []byte(erlRes.AppSrc), 0644)
+		genFiles = append(genFiles, relSlash(workspaceDir, appPath))
+
+		for modName, erlSrc := range erlRes.ModulesErl {
+			erlFile := gleam.ErlModuleName(modName) + ".erl"
+			outErl := filepath.Join(buildDir, erlFile)
+			_ = os.WriteFile(outErl, []byte(erlSrc), 0644)
+			genFiles = append(genFiles, relSlash(workspaceDir, outErl))
+		}
+
+		copied := copyWorkspaceFFI(workspaceDir, buildDir, []string{".erl", ".hrl"})
+		genFiles = append(genFiles, copied...)
+
+		logBuf.WriteString(fmt.Sprintf("  Compiling %s (Target: BEAM / Erlang OTP)\n", cfg.Name))
+		logBuf.WriteString(fmt.Sprintf("   Compiled %d Gleam module(s) -> %s\n", len(erlRes.ModulesErl), relSlash(workspaceDir, buildDir)))
+	}
+
+	// If external `gleam` CLI is installed, also run `gleam build --target <target>`
+	engine := "Gleam Studio Native Compiler (Go)"
+	if gleamBin := m.resolveBin(m.Custom.GleamPath, "gleam"); gleamBin != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, gleamBin, "build", "--target", string(target))
+		procutil.HideWindow(cmd)
+		cmd.Dir = workspaceDir
+		out, err := cmd.CombinedOutput()
+		logBuf.WriteString(string(out))
+		if err == nil {
+			engine = "gleam CLI (" + quickVersion(gleamBin, "--version") + ")"
+		}
+	}
+
+	dur := float64(time.Since(start).Microseconds()) / 1000.0
+	logBuf.WriteString(fmt.Sprintf("   Finished in %.2fms\n", dur))
+
+	return BuildOutput{
+		Success:        true,
+		Target:         target,
+		Engine:         engine,
+		DurationMs:     dur,
+		BuildDir:       relSlash(workspaceDir, buildDir),
+		GeneratedFiles: genFiles,
+		Diagnostics:    pa.AllDiags,
+		Logs:           logBuf.String(),
+	}
+}
+
+// Run builds and executes the project's entry module in the selected TargetMode (JavaScript or BEAM).
+func (m *Manager) Run(workspaceDir string, cfg GleamConfig, pa *gleam.ProjectAnalysis, target gleam.TargetMode, entryMod string) gleam.ExecutionResult {
+	start := time.Now()
+	target = gleam.NormalizeTarget(string(target))
+	if entryMod == "" {
+		entryMod = cfg.Name
+		if _, ok := pa.Modules[entryMod]; !ok {
+			// Pick first module containing `pub fn main`
+			for name, mod := range pa.Modules {
+				for _, fd := range mod.Functions {
+					if fd.Name == "main" {
+						entryMod = name
+						break
+					}
+				}
+			}
+		}
+	}
+
+	buildOut := m.Build(workspaceDir, cfg, pa, target)
+	if !buildOut.Success {
+		var msgs []string
+		for _, d := range buildOut.Diagnostics {
+			if d.Severity == gleam.SeverityError {
+				msgs = append(msgs, fmt.Sprintf("%s:%d:%d: error[%s]: %s", d.File, d.Span.Start.Line, d.Span.Start.Column, d.Code, d.Message))
+			}
+		}
+		return gleam.ExecutionResult{
+			Target:     target,
+			Engine:     buildOut.Engine,
+			Success:    false,
+			ExitCode:   1,
+			Stderr:     strings.Join(msgs, "\n"),
+			DurationMs: buildOut.DurationMs,
+		}
+	}
+
+	// 1. JavaScript Mode Execution
+	if target == gleam.TargetJavaScript {
+		// If external gleam CLI is installed, try it first
+		if gleamBin := m.resolveBin(m.Custom.GleamPath, "gleam"); gleamBin != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			args := []string{"run", "--target", "javascript"}
+			if cfg.JSRuntime != "" {
+				args = append(args, "--runtime", cfg.JSRuntime)
+			}
+			if entryMod != "" && entryMod != cfg.Name {
+				args = append(args, "-m", entryMod)
+			}
+			cmd := exec.CommandContext(ctx, gleamBin, args...)
+			procutil.HideWindow(cmd)
+			cmd.Dir = workspaceDir
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			code := 0
+			if err != nil {
+				code = 1
+			}
+			return gleam.ExecutionResult{
+				Target:     target,
+				Engine:     "gleam run --target javascript (" + cfg.JSRuntime + ")",
+				Success:    err == nil,
+				ExitCode:   code,
+				Stdout:     stdout.String(),
+				Stderr:     stderr.String(),
+				DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			}
+		}
+
+		// Execute compiled ES Module directly via real Node.js / Deno / Bun!
+		jsBuildDir := filepath.Join(workspaceDir, "build", "dev", "javascript", cfg.Name)
+		entryRunner := filepath.Join(jsBuildDir, "$ide_entry.mjs")
+		runnerCode := fmt.Sprintf(`import * as entry from "./%s.mjs";
+import { $inspect } from "./$gleam_prelude.mjs";
+if (typeof entry.main !== "function") {
+  console.error("Module '%s' does not export a pub fn main()");
+  process.exit(1);
+}
+const result = await entry.main();
+if (process.env.GLEAM_IDE_CAPTURE_RET === "1") {
+  console.log("__GLEAM_RET__:" + $inspect(result));
+}
+`, entryMod, entryMod)
+		_ = os.WriteFile(entryRunner, []byte(runnerCode), 0644)
+
+		jsBin, runtimeLabel := m.pickJSRuntime(cfg.JSRuntime)
+		if jsBin != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			var cmd *exec.Cmd
+			if strings.Contains(strings.ToLower(runtimeLabel), "deno") {
+				cmd = exec.CommandContext(ctx, jsBin, "run", "--allow-all", entryRunner)
+			} else {
+				cmd = exec.CommandContext(ctx, jsBin, entryRunner)
+			}
+			procutil.HideWindow(cmd)
+			cmd.Dir = jsBuildDir
+			cmd.Env = append(os.Environ(), "GLEAM_IDE_CAPTURE_RET=1")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			outStr := stdout.String()
+			retVal := "Nil"
+			if idx := strings.LastIndex(outStr, "__GLEAM_RET__:"); idx >= 0 {
+				retVal = strings.TrimSpace(outStr[idx+len("__GLEAM_RET__:"):])
+				outStr = outStr[:idx]
+			}
+			code := 0
+			if err != nil {
+				code = 1
+			}
+			return gleam.ExecutionResult{
+				Target:      target,
+				Engine:      runtimeLabel + " (ES Modules)",
+				Success:     err == nil,
+				ExitCode:    code,
+				Stdout:      outStr,
+				Stderr:      stderr.String(),
+				ReturnValue: retVal,
+				DurationMs:  float64(time.Since(start).Microseconds()) / 1000.0,
+			}
+		}
+
+		// Fallback if no JS runtime binary exists on host
+		vm := gleam.NewBeamVM(pa, gleam.TargetJavaScript)
+		res := vm.RunFunction(entryMod, "main")
+		res.Engine = "Gleam Studio Embedded JS Evaluator (Fallback)"
+		return res
+	}
+
+	// 2. BEAM Mode Execution
+	gleamBin := m.resolveBin(m.Custom.GleamPath, "gleam")
+	erlBin := m.resolveBin(m.Custom.ErlangPath, "erl")
+	if gleamBin != "" && erlBin != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		args := []string{"run", "--target", "erlang"}
+		if entryMod != "" && entryMod != cfg.Name {
+			args = append(args, "-m", entryMod)
+		}
+		cmd := exec.CommandContext(ctx, gleamBin, args...)
+		cmd.Dir = workspaceDir
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			code = 1
+		}
+		return gleam.ExecutionResult{
+			Target:     target,
+			Engine:     "BEAM / Erlang OTP (gleam run --target erlang)",
+			Success:    err == nil,
+			ExitCode:   code,
+			Stdout:     stdout.String(),
+			Stderr:     stderr.String(),
+			DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+		}
+	}
+
+	// Execute on our native Go BEAM Actor Runtime with full PID & mailbox telemetry!
+	vm := gleam.NewBeamVM(pa, gleam.TargetBeam)
+	res := vm.RunFunction(entryMod, "main")
+	res.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return res
+}
+
+func (m *Manager) pickJSRuntime(preferred string) (string, string) {
+	switch preferred {
+	case "deno":
+		if b := m.resolveBin("", "deno"); b != "" {
+			return b, "Deno (" + quickVersion(b, "--version") + ")"
+		}
+	case "bun":
+		if b := m.resolveBin("", "bun"); b != "" {
+			return b, "Bun (" + quickVersion(b, "--version") + ")"
+		}
+	}
+	if b := m.resolveBin(m.Custom.NodePath, "node"); b != "" {
+		return b, "Node.js " + quickVersion(b, "--version")
+	}
+	if b := m.resolveBin("", "deno"); b != "" {
+		return b, "Deno"
+	}
+	if b := m.resolveBin("", "bun"); b != "" {
+		return b, "Bun"
+	}
+	return "", ""
+}
+
+// RunTests executes unit tests for the selected target (using Node.js in JS Mode when available!).
+func (m *Manager) RunTests(workspaceDir string, cfg GleamConfig, pa *gleam.ProjectAnalysis, target gleam.TargetMode, filter string) gleam.TestSuiteResult {
+	target = gleam.NormalizeTarget(string(target))
+	start := time.Now()
+
+	// In JavaScript Mode, if Node.js is available and project builds cleanly, execute tests on REAL Node.js!
+	if target == gleam.TargetJavaScript {
+		buildOut := m.Build(workspaceDir, cfg, pa, gleam.TargetJavaScript)
+		jsBin, runtimeLabel := m.pickJSRuntime(cfg.JSRuntime)
+		if buildOut.Success && jsBin != "" && strings.HasPrefix(runtimeLabel, "Node.js") {
+			discovered := gleam.DiscoverTests(pa)
+			var filtered []gleam.TestCaseResult
+			for _, tc := range discovered {
+				fullName := tc.Module + "." + tc.Name
+				if filter != "" && !strings.Contains(fullName, filter) && !strings.Contains(tc.File, filter) {
+					continue
+				}
+				filtered = append(filtered, tc)
+			}
+			if suite, ok := runJSTestsViaNode(workspaceDir, cfg.Name, jsBin, runtimeLabel, filtered); ok {
+				suite.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
+				return suite
+			}
+		}
+	}
+
+	return gleam.RunTestsInVM(pa, target, filter)
+}
+
+func runJSTestsViaNode(workspaceDir, pkgName, nodeBin, runtimeLabel string, cases []gleam.TestCaseResult) (gleam.TestSuiteResult, bool) {
+	jsBuildDir := filepath.Join(workspaceDir, "build", "dev", "javascript", pkgName)
+	var sb strings.Builder
+	modAliases := map[string]string{}
+	idx := 0
+	for _, tc := range cases {
+		if _, exists := modAliases[tc.Module]; !exists {
+			idx++
+			alias := fmt.Sprintf("$tm%d", idx)
+			modAliases[tc.Module] = alias
+			sb.WriteString(fmt.Sprintf("import * as %s from %q;\n", alias, "./"+tc.Module+".mjs"))
+		}
+	}
+	sb.WriteString("\nconst results = [];\n")
+	for _, tc := range cases {
+		alias := modAliases[tc.Module]
+		sb.WriteString(fmt.Sprintf(`{
+  const t0 = performance.now();
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...a) => logs.push(a.join(" "));
+  let passed = true, errStr = "";
+  try {
+    await %s.%s();
+  } catch (e) {
+    passed = false;
+    errStr = e && e.message ? e.message : String(e);
+  } finally {
+    console.log = origLog;
+  }
+  results.push({ module: %q, file: %q, name: %q, line: %d, passed, durationMs: Number((performance.now() - t0).toFixed(3)), error: errStr, stdout: logs.join("\n") });
+}
+`, alias, tc.Name, tc.Module, tc.File, tc.Name, tc.Line))
+	}
+	sb.WriteString(`console.log("__TEST_JSON__:" + JSON.stringify(results));` + "\n")
+
+	harnessPath := filepath.Join(jsBuildDir, "$ide_test_runner.mjs")
+	if err := os.WriteFile(harnessPath, []byte(sb.String()), 0644); err != nil {
+		return gleam.TestSuiteResult{}, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, nodeBin, harnessPath)
+	procutil.HideWindow(cmd)
+	cmd.Dir = jsBuildDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return gleam.TestSuiteResult{}, false
+	}
+	outStr := string(out)
+	marker := "__TEST_JSON__:"
+	pos := strings.LastIndex(outStr, marker)
+	if pos < 0 {
+		return gleam.TestSuiteResult{}, false
+	}
+	var parsed []gleam.TestCaseResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(outStr[pos+len(marker):])), &parsed); err != nil {
+		return gleam.TestSuiteResult{}, false
+	}
+
+	suite := gleam.TestSuiteResult{
+		Target: gleam.TargetJavaScript,
+		Engine: runtimeLabel + " Test Runner (ES Modules)",
+		Total:  len(parsed),
+		Tests:  parsed,
+	}
+	for _, tc := range parsed {
+		if tc.Passed {
+			suite.Passed++
+		} else {
+			suite.Failed++
+		}
+	}
+	return suite, true
+}
+
+func copyWorkspaceFFI(workspaceDir, buildDir string, exts []string) []string {
+	var copied []string
+	for _, sub := range []string{"src", "test"} {
+		root := filepath.Join(workspaceDir, sub)
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(path))
+			match := false
+			for _, allowed := range exts {
+				if ext == allowed {
+					match = true
+					break
+				}
+			}
+			if !match {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return nil
+			}
+			dest := filepath.Join(buildDir, rel)
+			if ext == ".erl" || ext == ".hrl" {
+				dest = filepath.Join(buildDir, filepath.Base(path))
+			}
+			_ = os.MkdirAll(filepath.Dir(dest), 0755)
+			if data, err := os.ReadFile(path); err == nil {
+				_ = os.WriteFile(dest, data, 0644)
+				copied = append(copied, relSlash(workspaceDir, dest))
+			}
+			return nil
+		})
+	}
+	return copied
+}
+
+func relSlash(base, target string) string {
+	r, err := filepath.Rel(base, target)
+	if err != nil {
+		return filepath.ToSlash(target)
+	}
+	return filepath.ToSlash(r)
+}

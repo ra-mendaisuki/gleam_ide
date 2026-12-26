@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="vscode-dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#1f1f1f" />
+  <title>Gleam Studio IDE — High-Performance Dual-Target Environment</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon-256.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="48x48" href="/icon-48.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="ide-shell">
+    <!-- ==================== TOP MENU & TARGET SWITCHER BAR ==================== -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" title="Gleam Studio IDE (Native Go Engine)">
+          <img src="/icon.svg" class="brand-logo" alt="Gleam IDE" width="22" height="22" />
+          <span class="brand-name">Gleam Studio</span>
+        </div>
+
+        <nav class="menubar" id="menubar">
+          <div class="menu-item" data-menu="file">
+            <span>ファイル</span>
+            <div class="menu-dropdown">
+              <button data-cmd="project.new">新規プロジェクト... <kbd>Ctrl+Alt+N</kbd></button>
+              <button data-cmd="workspace.open">フォルダーを開く... <kbd>Ctrl+O</kbd></button>
+              <button data-cmd="desktop.reveal">エクスプローラーで表示 <kbd>Shift+Alt+R</kbd></button>
+              <hr />
+              <button data-cmd="file.new">新規ファイル <kbd>Ctrl+N</kbd></button>
+              <button data-cmd="folder.new">新規フォルダ</button>
+              <hr />
+              <button data-cmd="file.save">保存 <kbd>Ctrl+S</kbd></button>
+              <button data-cmd="file.saveAll">すべて保存 <kbd>Ctrl+Shift+S</kbd></button>
+              <hr />
+              <button data-cmd="settings.open">設定... <kbd>Ctrl+,</kbd></button>
+              <hr />
+              <button data-cmd="desktop.quit">IDE を終了 <kbd>Alt+F4</kbd></button>
+            </div>
+          </div>
+
+          <div class="menu-item" data-menu="edit">
+            <span>編集</span>
+            <div class="menu-dropdown">
+              <button data-cmd="edit.find">ファイル内検索 / 置換 <kbd>Ctrl+F</kbd></button>
+              <button data-cmd="sidebar.search">ワークスペース全文検索 <kbd>Ctrl+Shift+F</kbd></button>
+              <hr />
+              <button data-cmd="edit.comment">行コメント切替 <kbd>Ctrl+/</kbd></button>
+              <button data-cmd="edit.format">ドキュメントの整形 <kbd>Shift+Alt+F</kbd></button>
+              <button data-cmd="symbol.rename">シンボルの名前変更 <kbd>F2</kbd></button>
+            </div>
+          </div>
+
+          <div class="menu-item" data-menu="view">
+            <span>表示</span>
+            <div class="menu-dropdown">
+              <button data-cmd="palette.open">コマンドパレット... <kbd>Ctrl+Shift+P</kbd></button>
+              <button data-cmd="quickopen.open">ファイルへ移動... <kbd>Ctrl+P</kbd></button>
+              <hr />
+              <button data-cmd="view.split">分割エディタの切替 <kbd>Ctrl+\</kbd></button>
+              <button data-cmd="view.inspector">ターゲット出力インスペクタ切替</button>
+              <button data-cmd="view.minimap">ミニマップ表示切替</button>
+              <button data-cmd="view.bottom">ボトムパネル切替 <kbd>Ctrl+J</kbd></button>
+              <hr />
+              <button data-cmd="theme.cycle">カラーテーマ切替</button>
+              <button data-cmd="desktop.fullscreen">全画面表示の切替 <kbd>F11</kbd></button>
+            </div>
+          </div>
+
+          <div class="menu-item" data-menu="go">
+            <span>移動</span>
+            <div class="menu-dropdown">
+              <button data-cmd="go.definition">定義へ移動 <kbd>F12</kbd></button>
+              <button data-cmd="go.references">すべての参照を検索 <kbd>Shift+F12</kbd></button>
+              <button data-cmd="go.symbol">シンボルへ移動... <kbd>Ctrl+Shift+O</kbd></button>
+              <button data-cmd="go.line">指定行へ移動... <kbd>Ctrl+G</kbd></button>
+            </div>
+          </div>
+
+          <div class="menu-item" data-menu="run">
+            <span>実行・ビルド</span>
+            <div class="menu-dropdown">
+              <button data-cmd="run.project">現在のモードで実行 <kbd>F5</kbd></button>
+              <button data-cmd="debug.start">ステップデバッグ開始 <kbd>F9</kbd></button>
+              <button data-cmd="build.project">プロジェクトをビルド <kbd>Ctrl+Shift+B</kbd></button>
+              <hr />
+              <button data-cmd="test.run">テストを実行 (現在のターゲット)</button>
+              <button data-cmd="test.compare">両ターゲット比較テスト (JS vs BEAM)</button>
+              <hr />
+              <button data-cmd="target.beam">BEAM (Erlang/OTP) モードへ切替</button>
+              <button data-cmd="target.js">JavaScript (ESM) モードへ切替</button>
+            </div>
+          </div>
+        </nav>
+      </div>
+
+      <!-- DUAL-TARGET MODE SWITCHER (CORE FEATURE) -->
+      <div class="topbar-center">
+        <div class="target-switcher" id="targetSwitcher" role="group" aria-label="Target Mode Switcher">
+          <button id="btnModeBeam" class="target-btn active" data-target="erlang" title="BEAM (Erlang/OTP) モード — 軽量プロセス・OTPアクター・.erl生成">
+            <span class="target-dot beam-dot"></span>
+            <span class="target-icon">⚡</span>
+            <span>BEAM Mode</span>
+            <small>Erlang/OTP</small>
+          </button>
+          <button id="btnModeJS" class="target-btn" data-target="javascript" title="JavaScript (ES Modules) モード — Node.js/Deno/Bun・.mjs/.d.ts生成">
+            <span class="target-dot js-dot"></span>
+            <span class="target-icon">🟨</span>
+            <span>JavaScript Mode</span>
+            <small>ESM / Node</small>
+          </button>
+        </div>
+
+        <div id="jsRuntimeControls" class="js-runtime-bar hidden" title="JavaScript ランタイムと TypeScript 型定義設定">
+          <select id="jsRuntimeSelect" aria-label="JavaScript Runtime">
+            <option value="nodejs">Node.js</option>
+            <option value="deno">Deno</option>
+            <option value="bun">Bun</option>
+          </select>
+          <label class="dts-toggle" title="TypeScript .d.ts 型定義ファイルを同時生成">
+            <input type="checkbox" id="chkTsDecls" checked />
+            <span>.d.ts</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- ACTION TOOLBAR -->
+      <div class="topbar-right">
+        <button class="action-btn primary-run" id="btnRun" title="現在のターゲットモードで実行 (F5)">
+          <span>▶</span> 実行
+        </button>
+        <button class="action-btn debug-btn" id="btnDebug" title="ブレークポイント / ステップデバッグ開始">
+          <span>🐞</span> デバッグ
+        </button>
+        <button class="action-btn" id="btnBuild" title="ビルド (Ctrl+Shift+B)">
+          <span>🔨</span> ビルド
+        </button>
+        <button class="action-btn" id="btnTest" title="ユニットテスト実行">
+          <span>🧪</span> テスト
+        </button>
+        <button class="action-btn" id="btnFormat" title="Gleam / JSON / CSV ドキュメント整形 (Shift+Alt+F)">
+          <span>✨</span> 整形
+        </button>
+        <button class="icon-btn" id="btnPalette" title="コマンドパレット (Ctrl+Shift+P)">⌘</button>
+        <button class="icon-btn" id="btnSettings" title="IDE 設定 (Ctrl+,)">⚙</button>
+      </div>
+    </header>
+
+    <!-- ==================== MAIN WORKBENCH ==================== -->
+    <div class="workbench">
+      <!-- LEFT ACTIVITY BAR -->
+      <aside class="activity-bar">
+        <button class="act-btn active" data-panel="explorer" title="エクスプローラー (Ctrl+Shift+E)">
+          <span class="act-ico">📁</span>
+        </button>
+        <button class="act-btn" data-panel="search" title="全文検索・一括置換 (Ctrl+Shift+F)">
+          <span class="act-ico">🔍</span>
+        </button>
+        <button class="act-btn" data-panel="git" title="ソース管理 / Git (Ctrl+Shift+G)">
+          <span class="act-ico">🌿</span>
+          <span id="gitBadge" class="act-badge hidden">0</span>
+        </button>
+        <button class="act-btn" data-panel="debug" title="実行とステップデバッガ (Ctrl+Shift+D)">
+          <span class="act-ico">🐞</span>
+        </button>
+        <button class="act-btn" data-panel="testing" title="テストランナー">
+          <span class="act-ico">🧪</span>
+        </button>
+        <button class="act-btn" data-panel="outline" title="アウトライン & ターゲット互換性マトリクス">
+          <span class="act-ico">🧭</span>
+        </button>
+        <button class="act-btn" data-panel="packages" title="拡張機能: Hex パッケージ (Ctrl+Shift+X)">
+          <span class="act-ico">📦</span>
+        </button>
+      </aside>
+
+      <!-- LEFT SIDEBAR -->
+      <aside class="sidebar" id="leftSidebar">
+        <!-- 1. EXPLORER PANEL -->
+        <div class="side-panel active" id="panel-explorer">
+          <div class="side-header">
+            <span id="projectTitle">EXPLORER</span>
+            <div class="side-actions">
+              <button class="mini-btn" id="btnNewFile" title="新規ファイル">+📄</button>
+              <button class="mini-btn" id="btnNewFolder" title="新規フォルダ">+📂</button>
+              <button class="mini-btn" id="btnToggleBuildFiles" title="build/ 生成物の表示切替">🏗</button>
+              <button class="mini-btn" id="btnRefreshTree" title="ツリー更新">↻</button>
+            </div>
+          </div>
+          <div id="fileTree" class="file-tree"></div>
+        </div>
+
+        <!-- 2. WORKSPACE SEARCH & REPLACE PANEL -->
+        <div class="side-panel" id="panel-search">
+          <div class="side-header"><span>検索と一括置換</span></div>
+          <div class="side-body">
+            <div class="search-box-group">
+              <input type="text" id="wsSearchInput" class="ide-input" placeholder="ワークスペース内を検索..." />
+              <div class="search-toggles">
+                <button class="toggle-chip" id="wsCaseBtn" title="大文字・小文字を区別">Aa</button>
+                <button class="toggle-chip" id="wsRegexBtn" title="正規表現">.*</button>
+                <input type="text" id="wsGlobInput" class="ide-input small" placeholder="フィルタ (例: *.gleam)" />
+              </div>
+              <input type="text" id="wsReplaceInput" class="ide-input" placeholder="置換後の文字列..." />
+              <div class="btn-row">
+                <button class="small-primary-btn" id="btnWsSearch">検索</button>
+                <button class="small-btn" id="btnWsReplaceAll">すべて置換</button>
+              </div>
+            </div>
+            <div id="wsSearchResults" class="search-results"></div>
+          </div>
+        </div>
+
+        <!-- 3. GIT SOURCE CONTROL PANEL -->
+        <div class="side-panel" id="panel-git">
+          <div class="side-header">
+            <span>ソース管理 (GIT)</span>
+            <div class="side-actions">
+              <button class="mini-btn" id="btnGitRefresh" title="Git 状態更新">↻</button>
+            </div>
+          </div>
+          <div class="side-body" id="gitPanelBody"></div>
+        </div>
+
+        <!-- 4. DEBUGGER PANEL -->
+        <div class="side-panel" id="panel-debug">
+          <div class="side-header"><span>ステップデバッガ</span></div>
+          <div class="side-body">
+            <div class="debug-toolbar">
+              <button class="dbg-btn" id="btnDbgStart" title="エントリーからステップ実行">▶ 開始</button>
+              <button class="dbg-btn" id="btnDbgContinue" disabled title="続行 (F5)">⏯</button>
+              <button class="dbg-btn" id="btnDbgStepOver" disabled title="ステップオーバー (F10)">↷</button>
+              <button class="dbg-btn" id="btnDbgStepInto" disabled title="ステップイン (F11)">↓</button>
+              <button class="dbg-btn" id="btnDbgStepOut" disabled title="ステップアウト (Shift+F11)">↑</button>
+              <button class="dbg-btn danger" id="btnDbgStop" disabled title="停止">⏹</button>
+            </div>
+            <div id="debugStatusBanner" class="debug-banner">待機中 — 行番号ガターをクリックしてブレークポイントを設定できます</div>
+
+            <div class="dbg-section">
+              <div class="dbg-sec-title">ウォッチ式 (Watch)</div>
+              <div class="watch-row">
+                <input type="text" id="watchExprInput" class="ide-input small" placeholder="式を評価 (例: backlog)" />
+                <button class="small-btn" id="btnAddWatch">+</button>
+              </div>
+              <div id="watchList" class="dbg-list"></div>
+            </div>
+
+            <div class="dbg-section">
+              <div class="dbg-sec-title">ローカル変数 / スコープ</div>
+              <div id="debugVars" class="dbg-list"></div>
+            </div>
+
+            <div class="dbg-section">
+              <div class="dbg-sec-title">コールスタック</div>
+              <div id="debugStack" class="dbg-list"></div>
+            </div>
+
+            <div class="dbg-section">
+              <div class="dbg-sec-title">ブレークポイント一覧</div>
+              <div id="debugBreakpoints" class="dbg-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5. TEST RUNNER PANEL -->
+        <div class="side-panel" id="panel-testing">
+          <div class="side-header"><span>テストランナー (GLEEUNIT)</span></div>
+          <div class="side-body">
+            <div class="btn-row">
+              <button class="small-primary-btn" id="btnRunAllTests">▶ 全テスト実行</button>
+              <button class="small-btn" id="btnCompareTargetTests" title="JavaScript (Node.js) と BEAM の両方でテストを実行して比較">⚖ JS/BEAM 比較</button>
+            </div>
+            <input type="text" id="testFilterInput" class="ide-input small" placeholder="テスト名で絞り込み..." />
+            <div id="testSummaryBox" class="test-summary"></div>
+            <div id="testList" class="test-list"></div>
+          </div>
+        </div>
+
+        <!-- 6. OUTLINE & CROSS-TARGET MATRIX PANEL -->
+        <div class="side-panel" id="panel-outline">
+          <div class="side-header"><span>アウトライン & ターゲット互換性</span></div>
+          <div class="side-body">
+            <div id="targetCompatCard" class="compat-card"></div>
+            <div class="dbg-sec-title">現在のモジュール構造</div>
+            <div id="outlineTree" class="outline-tree"></div>
+            <div class="dbg-sec-title">全関数ターゲット対応表</div>
+            <div id="fnCompatList" class="compat-fn-list"></div>
+          </div>
+        </div>
+
+        <!-- 7. HEX PACKAGE MANAGER (VS CODE EXTENSIONS MARKETPLACE STYLE) -->
+        <div class="side-panel" id="panel-packages">
+          <div class="side-header">
+            <span>拡張機能: HEX パッケージ</span>
+            <div class="side-actions">
+              <button class="mini-btn" id="btnOpenGleamToml" title="gleam.toml を開く">⚙ toml</button>
+            </div>
+          </div>
+          <div class="side-body ext-sidebar-body">
+            <input type="text" id="pkgSearchInput" class="ide-input small" placeholder="パッケージ名・タグ・機能で検索..." />
+            <div class="pkg-filter-row">
+              <button class="toggle-chip active" data-pkg-filter="all">すべて</button>
+              <button class="toggle-chip" data-pkg-filter="installed">追加済</button>
+              <button class="toggle-chip" data-pkg-filter="universal">共通</button>
+              <button class="toggle-chip" data-pkg-filter="erlang">BEAM</button>
+              <button class="toggle-chip" data-pkg-filter="javascript">JS</button>
+            </div>
+            <div class="ext-section-hdr">
+              <span>インストール済み (gleam.toml)</span>
+              <span id="installedPkgCount" class="ext-count-pill">0</span>
+            </div>
+            <div id="installedPkgs" class="pkg-list"></div>
+            <div class="ext-section-hdr">
+              <span>HEX.PM パッケージカタログ</span>
+              <span id="catalogPkgCount" class="ext-count-pill">0</span>
+            </div>
+            <div id="catalogPkgs" class="pkg-list"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- ==================== CENTER CODE EDITOR WORKSPACE ==================== -->
+      <div class="splitter-v" id="leftSidebarResizer" title="ドラッグして左サイドバーの幅を調整 (ダブルクリックで標準幅にリセット)"></div>
+      <main class="editor-workspace">
+        <!-- TABS & EDITOR ACTIONS -->
+        <div class="tabs-header">
+          <div id="tabsBar" class="tabs-bar"></div>
+          <div class="tabs-tools">
+            <button class="mini-btn" id="btnSplitEditor" title="分割エディタ表示切替 (Ctrl+\)">◫ 分割</button>
+            <button class="mini-btn" id="btnToggleInspector" title="右側のターゲット変換コード / BEAM インスペクタ表示切替">⇄ 変換コード</button>
+          </div>
+        </div>
+
+        <!-- BREADCRUMBS & QUICK FIX BAR -->
+        <div class="breadcrumbs-bar">
+          <div id="breadcrumbs" class="breadcrumbs"></div>
+          <div id="quickFixBar" class="quickfix-bar hidden"></div>
+        </div>
+
+        <!-- CONTEXTUAL FORMAT & VALIDATION BAR (JSON VALIDATOR / RAINBOW CSV CONTROLS / LARGE FILE GUARD) -->
+        <div id="fileModeBar" class="file-mode-bar hidden"></div>
+
+        <!-- FLOATING IN-FILE FIND & REPLACE WIDGET -->
+        <div id="findWidget" class="find-widget hidden">
+          <input type="text" id="findInput" class="ide-input small" placeholder="検索 (Enterで次へ)" />
+          <span id="findCount" class="find-count">0/0</span>
+          <button class="mini-btn" id="btnFindPrev" title="前へ">↑</button>
+          <button class="mini-btn" id="btnFindNext" title="次へ">↓</button>
+          <input type="text" id="replaceInput" class="ide-input small" placeholder="置換..." />
+          <button class="mini-btn" id="btnReplaceOne">置換</button>
+          <button class="mini-btn" id="btnReplaceFileAll">全置換</button>
+          <button class="mini-btn" id="btnCloseFind">✕</button>
+        </div>
+
+        <!-- EDITORS SPLIT CONTAINER -->
+        <div class="editors-split" id="editorsSplit">
+          <!-- PRIMARY EDITOR PANE -->
+          <div class="editor-pane" id="primaryEditorPane">
+            <div class="gutter" id="primaryGutter">
+              <div class="gutter-content" id="primaryGutterContent"></div>
+            </div>
+            <div class="code-stage" id="primaryStage">
+              <div class="highlight-layer" id="primaryHighlight" aria-hidden="true">
+                <div class="highlight-content" id="primaryHighlightContent"></div>
+              </div>
+              <textarea
+                id="primaryTextarea"
+                class="code-input"
+                wrap="off"
+                spellcheck="false"
+                autocapitalize="off"
+                autocomplete="off"
+                autocorrect="off"
+              ></textarea>
+
+              <!-- INTELLISENSE AUTOCOMPLETE POPUP -->
+              <div id="autocompletePopup" class="autocomplete-popup hidden">
+                <div id="acList" class="ac-list"></div>
+                <div id="acDoc" class="ac-doc"></div>
+              </div>
+
+              <!-- HOVER TOOLTIP CARD -->
+              <div id="hoverCard" class="hover-card hidden"></div>
+            </div>
+            <canvas id="minimapCanvas" class="minimap-canvas" width="84" height="600" title="コードミニマップ (ホイール・クリック・ドラッグでスクロール)"></canvas>
+          </div>
+
+          <div class="splitter-v hidden" id="splitEditorResizer" title="ドラッグして分割エディタの幅を調整"></div>
+
+          <!-- SECONDARY SPLIT EDITOR / DIFF PANE -->
+          <div class="editor-pane secondary-pane hidden" id="secondaryEditorPane">
+            <div class="secondary-header">
+              <select id="secondaryFileSelect" class="ide-select"></select>
+              <button class="mini-btn" id="btnCloseSplit" title="分割を閉じる">✕</button>
+            </div>
+            <pre id="secondaryPreview" class="secondary-code-view"></pre>
+          </div>
+        </div>
+
+        <!-- VS CODE-STYLE HEX PACKAGE / EXTENSION DETAIL VIEW -->
+        <div id="packageDetailView" class="package-detail-view hidden"></div>
+
+        <!-- MULTI-FORMAT SPECIALIZED VIEWERS & EDITORS (PDF / RAINBOW CSV TABLE / PE & BINARY HEX EDITOR / IMAGE) -->
+        <div id="specialFileView" class="special-file-view hidden"></div>
+
+        <div class="splitter-h" id="bottomPanelResizer" title="ドラッグしてボトムパネルの高さを調整 (ダブルクリックで標準高さにリセット)"></div>
+
+        <!-- ==================== BOTTOM PANEL (PROBLEMS / OUTPUT / REPL / TERMINAL) ==================== -->
+        <section class="bottom-panel" id="bottomPanel">
+          <div class="bottom-tabs">
+            <button class="bot-tab active" data-btab="output">
+              <span>▶ 実行出力 (Output)</span>
+            </button>
+            <button class="bot-tab" data-btab="problems">
+              <span>⚠ 問題 (Problems)</span>
+              <span id="problemsBadge" class="tab-pill">0</span>
+            </button>
+            <button class="bot-tab" data-btab="repl">
+              <span>✦ Gleam REPL</span>
+            </button>
+            <button class="bot-tab" data-btab="terminal">
+              <span>❯_ ターミナル (Terminal)</span>
+            </button>
+            <button class="bot-tab" data-btab="debugconsole">
+              <span>🐞 デバッグコンソール</span>
+            </button>
+            <div class="bottom-tabs-right">
+              <button class="mini-btn" id="btnClearConsole" title="出力クリア">🗑</button>
+              <button class="mini-btn" id="btnToggleBottomSize" title="パネル最大化 / 標準">⤢</button>
+            </div>
+          </div>
+
+          <div class="bottom-content">
+            <!-- OUTPUT -->
+            <div class="bot-pane active" id="bpane-output">
+              <div id="outputMetaBar" class="output-meta">準備完了 — 上部の「⚡ BEAM Mode / 🟨 JavaScript Mode」を選択して ▶ 実行 を押してください</div>
+              <pre id="outputConsole" class="console-pre"></pre>
+            </div>
+
+            <!-- PROBLEMS -->
+            <div class="bot-pane" id="bpane-problems">
+              <div id="problemsList" class="problems-list"></div>
+            </div>
+
+            <!-- INTERACTIVE GLEAM REPL -->
+            <div class="bot-pane" id="bpane-repl">
+              <div class="repl-toolbar">
+                <span>対話型 Gleam REPL — 現在のターゲットモードで式・let束縛・パイプラインを即時評価します</span>
+                <button class="small-btn" id="btnResetRepl">:reset</button>
+              </div>
+              <div id="replHistory" class="repl-history"></div>
+              <div class="repl-input-row">
+                <span class="repl-prompt">gleam&gt;</span>
+                <input type="text" id="replInput" class="repl-input" placeholder='例: [1, 2, 3, 4] |> list.map(fn(x) { x * 10 }) |> int.sum' />
+                <button class="small-primary-btn" id="btnEvalRepl">評価</button>
+              </div>
+            </div>
+
+            <!-- INTEGRATED TERMINAL -->
+            <div class="bot-pane" id="bpane-terminal">
+              <div id="termHistory" class="console-pre term-history"></div>
+              <div class="repl-input-row">
+                <span id="termCwdLabel" class="repl-prompt">PS&gt;</span>
+                <input type="text" id="termInput" class="repl-input" placeholder="コマンドを入力 (例: gleam run --target javascript / gleam test / node -v / git status)" />
+                <button class="small-btn" id="btnExecTerm">実行</button>
+              </div>
+            </div>
+
+            <!-- DEBUG CONSOLE -->
+            <div class="bot-pane" id="bpane-debugconsole">
+              <div id="debugConsoleLog" class="console-pre"></div>
+              <div class="repl-input-row">
+                <span class="repl-prompt">debug&gt;</span>
+                <input type="text" id="debugEvalInput" class="repl-input" placeholder="一時停止中のスタックフレームで Gleam 式を評価..." />
+                <button class="small-btn" id="btnDebugEval">評価</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- ==================== RIGHT TARGET OUTPUT & BEAM/JS INSPECTOR ==================== -->
+      <div class="splitter-v" id="rightInspectorResizer" title="ドラッグして右インスペクタの幅を調整 (ダブルクリックで標準幅にリセット)"></div>
+      <aside class="inspector-pane" id="inspectorPane">
+        <div class="inspector-header">
+          <div class="insp-tabs">
+            <button class="insp-tab active" data-itab="compiled" id="tabCompiledTitle">変換コード (.erl)</button>
+            <button class="insp-tab" data-itab="dts">TypeScript (.d.ts)</button>
+            <button class="insp-tab" data-itab="runtime" id="tabRuntimeTitle">VM インスペクタ</button>
+          </div>
+          <button class="mini-btn" id="btnCopyCompiled" title="変換コードをコピー">📋</button>
+        </div>
+
+        <div class="insp-body">
+          <div class="insp-pane active" id="ipane-compiled">
+            <div class="insp-subbar">
+              <span id="compiledTargetBadge" class="target-pill beam">BEAM / Erlang (.erl)</span>
+              <button class="mini-btn" id="btnPeekOtherTarget" title="もう一方のターゲットの生成コードと切替プレビュー">⇄ 他ターゲット比較</button>
+            </div>
+            <pre id="compiledCodeView" class="compiled-pre"></pre>
+          </div>
+
+          <div class="insp-pane" id="ipane-dts">
+            <div class="insp-subbar">
+              <span class="target-pill js">TypeScript Declarations (.d.ts)</span>
+            </div>
+            <pre id="dtsCodeView" class="compiled-pre"></pre>
+          </div>
+
+          <div class="insp-pane" id="ipane-runtime">
+            <div id="runtimeInspectorBody" class="runtime-inspector"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- ==================== BOTTOM STATUS BAR ==================== -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="status-item" id="stBranch" title="Git ブランチ">🌿 main</span>
+        <span class="status-item clickable" id="stDiagnostics" title="問題パネルを表示">✕ 0  ⚠ 0</span>
+        <span class="status-item" id="stToolchain" title="検出されたランタイムとエンジン">Engine: Loading...</span>
+      </div>
+      <div class="status-right">
+        <span class="status-item clickable target-status-pill" id="stTargetMode" title="クリックして JavaScript モード ⇄ BEAM モード を切り替え">⚡ Target: BEAM (erlang)</span>
+        <span class="status-item clickable" id="stCursor" title="クリックして指定行へ移動 (Ctrl+G)">Ln 1, Col 1</span>
+        <span class="status-item">Spaces: 2</span>
+        <span class="status-item">UTF-8</span>
+        <span class="status-item" id="stLang">Gleam</span>
+        <span class="status-item clickable" id="stTheme" title="クリックしてテーマ切替">🎨 VS Code Dark</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ==================== CONTEXT MENU ==================== -->
+  <div id="contextMenu" class="context-menu hidden"></div>
+
+  <!-- ==================== COMMAND PALETTE / QUICK OPEN MODAL ==================== -->
+  <div id="paletteOverlay" class="modal-overlay hidden">
+    <div class="palette-modal">
+      <input type="text" id="paletteInput" class="palette-input" placeholder="コマンドまたはファイル名を入力..." />
+      <div id="paletteList" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- ==================== NEW PROJECT WIZARD MODAL ==================== -->
+  <div id="newProjectModal" class="modal-overlay hidden">
+    <div class="dialog-modal">
+      <div class="dialog-header">
+        <h3>✦ 新規 Gleam プロジェクト作成</h3>
+        <button class="mini-btn" data-close-modal="newProjectModal">✕</button>
+      </div>
+      <div class="dialog-body">
+        <label class="form-label">パッケージ名 (lower_snake_case)</label>
+        <input type="text" id="newProjName" class="ide-input" value="my_gleam_app" />
+
+        <label class="form-label">プロジェクトテンプレート</label>
+        <select id="newProjTemplate" class="ide-select full">
+          <option value="cross_platform">🌐 Cross-Platform App (JavaScript &amp; BEAM 両対応 FFI 付き推奨)</option>
+          <option value="beam_actor">⚡ BEAM Actor / OTP Concurrency App (軽量プロセス・Subject)</option>
+          <option value="js_fullstack">🟨 JavaScript ESM / Node.js FFI App (V8 ネイティブ連携)</option>
+        </select>
+      </div>
+      <div class="dialog-footer">
+        <button class="small-btn" data-close-modal="newProjectModal">キャンセル</button>
+        <button class="small-primary-btn" id="btnConfirmNewProject">プロジェクト作成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== IDE SETTINGS MODAL ==================== -->
+  <div id="settingsModal" class="modal-overlay hidden">
+    <div class="dialog-modal wide">
+      <div class="dialog-header">
+        <h3>⚙ Gleam Studio IDE 設定</h3>
+        <button class="mini-btn" data-close-modal="settingsModal">✕</button>
+      </div>
+      <div class="dialog-body settings-grid">
+        <div>
+          <label class="form-label">カラーテーマ</label>
+          <select id="setTheme" class="ide-select full">
+            <option value="vscode-dark">VS Code Dark Modern (Default)</option>
+            <option value="one-dark">One Dark Pro</option>
+            <option value="catppuccin">Catppuccin Mocha</option>
+            <option value="lucy-dark">Gleam Muted Rose Dark</option>
+            <option value="github-light">VS Code Light Modern</option>
+          </select>
+        </div>
+        <div>
+          <label class="form-label">エディタ文字サイズ (px)</label>
+          <input type="number" id="setFontSize" class="ide-input" min="11" max="24" value="14" />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="setFormatOnSave" checked />
+          <span>保存時に自動で Gleam コードを整形する (Format on Save)</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="setAutoSave" />
+          <span>編集後に自動保存する (Auto Save)</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="setMinimap" checked />
+          <span>右端にコードミニマップを表示する</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="setIncludeBuild" />
+          <span>エクスプローラーに build/ ディレクトリを表示する</span>
+        </label>
+        <div class="full-span">
+          <label class="form-label">カスタム gleam CLI パス (空欄で自動検出 + 内蔵Goエンジン連携)</label>
+          <input type="text" id="setGleamPath" class="ide-input" placeholder="例: C:\Program Files\gleam\gleam.exe" />
+        </div>
+        <div class="full-span">
+          <label class="form-label">カスタム Erlang (erl) パス (空欄で自動検出 + 内蔵BEAMランタイム連携)</label>
+          <input type="text" id="setErlPath" class="ide-input" placeholder="例: C:\Program Files\Erlang OTP\bin\erl.exe" />
+        </div>
+        <div class="full-span">
+          <label class="form-label">カスタム Node.js パス (空欄でシステムの node を使用)</label>
+          <input type="text" id="setNodePath" class="ide-input" placeholder="例: C:\Program Files\nodejs\node.exe" />
+        </div>
+      </div>
+      <div class="dialog-footer">
+        <button class="small-btn" data-close-modal="settingsModal">閉じる</button>
+        <button class="small-primary-btn" id="btnSaveSettings">設定を保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== VS CODE QUICK INPUT & CONFIRM MODALS ==================== -->
+  <div id="quickInputModal" class="modal-overlay hidden">
+    <div class="dialog-modal">
+      <div class="dialog-header">
+        <h3 id="qiTitle">入力</h3>
+        <button class="mini-btn" id="qiCloseBtn">✕</button>
+      </div>
+      <div class="dialog-body">
+        <label id="qiLabel" class="form-label"></label>
+        <input type="text" id="qiInput" class="ide-input" />
+      </div>
+      <div class="dialog-footer">
+        <button class="small-btn" id="qiCancelBtn">キャンセル</button>
+        <button class="small-primary-btn" id="qiOkBtn">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="quickConfirmModal" class="modal-overlay hidden">
+    <div class="dialog-modal">
+      <div class="dialog-header">
+        <h3 id="qcTitle">確認</h3>
+        <button class="mini-btn" id="qcCloseBtn">✕</button>
+      </div>
+      <div class="dialog-body">
+        <p id="qcMessage" style="font-size:13px;line-height:1.55;color:var(--text-main)"></p>
+      </div>
+      <div class="dialog-footer">
+        <button class="small-btn" id="qcCancelBtn">キャンセル</button>
+        <button class="small-primary-btn" id="qcOkBtn">確認</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

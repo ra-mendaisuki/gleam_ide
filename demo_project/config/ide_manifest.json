@@ -1,0 +1,21 @@
+{
+  "ide": "Gleam Studio IDE",
+  "version": "2.1.0",
+  "targets": {
+    "default": "erlang",
+    "supported": [
+      "erlang",
+      "javascript"
+    ],
+    "javascript": {
+      "runtime": "nodejs",
+      "typescriptDeclarations": true
+    }
+  },
+  "fileEditors": {
+    "pdf": "embedded-viewer-and-inspector",
+    "csv": "rainbow-column-table-and-text",
+    "json": "strict-rfc8259-live-validator",
+    "exe": "pe-inspector-and-paginated-hex-editor"
+  }
+}

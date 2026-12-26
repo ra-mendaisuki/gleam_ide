@@ -1,0 +1,5653 @@
+/* ============================================================================
+   Gleam Studio IDE — Frontend Controller & High-Precision Code Editor Engine
+   ============================================================================ */
+
+(() => {
+  "use strict";
+
+  const state = {
+    workspaceDir: "",
+    isNativeDesktop: false,
+    config: { name: "gleam_showcase", target: "erlang", jsRuntime: "nodejs", typescriptDeclarations: true, dependencies: {}, devDependencies: {} },
+    toolchain: {},
+    settings: { theme: "vscode-dark", fontSize: 14, formatOnSave: true, autoSave: false, minimap: true, includeBuild: false, customPaths: {} },
+    tree: null,
+    collapsedDirs: new Set(),
+    tabs: [], // { kind, path, fileKind, fileMeta, content, savedContent, scrollTop, selectionStart, csvMode, hexOffset, hexBytes, hexPatches, forceHex }
+    activePath: "",
+    diagnostics: [],
+    clientDiagnostics: {}, // path -> Diagnostic[] (live JSON syntax diagnostics, etc.)
+    outline: [],
+    symbolsByModule: {},
+    targetSummary: null,
+    preview: null,
+    peekOtherTarget: false,
+    beamProcesses: [],
+    lastExecution: null,
+    tests: [],
+    lastTestComparison: null,
+    git: { available: false, isRepo: false, branch: "main", changes: [], recentCommits: [] },
+    pkgCatalog: [],
+    pkgFilter: "all",
+    activePkgSubtab: "details", // "details" | "modules" | "examples" | "changelog"
+    breakpoints: {}, // path -> Set<line>
+    debugSession: null, // DebugState when active
+    watches: [],
+    splitOpen: false,
+    secondaryMode: "file", // "file" | "diff"
+    secondaryPath: "",
+    secondaryDiffTitle: "",
+    secondaryDiffText: "",
+    acItems: [],
+    acIndex: 0,
+    acPrefixLen: 0,
+    paletteMode: "commands", // "commands" | "files" | "symbols"
+    paletteItems: [],
+    paletteIndex: 0,
+    termCmdHistory: [],
+    termHistIdx: -1,
+    replCmdHistory: [],
+    replHistIdx: -1,
+    wsCaseSensitive: false,
+    wsRegex: false,
+  };
+
+  // DOM Shortcuts
+  const $ = (id) => document.getElementById(id);
+  const textarea = $("primaryTextarea");
+  const highlightPre = $("primaryHighlight");
+  const highlightContent = $("primaryHighlightContent");
+  const gutterEl = $("primaryGutter");
+  const gutterContent = $("primaryGutterContent");
+  const minimap = $("minimapCanvas");
+
+  let analyzeTimer = null;
+  let autoSaveTimer = null;
+  let hoverTimer = null;
+  let cachedMinimap = { lines: [""], fileDiags: new Map(), bpSet: new Set() };
+
+  // ==================== API CLIENT ====================
+  async function api(url, opts = {}) {
+    const fetchOpts = { method: opts.method || "GET", headers: {} };
+    if (opts.body !== undefined) {
+      fetchOpts.method = opts.method || "POST";
+      fetchOpts.headers["Content-Type"] = "application/json";
+      fetchOpts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(url, fetchOpts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function toast(msg) {
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    $("toastContainer").appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+
+  function isTabUsingCodeEditor(tab) {
+    if (!tab || tab.kind === "package") return false;
+    if (tab.forceHex) return false;
+    const fk = tab.fileKind || "text";
+    if (fk === "pdf" || fk === "image" || fk === "binary") return false;
+    if (fk === "csv" && tab.csvMode !== "raw") return false;
+    return true;
+  }
+
+  function isTabDirty(tab) {
+    if (!tab || tab.kind === "package") return false;
+    if (tab.fileKind === "binary" || tab.forceHex) {
+      return Boolean(tab.hexPatches && tab.hexPatches.size > 0);
+    }
+    if (tab.fileKind === "pdf" || tab.fileKind === "image") return false;
+    if (tab.fileMeta?.truncated) return false;
+    return tab.content !== tab.savedContent;
+  }
+
+  function getAllDiagnostics() {
+    const out = [...(state.diagnostics || [])];
+    for (const arr of Object.values(state.clientDiagnostics || {})) {
+      if (Array.isArray(arr)) out.push(...arr);
+    }
+    return out;
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function collectUnsavedMap() {
+    const map = {};
+    for (const t of state.tabs) {
+      if (t.kind === "package") continue;
+      const fk = t.fileKind || "text";
+      if (fk !== "text" && fk !== "json" && fk !== "csv") continue;
+      if (t.fileMeta?.truncated) continue;
+      if (t.content !== t.savedContent) {
+        map[t.path] = t.content;
+      }
+    }
+    const cur = getActiveTab();
+    if (cur && cur.kind !== "package" && !cur.fileMeta?.truncated) {
+      const fk = cur.fileKind || "text";
+      if (fk === "text" || fk === "json" || fk === "csv") {
+        map[cur.path] = cur.content;
+      }
+    }
+    return map;
+  }
+
+  function getActiveOrLastFilePath() {
+    if (state.activePath && !state.activePath.startsWith("pkg:")) {
+      return state.activePath;
+    }
+    for (let i = state.tabs.length - 1; i >= 0; i--) {
+      if (state.tabs[i].kind !== "package") return state.tabs[i].path;
+    }
+    return "";
+  }
+
+  // ==================== INITIALIZATION ====================
+  async function bootstrap() {
+    try {
+      const data = await api("/api/state");
+      applyFullState(data);
+      if (data.defaultFile) {
+        await openFile(data.defaultFile);
+      }
+      loadPackageCatalog();
+    } catch (err) {
+      toast("初期化エラー: " + err.message);
+    }
+  }
+
+  function applyFullState(data) {
+    state.workspaceDir = data.workspaceDir || state.workspaceDir;
+    if (typeof data.isNativeDesktop === "boolean") state.isNativeDesktop = data.isNativeDesktop;
+    if (data.config) state.config = data.config;
+    if (data.toolchain) state.toolchain = data.toolchain;
+    if (data.settings) {
+      state.settings = data.settings;
+      applySettingsToDOM();
+    }
+    if (data.tree) state.tree = data.tree;
+    if (data.git) state.git = data.git;
+    if (data.diagnostics) state.diagnostics = data.diagnostics;
+    if (data.symbolsByModule) state.symbolsByModule = data.symbolsByModule;
+    if (data.targetSummary) state.targetSummary = data.targetSummary;
+    if (data.tests) state.tests = data.tests;
+    if (data.preview) state.preview = data.preview;
+
+    $("projectTitle").textContent = (state.config.name || "WORKSPACE").toUpperCase();
+    renderTargetModeUI();
+    renderFileTree();
+    renderGitPanel();
+    renderDiagnostics();
+    renderOutlineAndCompat();
+    renderTestsList();
+    renderCompiledInspector();
+    renderRuntimeInspector();
+    renderStatusBar();
+    syncNativeWindowTitle();
+  }
+
+  // ==================== VS CODE QUICK INPUT & CONFIRM MODALS (NO BROWSER ALERTS) ====================
+  function askInputModal({ title = "入力", label = "", defaultValue = "", placeholder = "" }) {
+    return new Promise((resolve) => {
+      const overlay = $("quickInputModal");
+      const input = $("qiInput");
+      $("qiTitle").textContent = title;
+      $("qiLabel").textContent = label;
+      input.value = defaultValue;
+      input.placeholder = placeholder;
+      overlay.classList.remove("hidden");
+
+      const finish = (val) => {
+        overlay.classList.add("hidden");
+        input.onkeydown = null;
+        $("qiOkBtn").onclick = null;
+        $("qiCancelBtn").onclick = null;
+        $("qiCloseBtn").onclick = null;
+        resolve(val);
+      };
+
+      $("qiOkBtn").onclick = () => finish(input.value.trim());
+      $("qiCancelBtn").onclick = () => finish(null);
+      $("qiCloseBtn").onclick = () => finish(null);
+      input.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          finish(input.value.trim());
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(null);
+        }
+      };
+
+      requestAnimationFrame(() => {
+        input.focus();
+        input.select();
+      });
+    });
+  }
+
+  function askConfirmModal({ title = "確認", message = "", okLabel = "OK", danger = false }) {
+    return new Promise((resolve) => {
+      const overlay = $("quickConfirmModal");
+      const okBtn = $("qcOkBtn");
+      $("qcTitle").textContent = title;
+      $("qcMessage").textContent = message;
+      okBtn.textContent = okLabel;
+      okBtn.style.background = danger ? "var(--err-red)" : "";
+      okBtn.style.borderColor = danger ? "var(--err-red)" : "";
+      overlay.classList.remove("hidden");
+
+      const finish = (confirmed) => {
+        overlay.classList.add("hidden");
+        okBtn.onclick = null;
+        $("qcCancelBtn").onclick = null;
+        $("qcCloseBtn").onclick = null;
+        resolve(confirmed);
+      };
+
+      okBtn.onclick = () => finish(true);
+      $("qcCancelBtn").onclick = () => finish(false);
+      $("qcCloseBtn").onclick = () => finish(false);
+      okBtn.focus();
+    });
+  }
+
+  function syncNativeWindowTitle() {
+    const cur = getActiveTab();
+    const modeLabel = state.config.target === "javascript" ? "JavaScript Mode" : "BEAM Mode";
+    let prefix = "";
+    if (cur) {
+      if (cur.kind === "package") {
+        prefix = `Hex: ${cur.pkgName} — `;
+      } else {
+        const dirty = isTabDirty(cur) ? "● " : "";
+        prefix = `${dirty}${cur.path.split("/").pop()} — `;
+      }
+    }
+    const fullTitle = `${prefix}${state.config.name || "Workspace"} [${modeLabel}] — Gleam Studio IDE`;
+    document.title = fullTitle;
+    if (state.isNativeDesktop) {
+      api("/api/desktop/window", { body: { action: "title", title: fullTitle } }).catch(() => {});
+    }
+  }
+
+  async function revealInExplorer(relPath = "") {
+    await api("/api/desktop/reveal", { body: { path: relPath } }).catch(() => {});
+  }
+
+  function applySettingsToDOM() {
+    const s = state.settings;
+    document.documentElement.setAttribute("data-theme", s.theme || "vscode-dark");
+    document.documentElement.style.setProperty("--editor-font-size", (s.fontSize || 14) + "px");
+    document.documentElement.style.setProperty("--editor-line-height", Math.round((s.fontSize || 14) * 1.5) + "px");
+    minimap.classList.toggle("hidden", !s.minimap);
+    const themeNames = {
+      "vscode-dark": "🎨 VS Code Dark",
+      "one-dark": "🎨 One Dark",
+      "catppuccin": "🎨 Catppuccin",
+      "lucy-dark": "🎨 Gleam Rose",
+      "github-light": "🎨 VS Code Light",
+    };
+    $("stTheme").textContent = themeNames[s.theme] || "🎨 VS Code Dark";
+  }
+
+  // ==================== TARGET MODE SWITCHING (JS <-> BEAM) ====================
+  function renderTargetModeUI() {
+    const isJS = state.config.target === "javascript";
+    $("btnModeBeam").classList.toggle("active", !isJS);
+    $("btnModeJS").classList.toggle("active", isJS);
+    $("jsRuntimeControls").classList.toggle("hidden", !isJS);
+    $("jsRuntimeSelect").value = state.config.jsRuntime || "nodejs";
+    $("chkTsDecls").checked = state.config.typescriptDeclarations !== false;
+
+    if (isJS) {
+      $("stTargetMode").textContent = `🟨 Target: JavaScript (${state.config.jsRuntime || "nodejs"})`;
+      $("stTargetMode").style.color = "var(--js-text)";
+      $("tabCompiledTitle").textContent = "変換コード (.mjs)";
+      $("tabRuntimeTitle").textContent = "JS ランタイム";
+    } else {
+      $("stTargetMode").textContent = "⚡ Target: BEAM (erlang)";
+      $("stTargetMode").style.color = "var(--text-main)";
+      $("tabCompiledTitle").textContent = "変換コード (.erl)";
+      $("tabRuntimeTitle").textContent = "BEAM プロセス";
+    }
+  }
+
+  async function switchTargetMode(target, jsRuntimeOverride, tsDeclsOverride) {
+    try {
+      state.peekOtherTarget = false;
+      const body = {
+        target,
+        jsRuntime: jsRuntimeOverride || $("jsRuntimeSelect").value || state.config.jsRuntime,
+        typescriptDeclarations: tsDeclsOverride !== undefined ? tsDeclsOverride : $("chkTsDecls").checked,
+        activeFile: getActiveOrLastFilePath(),
+        unsaved: collectUnsavedMap(),
+      };
+      const res = await api("/api/target", { body });
+      state.config = res.config;
+      state.diagnostics = res.diagnostics || [];
+      state.targetSummary = res.targetSummary;
+      state.symbolsByModule = res.symbolsByModule || {};
+      state.tests = res.tests || [];
+      if (res.preview) state.preview = res.preview;
+
+      // Refresh open gleam.toml tab if open
+      const tomlTab = state.tabs.find((t) => t.path === "gleam.toml");
+      if (tomlTab && res.gleamToml) {
+        tomlTab.content = res.gleamToml;
+        tomlTab.savedContent = res.gleamToml;
+        if (state.activePath === "gleam.toml") {
+          textarea.value = res.gleamToml;
+        }
+      }
+
+      renderTargetModeUI();
+      renderTabs();
+      renderEditorLayer();
+      renderDiagnostics();
+      renderOutlineAndCompat();
+      renderTestsList();
+      renderCompiledInspector();
+      renderRuntimeInspector();
+      renderStatusBar();
+      renderInstalledPackages();
+      renderCatalogPackages();
+      const curTab = getActiveTab();
+      if (curTab && curTab.kind === "package") {
+        renderPackageDetailView(curTab.pkgName);
+      }
+
+      const label = state.config.target === "javascript"
+        ? `🟨 JavaScript モード (${state.config.jsRuntime}) に切り替えました`
+        : "⚡ BEAM (Erlang/OTP) モードに切り替えました";
+      toast(label);
+    } catch (err) {
+      toast("ターゲット切替エラー: " + err.message);
+    }
+  }
+
+  // ==================== FILE EXPLORER & TABS ====================
+  function fileIcon(name, isDir, open) {
+    if (isDir) return open ? "📂" : "📁";
+    const lower = (name || "").toLowerCase();
+    if (lower.endsWith(".gleam")) return "✦";
+    if (lower === "gleam.toml" || lower.endsWith(".toml")) return "⚙";
+    if (lower.endsWith(".pdf")) return "📕";
+    if (lower.endsWith(".csv") || lower.endsWith(".tsv")) return "📊";
+    if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "{}";
+    if (/\.(exe|dll|syso|sys|obj|bin|wasm|beam)$/.test(lower)) return "⚙";
+    if (/\.(png|jpg|jpeg|gif|webp|svg|ico|bmp)$/.test(lower)) return "🖼";
+    if (lower.endsWith(".mjs") || lower.endsWith(".js")) return "🟨";
+    if (lower.endsWith(".d.ts") || lower.endsWith(".ts")) return "🔷";
+    if (lower.endsWith(".erl") || lower.endsWith(".app")) return "⚡";
+    if (lower.endsWith(".md")) return "📘";
+    return "📄";
+  }
+
+  function renderFileTree() {
+    const container = $("fileTree");
+    container.innerHTML = "";
+    if (!state.tree || !state.tree.children) return;
+    for (const child of state.tree.children) {
+      renderTreeNode(container, child, 0);
+    }
+    refreshSecondaryFileSelect();
+  }
+
+  function renderTreeNode(container, node, depth) {
+    const row = document.createElement("div");
+    row.className = "tree-row" + (node.path === state.activePath ? " active" : "");
+    row.style.paddingLeft = (10 + depth * 14) + "px";
+
+    const isCollapsed = state.collapsedDirs.has(node.path);
+    const ico = document.createElement("span");
+    ico.textContent = fileIcon(node.name, node.isDir, !isCollapsed);
+    if (node.name.endsWith(".gleam")) ico.style.color = "var(--gleam-star)";
+
+    const lbl = document.createElement("span");
+    lbl.className = "tree-label";
+    lbl.textContent = node.name;
+
+    row.append(ico, lbl);
+
+    if (node.gitStatus) {
+      const gt = document.createElement("span");
+      gt.className = `git-tag ${node.gitStatus}`;
+      gt.textContent = node.gitStatus;
+      row.appendChild(gt);
+    }
+
+    row.addEventListener("click", () => {
+      if (node.isDir) {
+        if (isCollapsed) state.collapsedDirs.delete(node.path);
+        else state.collapsedDirs.add(node.path);
+        renderFileTree();
+      } else {
+        openFile(node.path);
+      }
+    });
+
+    row.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      showFileContextMenu(e.clientX, e.clientY, node);
+    });
+
+    container.appendChild(row);
+
+    if (node.isDir && !isCollapsed && node.children) {
+      for (const ch of node.children) {
+        renderTreeNode(container, ch, depth + 1);
+      }
+    }
+  }
+
+  function showFileContextMenu(x, y, node) {
+    const menu = $("contextMenu");
+    menu.innerHTML = "";
+    const addItem = (label, fn) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.onclick = () => {
+        menu.classList.add("hidden");
+        fn();
+      };
+      menu.appendChild(b);
+    };
+
+    if (!node.isDir) {
+      addItem("開く", () => openFile(node.path));
+      addItem("🔢 Hex バイナリエディタで開く", () => openFile(node.path, 0, 1, { forceHex: true }));
+      addItem("分割エディタで右側に開く", () => openInSecondarySplit(node.path));
+      addItem("複製を作成", async () => {
+        const res = await api("/api/files/duplicate", { body: { path: node.path } });
+        state.tree = res.tree;
+        renderFileTree();
+        openFile(res.path);
+      });
+    } else {
+      addItem("このフォルダ内に新規ファイル...", () => promptNewFile(node.path + "/"));
+      addItem("このフォルダ内に新規フォルダ...", () => promptNewFolder(node.path + "/"));
+    }
+
+    addItem("エクスプローラーで表示", () => revealInExplorer(node.path));
+
+    addItem("名前の変更...", async () => {
+      const next = await askInputModal({
+        title: "ファイル / フォルダー名の変更",
+        label: "新しいパスを入力してください:",
+        defaultValue: node.path,
+      });
+      if (!next || next === node.path) return;
+      const res = await api("/api/files/rename", { body: { oldPath: node.path, newPath: next } });
+      state.tree = res.tree;
+      const tab = state.tabs.find((t) => t.path === node.path);
+      if (tab) {
+        tab.path = next;
+        if (state.activePath === node.path) state.activePath = next;
+      }
+      renderFileTree();
+      renderTabs();
+    });
+
+    addItem("削除...", async () => {
+      const ok = await askConfirmModal({
+        title: "削除の確認",
+        message: `'${node.path}' をディスクから削除してもよろしいですか？`,
+        okLabel: "削除する",
+        danger: true,
+      });
+      if (!ok) return;
+      const res = await api("/api/files/delete", { body: { path: node.path } });
+      state.tree = res.tree;
+      state.diagnostics = res.diagnostics || [];
+      delete state.clientDiagnostics[node.path];
+      closeTab(node.path, true);
+      renderFileTree();
+      renderDiagnostics();
+    });
+
+    menu.style.left = Math.min(x, window.innerWidth - 210) + "px";
+    menu.style.top = Math.min(y, window.innerHeight - 190) + "px";
+    menu.classList.remove("hidden");
+  }
+
+  function getActiveTab() {
+    return state.tabs.find((t) => t.path === state.activePath) || null;
+  }
+
+  function setEditorOrPackageSurface(isPackageView) {
+    if (isPackageView) {
+      $("editorsSplit").classList.add("hidden");
+      $("specialFileView").classList.add("hidden");
+      $("fileModeBar").classList.add("hidden");
+      $("packageDetailView").classList.remove("hidden");
+      $("findWidget").classList.add("hidden");
+      $("quickFixBar").classList.add("hidden");
+      return;
+    }
+    $("packageDetailView").classList.add("hidden");
+    const cur = getActiveTab();
+    updateWorkspaceSurface(cur);
+  }
+
+  function updateWorkspaceSurface(tab) {
+    const editorsSplit = $("editorsSplit");
+    const pkgView = $("packageDetailView");
+    const specialView = $("specialFileView");
+    const modeBar = $("fileModeBar");
+
+    if (!tab) {
+      pkgView.classList.add("hidden");
+      specialView.classList.add("hidden");
+      modeBar.classList.add("hidden");
+      editorsSplit.classList.remove("hidden");
+      return;
+    }
+
+    if (tab.kind === "package") {
+      editorsSplit.classList.add("hidden");
+      specialView.classList.add("hidden");
+      modeBar.classList.add("hidden");
+      pkgView.classList.remove("hidden");
+      $("findWidget").classList.add("hidden");
+      $("quickFixBar").classList.add("hidden");
+      return;
+    }
+
+    pkgView.classList.add("hidden");
+    const fk = tab.fileKind || "text";
+
+    // 1. Hex / Binary / Executable (.exe, .dll, etc.) or explicit Hex override
+    if (tab.forceHex || fk === "binary") {
+      editorsSplit.classList.add("hidden");
+      modeBar.classList.add("hidden");
+      $("findWidget").classList.add("hidden");
+      $("quickFixBar").classList.add("hidden");
+      specialView.classList.remove("hidden");
+      renderBinaryHexSurface(tab);
+      return;
+    }
+
+    // 2. Embedded PDF Reference Viewer
+    if (fk === "pdf") {
+      editorsSplit.classList.add("hidden");
+      modeBar.classList.add("hidden");
+      $("findWidget").classList.add("hidden");
+      $("quickFixBar").classList.add("hidden");
+      specialView.classList.remove("hidden");
+      renderPdfSurface(tab);
+      return;
+    }
+
+    // 3. Image Viewer
+    if (fk === "image") {
+      editorsSplit.classList.add("hidden");
+      modeBar.classList.add("hidden");
+      $("findWidget").classList.add("hidden");
+      $("quickFixBar").classList.add("hidden");
+      specialView.classList.remove("hidden");
+      renderImageSurface(tab);
+      return;
+    }
+
+    // 4. Rainbow CSV (Table Mode vs Raw Rainbow Text Mode)
+    if (fk === "csv") {
+      renderFileModeBar(tab);
+      if (tab.csvMode !== "raw") {
+        editorsSplit.classList.add("hidden");
+        $("findWidget").classList.add("hidden");
+        $("quickFixBar").classList.add("hidden");
+        specialView.classList.remove("hidden");
+        renderCsvTableSurface(tab);
+      } else {
+        specialView.classList.add("hidden");
+        editorsSplit.classList.remove("hidden");
+      }
+      return;
+    }
+
+    // 5. Strict Live JSON Validator + Code Editor
+    if (fk === "json") {
+      specialView.classList.add("hidden");
+      editorsSplit.classList.remove("hidden");
+      updateJSONValidationForTab(tab);
+      return;
+    }
+
+    // 6. Large Text (> 1MB safety cap) or Standard Code Editor (.gleam, .toml, .erl, .mjs, .md...)
+    specialView.classList.add("hidden");
+    editorsSplit.classList.remove("hidden");
+    if (fk === "large_text" || tab.fileMeta?.truncated) {
+      renderFileModeBar(tab);
+    } else {
+      modeBar.classList.add("hidden");
+    }
+  }
+
+  async function openFile(path, jumpLine = 0, jumpCol = 1, opts = {}) {
+    if (path && path.startsWith("pkg:")) {
+      openPackageDetail(path.slice(4));
+      return;
+    }
+    saveCurrentTabScroll();
+
+    let tab = state.tabs.find((t) => t.path === path);
+    if (!tab) {
+      const res = await api(`/api/files/read?path=${encodeURIComponent(path)}`);
+      const contentStr = typeof res.content === "string" ? res.content : "";
+      tab = {
+        kind: "file",
+        path: res.path,
+        fileKind: res.kind || "text",
+        fileMeta: {
+          size: res.size || 0,
+          ext: res.ext || "",
+          mimeType: res.mimeType || "",
+          truncated: Boolean(res.truncated),
+          sha256: res.sha256 || "",
+          pdfPages: res.pdfPages || 0,
+          pe: res.pe || null,
+        },
+        content: contentStr,
+        savedContent: contentStr,
+        scrollTop: 0,
+        scrollLeft: 0,
+        selectionStart: 0,
+        csvMode: "table", // "table" | "raw"
+        csvSep: detectCSVSeparator(res.path, contentStr),
+        csvFilter: "",
+        csvPage: 0,
+        hexOffset: 0,
+        hexTotalSize: res.size || 0,
+        hexBytes: null,
+        hexSelectedOffset: 0,
+        hexPendingNibble: null,
+        hexSearch: "",
+        hexPatches: new Map(),
+        forceHex: Boolean(opts.forceHex),
+        rawBust: Date.now(),
+      };
+      state.tabs.push(tab);
+    } else if (opts.forceHex !== undefined) {
+      tab.forceHex = Boolean(opts.forceHex);
+    }
+
+    state.activePath = tab.path;
+    updateLanguageBadge(tab.path, tab);
+
+    // If Binary / EXE or forceHex and hex page isn't loaded yet, fetch first 4KB page in O(1)
+    if ((tab.fileKind === "binary" || tab.forceHex) && !tab.hexBytes) {
+      await loadHexPage(tab, tab.hexOffset || 0, false);
+    }
+
+    const usesCodeEditor = isTabUsingCodeEditor(tab);
+    if (usesCodeEditor) {
+      textarea.value = tab.content;
+    } else {
+      // Clear huge/stale text from hidden textarea so DOM stays featherweight
+      textarea.value = "";
+    }
+
+    updateWorkspaceSurface(tab);
+    renderTabs();
+    renderFileTree();
+    renderInstalledPackages();
+    renderCatalogPackages();
+
+    if (usesCodeEditor) {
+      renderEditorLayer();
+      textarea.scrollTop = tab.scrollTop || 0;
+      textarea.scrollLeft = tab.scrollLeft || 0;
+      syncEditorScroll();
+      requestAnimationFrame(syncEditorScroll);
+      if (jumpLine > 0) {
+        jumpToLineCol(jumpLine, jumpCol);
+      } else {
+        textarea.focus();
+        updateCursorStatus();
+      }
+    } else {
+      renderSimpleBreadcrumbs(tab);
+      $("stCursor").textContent = tab.fileKind === "binary" || tab.forceHex
+        ? `Offset 0x${(tab.hexSelectedOffset || 0).toString(16).toUpperCase().padStart(8, "0")}`
+        : formatBytes(tab.fileMeta?.size || 0);
+    }
+
+    if (tab.path.endsWith(".gleam") || tab.path === "gleam.toml") {
+      triggerLiveAnalyze();
+    }
+    if (state.splitOpen) renderSecondarySplit();
+  }
+
+  function renderSimpleBreadcrumbs(tab) {
+    const bc = $("breadcrumbs");
+    if (!tab) {
+      bc.textContent = "";
+      return;
+    }
+    const parts = [state.config.name, ...tab.path.split("/")];
+    bc.innerHTML = parts.map((p) => `<span>${escapeHTML(p)}</span>`).join('<span style="opacity:0.45">›</span>');
+    $("quickFixBar").classList.add("hidden");
+  }
+
+  function saveCurrentTabScroll() {
+    const cur = getActiveTab();
+    if (isTabUsingCodeEditor(cur)) {
+      cur.scrollTop = textarea.scrollTop;
+      cur.scrollLeft = textarea.scrollLeft;
+      cur.selectionStart = textarea.selectionStart;
+    }
+  }
+
+  async function closeTab(path, force = false) {
+    const idx = state.tabs.findIndex((t) => t.path === path);
+    if (idx < 0) return;
+    const tab = state.tabs[idx];
+    if (!force && isTabDirty(tab)) {
+      const ok = await askConfirmModal({
+        title: "未保存の変更",
+        message: `'${tab.path}' には未保存の変更があります。保存せずに閉じますか？`,
+        okLabel: "保存せず閉じる",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    // Clear any unsaved client-side JSON diagnostics if file is reverted/closed
+    if (tab.fileKind === "json" && tab.content !== tab.savedContent) {
+      const savedCheck = validateJSONStrict(tab.savedContent || "");
+      if (savedCheck.valid) delete state.clientDiagnostics[tab.path];
+    }
+    state.tabs.splice(idx, 1);
+    if (state.activePath === path) {
+      const next = state.tabs[idx] || state.tabs[idx - 1] || null;
+      if (next) {
+        if (next.kind === "package") openPackageDetail(next.pkgName);
+        else openFile(next.path);
+      } else {
+        state.activePath = "";
+        updateWorkspaceSurface(null);
+        textarea.value = "";
+        renderTabs();
+        renderEditorLayer();
+      }
+    } else {
+      renderTabs();
+    }
+    renderDiagnostics();
+  }
+
+  function renderTabs() {
+    const bar = $("tabsBar");
+    bar.innerHTML = "";
+    for (const tab of state.tabs) {
+      const el = document.createElement("div");
+      el.className = "tab-item" + (tab.path === state.activePath ? " active" : "");
+
+      const isPkg = tab.kind === "package";
+      const name = isPkg ? `Hex: ${tab.pkgName}` : tab.path.split("/").pop();
+      const dirty = isTabDirty(tab);
+
+      const ico = document.createElement("span");
+      ico.textContent = isPkg ? "📦" : fileIcon(name, false, false);
+      if (!isPkg && name.endsWith(".gleam")) ico.style.color = "var(--gleam-star)";
+
+      const lbl = document.createElement("span");
+      lbl.textContent = name;
+      lbl.title = isPkg ? `Hex Package: ${tab.pkgName}` : tab.path;
+
+      el.append(ico, lbl);
+      if (dirty) {
+        const dot = document.createElement("span");
+        dot.className = "tab-dirty";
+        dot.textContent = "●";
+        el.appendChild(dot);
+      }
+
+      const closeBtn = document.createElement("span");
+      closeBtn.className = "tab-close";
+      closeBtn.textContent = "✕";
+      closeBtn.onclick = (e) => {
+        e.stopPropagation();
+        closeTab(tab.path);
+      };
+      el.appendChild(closeBtn);
+
+      el.onclick = () => {
+        if (isPkg) openPackageDetail(tab.pkgName);
+        else openFile(tab.path);
+      };
+      bar.appendChild(el);
+    }
+    syncNativeWindowTitle();
+  }
+
+  async function saveActiveFile() {
+    const tab = getActiveTab();
+    if (!tab || tab.kind === "package") return;
+
+    // 1. Save Binary / Hex Byte Patches (.exe, .dll, .pdf in Hex mode, etc.)
+    if (tab.fileKind === "binary" || tab.forceHex) {
+      if (!tab.hexPatches || tab.hexPatches.size === 0) {
+        toast("未保存のバイナリ変更はありません");
+        return;
+      }
+      try {
+        const patches = Array.from(tab.hexPatches.entries()).map(([offset, value]) => ({ offset, value }));
+        const res = await api("/api/files/hex-patch", {
+          body: { path: tab.path, patches },
+        });
+        tab.hexPatches.clear();
+        tab.rawBust = Date.now();
+        if (res.meta) {
+          tab.fileMeta = {
+            ...tab.fileMeta,
+            size: res.meta.size || tab.fileMeta.size,
+            sha256: res.meta.sha256 || tab.fileMeta.sha256,
+            pe: res.meta.pe || tab.fileMeta.pe,
+            pdfPages: res.meta.pdfPages || tab.fileMeta.pdfPages,
+          };
+          if (typeof res.meta.content === "string" && tab.fileKind !== "binary" && tab.fileKind !== "pdf" && tab.fileKind !== "image") {
+            tab.content = res.meta.content;
+            tab.savedContent = res.meta.content;
+          }
+        }
+        await loadHexPage(tab, tab.hexOffset || 0, true);
+        renderTabs();
+        refreshFileTree();
+        toast(`バイナリ変更 (${patches.length} バイト) を保存しました: ${tab.path}`);
+      } catch (err) {
+        toast("バイナリ保存エラー: " + err.message);
+      }
+      return;
+    }
+
+    // 2. Read-only reference modes (PDF / Image) or 1MB+ truncated guard
+    if (tab.fileKind === "pdf" || tab.fileKind === "image") {
+      toast("参照ビュー表示中です（バイト編集を行う場合は「🔢 Hex 編集」へ切り替えてください）");
+      return;
+    }
+    if (tab.fileMeta?.truncated) {
+      toast("1MB超の保護プレビュー中のためテキスト上書きを防止しています（Hex エディタで編集可能）");
+      return;
+    }
+
+    // 3. Save Text / Gleam / CSV / JSON
+    try {
+      const res = await api("/api/files/write", {
+        body: { path: tab.path, content: tab.content },
+      });
+      const usesCode = isTabUsingCodeEditor(tab);
+      const selLoc = usesCode ? getCursorLineCol() : { line: 1, col: 1 };
+      tab.content = res.content;
+      tab.savedContent = res.content;
+      if (usesCode && textarea.value !== res.content) {
+        applyActiveBufferUpdate(res.content, { markSaved: true, preserveLineCol: selLoc });
+      }
+      if (res.config) state.config = res.config;
+      if (res.tree) state.tree = res.tree;
+      if (res.git) state.git = res.git;
+      if (res.diagnostics) state.diagnostics = res.diagnostics;
+      if (res.targetSummary) state.targetSummary = res.targetSummary;
+      if (res.symbolsByModule) state.symbolsByModule = res.symbolsByModule;
+      if (res.tests) state.tests = res.tests;
+      if (res.preview) state.preview = res.preview;
+
+      if (tab.fileKind === "json") {
+        updateJSONValidationForTab(tab);
+      } else if (tab.fileKind === "csv") {
+        renderFileModeBar(tab);
+      }
+
+      renderTargetModeUI();
+      renderTabs();
+      renderFileTree();
+      renderGitPanel();
+      if (usesCode) renderEditorLayer();
+      renderDiagnostics();
+      renderOutlineAndCompat();
+      renderTestsList();
+      renderCompiledInspector();
+      renderStatusBar();
+
+      if (tab.fileKind === "json" && tab.jsonStatus && !tab.jsonStatus.valid) {
+        toast(`保存しました (${tab.path}) — ⚠ JSON 構文エラーが残っています`);
+      } else {
+        toast(`保存しました: ${tab.path}`);
+      }
+    } catch (err) {
+      toast("保存失敗: " + err.message);
+    }
+  }
+
+  async function saveAllFiles() {
+    for (const tab of state.tabs) {
+      if (!isTabDirty(tab)) continue;
+      if (tab.fileKind === "binary" || tab.forceHex) {
+        const patches = Array.from(tab.hexPatches.entries()).map(([offset, value]) => ({ offset, value }));
+        await api("/api/files/hex-patch", { body: { path: tab.path, patches } });
+        tab.hexPatches.clear();
+      } else if (!tab.fileMeta?.truncated) {
+        const res = await api("/api/files/write", { body: { path: tab.path, content: tab.content } });
+        tab.content = res.content;
+        tab.savedContent = res.content;
+      }
+    }
+    const cur = getActiveTab();
+    if (cur && (cur.fileKind === "binary" || cur.forceHex)) {
+      await loadHexPage(cur, cur.hexOffset || 0, true);
+    }
+    renderTabs();
+    triggerLiveAnalyze();
+    toast("すべてのファイルを保存しました");
+  }
+
+  // ==================== SYNTAX HIGHLIGHTING, GUTTER, SQUIGGLES & MINIMAP ====================
+  const GLEAM_KEYWORDS = new Set([
+    "as", "assert", "auto", "case", "const", "delegate", "derive", "echo", "else",
+    "fn", "if", "implement", "import", "let", "macro", "opaque", "panic", "pub",
+    "test", "todo", "type", "use",
+  ]);
+
+  function escapeHTML(str) {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function highlightLine(line, ext) {
+    // Performance guard: never stall regex/char tokenizers on ultra-long minified single lines
+    if (line.length > 2200) return escapeHTML(line);
+    if (ext === ".json" || ext === ".webmanifest") return highlightJSONLine(line);
+    if (ext === ".csv") return highlightCSVLine(line, ",");
+    if (ext === ".tsv") return highlightCSVLine(line, "\t");
+    if (ext === ".toml") return highlightTomlLine(line);
+    if (ext === ".erl") return highlightErlangLine(line);
+    if (ext === ".mjs" || ext === ".js" || ext === ".ts") return highlightJSLine(line);
+    return highlightGleamLine(line);
+  }
+
+  function highlightCSVLine(line, sep = ",") {
+    if (!line) return "";
+    let out = "";
+    let colIdx = 0;
+    let fieldBuf = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          fieldBuf += '""';
+          i++;
+          continue;
+        }
+        inQuotes = !inQuotes;
+        fieldBuf += ch;
+        continue;
+      }
+      if (!inQuotes && ch === sep) {
+        out += `<span class="csv-c${colIdx % 8}">${escapeHTML(fieldBuf)}</span><span class="csv-sep">${escapeHTML(sep)}</span>`;
+        fieldBuf = "";
+        colIdx++;
+        continue;
+      }
+      fieldBuf += ch;
+    }
+    out += `<span class="csv-c${colIdx % 8}">${escapeHTML(fieldBuf)}</span>`;
+    return out;
+  }
+
+  function highlightJSONLine(line) {
+    let out = "";
+    let i = 0;
+    const n = line.length;
+    while (i < n) {
+      const ch = line[i];
+      // Illegal comments in JSON -> highlight unmistakably in red
+      if (ch === "/" && (line[i + 1] === "/" || line[i + 1] === "*")) {
+        out += `<span class="tok-json-err">${escapeHTML(line.slice(i))}</span>`;
+        break;
+      }
+      // Illegal single-quoted strings in JSON -> highlight in red
+      if (ch === "'") {
+        let j = i + 1;
+        while (j < n) {
+          if (line[j] === "\\") { j += 2; continue; }
+          if (line[j] === "'") { j++; break; }
+          j++;
+        }
+        out += `<span class="tok-json-err">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Double-quoted JSON strings (distinguish object keys vs string values!)
+      if (ch === '"') {
+        let j = i + 1;
+        let closed = false;
+        while (j < n) {
+          if (line[j] === "\\") { j += 2; continue; }
+          if (line[j] === '"') { j++; closed = true; break; }
+          j++;
+        }
+        let k = j;
+        while (k < n && (line[k] === " " || line[k] === "\t")) k++;
+        const isKey = closed && line[k] === ":";
+        const cls = !closed ? "tok-json-err" : isKey ? "tok-lbl" : "tok-str";
+        out += `<span class="${cls}">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Numbers
+      if (ch === "-" || (ch >= "0" && ch <= "9")) {
+        let j = i + 1;
+        while (j < n && /[0-9.eE+-]/.test(line[j])) j++;
+        const numTok = line.slice(i, j);
+        const validNum = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(numTok);
+        out += `<span class="${validNum ? "tok-num" : "tok-json-err"}">${escapeHTML(numTok)}</span>`;
+        i = j;
+        continue;
+      }
+      // Literals (true, false, null) vs illegal identifiers (undefined, NaN, unquoted keys)
+      if (/[a-zA-Z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[a-zA-Z0-9_$]/.test(line[j])) j++;
+        const word = line.slice(i, j);
+        if (word === "true" || word === "false" || word === "null") {
+          out += `<span class="tok-kw">${word}</span>`;
+        } else {
+          out += `<span class="tok-json-err">${escapeHTML(word)}</span>`;
+        }
+        i = j;
+        continue;
+      }
+      out += escapeHTML(ch);
+      i++;
+    }
+    return out;
+  }
+
+  function highlightGleamLine(line) {
+    let out = "";
+    let i = 0;
+    const n = line.length;
+    while (i < n) {
+      // Comments
+      if (line[i] === "/" && line[i + 1] === "/") {
+        const cls = line[i + 2] === "/" ? "tok-doc" : "tok-comment";
+        out += `<span class="${cls}">${escapeHTML(line.slice(i))}</span>`;
+        break;
+      }
+      // Attributes @external, @target, @deprecated
+      if (line[i] === "@") {
+        let j = i + 1;
+        while (j < n && /[a-zA-Z0-9_]/.test(line[j])) j++;
+        out += `<span class="tok-attr">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Strings
+      if (line[i] === '"') {
+        let j = i + 1;
+        while (j < n) {
+          if (line[j] === "\\") { j += 2; continue; }
+          if (line[j] === '"') { j++; break; }
+          j++;
+        }
+        out += `<span class="tok-str">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Numbers
+      if (/[0-9]/.test(line[i]) && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
+        let j = i;
+        while (j < n && /[0-9a-fA-FxXoObB_.]/.test(line[j])) j++;
+        out += `<span class="tok-num">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      // Multi-char Gleam operators
+      const two = line.slice(i, i + 2);
+      if (["|>", "->", "<-", "<>", "==", "!=", "<=", ">=", "&&", "||", "+.", "-.", "*.", "/.", "<<", ">>", ".."].includes(two)) {
+        out += `<span class="tok-op">${escapeHTML(two)}</span>`;
+        i += 2;
+        continue;
+      }
+      // Identifiers / Types / Keywords / Labels
+      if (/[a-zA-Z_]/.test(line[i])) {
+        let j = i + 1;
+        while (j < n && /[a-zA-Z0-9_]/.test(line[j])) j++;
+        const word = line.slice(i, j);
+        if (GLEAM_KEYWORDS.has(word)) {
+          out += `<span class="tok-kw">${word}</span>`;
+        } else if (/^[A-Z]/.test(word)) {
+          out += `<span class="tok-type">${word}</span>`;
+        } else if (line[j] === ":") {
+          out += `<span class="tok-lbl">${word}</span>`;
+        } else if (line[j] === "(") {
+          out += `<span class="tok-fn">${word}</span>`;
+        } else if (word.startsWith("_")) {
+          out += `<span class="tok-comment">${word}</span>`;
+        } else {
+          out += escapeHTML(word);
+        }
+        i = j;
+        continue;
+      }
+      out += escapeHTML(line[i]);
+      i++;
+    }
+    return out;
+  }
+
+  function highlightTomlLine(line) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("#")) return `<span class="tok-comment">${escapeHTML(line)}</span>`;
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) return `<span class="tok-kw">${escapeHTML(line)}</span>`;
+    const eq = line.indexOf("=");
+    if (eq > 0) {
+      return `<span class="tok-lbl">${escapeHTML(line.slice(0, eq))}</span>=<span class="tok-str">${escapeHTML(line.slice(eq + 1))}</span>`;
+    }
+    return escapeHTML(line);
+  }
+
+  function highlightErlangLine(line) {
+    const idx = line.indexOf("%");
+    if (idx === 0) return `<span class="tok-comment">${escapeHTML(line)}</span>`;
+    let code = idx > 0 ? line.slice(0, idx) : line;
+    let comment = idx > 0 ? `<span class="tok-comment">${escapeHTML(line.slice(idx))}</span>` : "";
+    let html = escapeHTML(code)
+      .replace(/^(-[a-z_]+)/, '<span class="tok-attr">$1</span>')
+      .replace(/\b(case|of|end|fun|when|begin|receive|after|not|andalso|orelse|div|rem|true|false|nil)\b/g, '<span class="tok-kw">$1</span>')
+      .replace(/\b([A-Z_][A-Za-z0-9_]*)\b/g, '<span class="tok-type">$1</span>');
+    return html + comment;
+  }
+
+  function highlightJSLine(line) {
+    const idx = line.indexOf("//");
+    if (idx === 0) return `<span class="tok-comment">${escapeHTML(line)}</span>`;
+    let html = escapeHTML(line)
+      .replace(/\b(export|import|from|as|function|const|let|return|if|else|throw|new|await|async|typeof|declare|type|readonly)\b/g, '<span class="tok-kw">$1</span>')
+      .replace(/\b(true|false|undefined|null)\b/g, '<span class="tok-num">$1</span>');
+    return html;
+  }
+
+  function currentFileExt(path) {
+    if (!path) return ".gleam";
+    if (path.endsWith(".d.ts")) return ".ts";
+    const dot = path.lastIndexOf(".");
+    return dot >= 0 ? path.slice(dot) : "";
+  }
+
+  function getCursorLineCol() {
+    const val = textarea.value;
+    const pos = textarea.selectionStart || 0;
+    const before = val.slice(0, pos);
+    const lines = before.split("\n");
+    return {
+      line: lines.length,
+      col: lines[lines.length - 1].length + 1,
+    };
+  }
+
+  function syncEditorScroll() {
+    const maxTop = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+    if (textarea.scrollTop > maxTop) {
+      textarea.scrollTop = maxTop;
+    }
+    const st = textarea.scrollTop;
+    const sl = textarea.scrollLeft;
+    highlightContent.style.transform = `translate3d(${-sl}px, ${-st}px, 0)`;
+    gutterContent.style.transform = `translate3d(0, ${-st}px, 0)`;
+    const cur = getActiveTab();
+    if (cur) {
+      cur.scrollTop = st;
+      cur.scrollLeft = sl;
+    }
+    drawMinimap(cachedMinimap.lines, cachedMinimap.fileDiags, cachedMinimap.bpSet);
+  }
+
+  function applyActiveBufferUpdate(newContent, opts = {}) {
+    const tab = getActiveTab();
+    const prevLoc = opts.preserveLineCol || getCursorLineCol();
+    const prevScrollTop = textarea.scrollTop;
+    const prevScrollLeft = textarea.scrollLeft;
+
+    if (tab) {
+      tab.content = newContent;
+      if (opts.markSaved) {
+        tab.savedContent = newContent;
+      }
+    }
+    textarea.value = newContent;
+
+    // Restore cursor cleanly to valid line/column within updated buffer
+    const newLines = newContent.split("\n");
+    const targetLine = Math.max(1, Math.min(prevLoc.line, newLines.length));
+    let offset = 0;
+    for (let i = 0; i < targetLine - 1; i++) {
+      offset += newLines[i].length + 1;
+    }
+    offset += Math.max(0, Math.min(prevLoc.col - 1, newLines[targetLine - 1].length));
+    textarea.setSelectionRange(offset, offset);
+
+    renderTabs();
+    updateCursorStatus();
+    renderEditorLayer();
+
+    const maxTop = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+    textarea.scrollTop = Math.min(prevScrollTop, maxTop);
+    textarea.scrollLeft = prevScrollLeft;
+    syncEditorScroll();
+    requestAnimationFrame(() => {
+      const rafMaxTop = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+      if (textarea.scrollTop > rafMaxTop) textarea.scrollTop = rafMaxTop;
+      syncEditorScroll();
+    });
+    if (state.splitOpen) renderSecondarySplit();
+  }
+
+  function renderEditorLayer() {
+    const curTab = getActiveTab();
+    if (curTab && !isTabUsingCodeEditor(curTab)) {
+      return;
+    }
+    const src = textarea.value;
+    const lines = src.split("\n");
+    const ext = currentFileExt(state.activePath).toLowerCase();
+    const { line: curLine } = getCursorLineCol();
+
+    const fileDiags = new Map();
+    for (const d of getAllDiagnostics()) {
+      if (d.file === state.activePath) {
+        const ln = d.span?.start?.line || 1;
+        if (!fileDiags.has(ln) || d.severity === "error") {
+          fileDiags.set(ln, d);
+        }
+      }
+    }
+
+    const bpSet = state.breakpoints[state.activePath] || new Set();
+    const dbgLine = (state.debugSession && state.debugSession.status === "paused" && state.debugSession.file === state.activePath)
+      ? state.debugSession.line
+      : -1;
+
+    const codeParts = new Array(lines.length);
+    const gutterFrag = document.createDocumentFragment();
+
+    for (let i = 0; i < lines.length; i++) {
+      const ln = i + 1;
+      const diag = fileDiags.get(ln);
+      let cls = "code-line";
+      if (ln === curLine) cls += " cur-line";
+      if (ln === dbgLine) cls += " dbg-exec-line";
+      if (diag) cls += diag.severity === "error" ? " diag-err" : " diag-warn";
+
+      // IMPORTANT: No trailing \n between block .code-line elements — guarantees exact 1:1 line-height with textarea!
+      codeParts[i] = `<div class="${cls}">${highlightLine(lines[i], ext)}</div>`;
+
+      const gRow = document.createElement("div");
+      gRow.className = "gutter-line"
+        + (ln === curLine ? " active-line" : "")
+        + (bpSet.has(ln) ? " has-bp" : "")
+        + (ln === dbgLine ? " debug-line" : "");
+      if (diag) gRow.title = `[${diag.code}] ${diag.message}`;
+
+      const bpDot = document.createElement("span");
+      bpDot.className = "bp-dot";
+
+      const numSpan = document.createElement("span");
+      numSpan.textContent = ln === dbgLine ? "▶" : String(ln);
+
+      gRow.append(bpDot, numSpan);
+      gRow.onclick = () => toggleBreakpoint(state.activePath, ln);
+      gutterFrag.appendChild(gRow);
+    }
+
+    highlightContent.innerHTML = codeParts.join("");
+    gutterContent.innerHTML = "";
+    gutterContent.appendChild(gutterFrag);
+
+    cachedMinimap = { lines, fileDiags, bpSet };
+    syncEditorScroll();
+    renderBreadcrumbsAndQuickFix(curLine, fileDiags.get(curLine));
+  }
+
+  function renderBreadcrumbsAndQuickFix(curLine, lineDiag) {
+    const bc = $("breadcrumbs");
+    if (!state.activePath) {
+      bc.textContent = "";
+    } else {
+      const parts = [state.config.name, ...state.activePath.split("/")];
+      // Find enclosing function or type in outline
+      let enclosing = "";
+      for (const sym of state.outline || []) {
+        if (sym.span && curLine >= sym.span.start.line && curLine <= sym.span.end.line) {
+          enclosing = (sym.kind === "function" ? "ƒ " : "◆ ") + sym.name;
+          break;
+        }
+      }
+      if (enclosing) parts.push(enclosing);
+      bc.innerHTML = parts.map((p) => `<span>${escapeHTML(p)}</span>`).join('<span style="opacity:0.45">›</span>');
+    }
+
+    const qfBar = $("quickFixBar");
+    qfBar.innerHTML = "";
+    if (lineDiag) {
+      qfBar.classList.remove("hidden");
+      const msgSpan = document.createElement("span");
+      msgSpan.style.color = lineDiag.severity === "error" ? "var(--err-red)" : "var(--warn-amber)";
+      msgSpan.textContent = `💡 [${lineDiag.code}] ${lineDiag.message}`;
+      qfBar.appendChild(msgSpan);
+
+      for (const fix of lineDiag.quickFixes || []) {
+        const btn = document.createElement("button");
+        btn.className = "qf-btn";
+        btn.textContent = fix.title;
+        btn.onclick = () => applyQuickFix(fix);
+        qfBar.appendChild(btn);
+      }
+    } else {
+      qfBar.classList.add("hidden");
+    }
+  }
+
+  function applyQuickFix(fix) {
+    if (fix.switchMode) {
+      switchTargetMode(fix.switchMode);
+      return;
+    }
+    const tab = getActiveTab();
+    if (!tab) return;
+    const lines = tab.content.split("\n");
+    const sLine = fix.span.start.line - 1;
+    const eLine = fix.span.end.line - 1;
+    if (sLine < 0 || sLine >= lines.length) return;
+
+    if (sLine === eLine) {
+      const row = lines[sLine];
+      const c1 = Math.max(0, fix.span.start.column - 1);
+      const c2 = Math.max(c1, fix.span.end.column - 1);
+      if (fix.replacement === "" && c1 === 0 && c2 >= row.length) {
+        lines.splice(sLine, 1);
+      } else {
+        lines[sLine] = row.slice(0, c1) + fix.replacement + row.slice(c2);
+      }
+    }
+    const updatedSrc = lines.join("\n");
+    applyActiveBufferUpdate(updatedSrc, { markSaved: false });
+    triggerLiveAnalyze();
+    toast("クイックフィックスを適用しました");
+  }
+
+  function drawMinimap(lines, fileDiags, bpSet) {
+    if (!state.settings.minimap) return;
+    const ctx = minimap.getContext("2d");
+    const w = minimap.width;
+    const h = minimap.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const rowH = Math.max(2, Math.min(4, Math.floor(h / Math.max(lines.length, 45))));
+    for (let i = 0; i < lines.length; i++) {
+      const y = i * rowH + 4;
+      if (y > h) break;
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+
+      const indent = line.length - line.trimStart().length;
+      const x = Math.min(26, 4 + indent * 1.5);
+      const len = Math.min(w - x - 6, trimmed.length * 1.1);
+
+      if (trimmed.startsWith("//")) ctx.fillStyle = "rgba(106, 153, 85, 0.55)";
+      else if (trimmed.startsWith("pub ") || trimmed.startsWith("fn ") || trimmed.startsWith("type ")) ctx.fillStyle = "rgba(86, 156, 214, 0.78)";
+      else if (trimmed.startsWith("import ")) ctx.fillStyle = "rgba(78, 201, 176, 0.68)";
+      else ctx.fillStyle = "rgba(195, 200, 210, 0.34)";
+
+      ctx.fillRect(x, y, Math.max(4, len), Math.max(1.5, rowH - 1));
+
+      const diag = fileDiags.get(i + 1);
+      if (diag) {
+        ctx.fillStyle = diag.severity === "error" ? "#f14c4c" : "#cca700";
+        ctx.fillRect(w - 7, y, 6, Math.max(2, rowH));
+      }
+      if (bpSet.has(i + 1)) {
+        ctx.fillStyle = "#e51400";
+        ctx.fillRect(0, y, 4, Math.max(2, rowH));
+      }
+    }
+
+    // Calm VS Code viewport slider overlay
+    const totalScrollable = Math.max(1, textarea.scrollHeight);
+    const vpTop = (textarea.scrollTop / totalScrollable) * Math.min(h, lines.length * rowH + 20);
+    const vpHeight = Math.max(22, (textarea.clientHeight / totalScrollable) * Math.min(h, lines.length * rowH + 20));
+    ctx.fillStyle = "rgba(121, 121, 121, 0.2)";
+    ctx.strokeStyle = "rgba(150, 150, 150, 0.3)";
+    ctx.fillRect(0, vpTop, w, vpHeight);
+    ctx.strokeRect(0.5, vpTop, w - 1, vpHeight);
+  }
+
+  function scrollMinimapToClientY(clientY) {
+    const rect = minimap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    textarea.scrollTop = ratio * Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+    syncEditorScroll();
+  }
+
+  let minimapDragging = false;
+  minimap.addEventListener("mousedown", (e) => {
+    minimapDragging = true;
+    scrollMinimapToClientY(e.clientY);
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (minimapDragging) scrollMinimapToClientY(e.clientY);
+  });
+  window.addEventListener("mouseup", () => {
+    minimapDragging = false;
+  });
+
+  // ==================== LIVE SEMANTIC ANALYSIS & INTELLISENSE ====================
+  function triggerLiveAnalyze() {
+    clearTimeout(analyzeTimer);
+    analyzeTimer = setTimeout(runAnalyzeNow, 120);
+  }
+
+  async function runAnalyzeNow() {
+    const targetFile = getActiveOrLastFilePath();
+    try {
+      const res = await api("/api/intel/analyze", {
+        body: {
+          activeFile: targetFile,
+          target: state.config.target,
+          unsaved: collectUnsavedMap(),
+        },
+      });
+      state.diagnostics = res.diagnostics || [];
+      state.outline = res.outline || [];
+      state.symbolsByModule = res.symbolsByModule || {};
+      state.targetSummary = res.targetSummary;
+      state.tests = res.tests || [];
+      if (res.preview) state.preview = res.preview;
+
+      renderEditorLayer();
+      renderDiagnostics();
+      renderOutlineAndCompat();
+      renderTestsList();
+      renderCompiledInspector();
+      renderStatusBar();
+    } catch (_) {
+      // Non-fatal during rapid typing
+    }
+  }
+
+  async function openAutocomplete() {
+    if (!state.activePath.endsWith(".gleam")) return;
+    const { line, col } = getCursorLineCol();
+    const before = textarea.value.slice(0, textarea.selectionStart);
+    const m = before.match(/[A-Za-z0-9_]*$/);
+    state.acPrefixLen = m ? m[0].length : 0;
+
+    try {
+      const res = await api("/api/intel/complete", {
+        body: {
+          file: state.activePath,
+          line,
+          col,
+          target: state.config.target,
+          unsaved: collectUnsavedMap(),
+        },
+      });
+      state.acItems = (res.items || []).slice(0, 35);
+      state.acIndex = 0;
+      if (state.acItems.length === 0) {
+        hideAutocomplete();
+        return;
+      }
+      renderAutocompletePopup(line, col);
+    } catch (_) {
+      hideAutocomplete();
+    }
+  }
+
+  function renderAutocompletePopup(line, col) {
+    const popup = $("autocompletePopup");
+    const listEl = $("acList");
+    const docEl = $("acDoc");
+    listEl.innerHTML = "";
+
+    state.acItems.forEach((it, idx) => {
+      const row = document.createElement("div");
+      row.className = "ac-item" + (idx === state.acIndex ? " selected" : "");
+      const left = document.createElement("div");
+      left.className = "ac-left";
+      left.innerHTML = `<span class="ac-kind">${escapeHTML(it.kind.slice(0, 4))}</span><span>${escapeHTML(it.label)}</span>`;
+
+      const right = document.createElement("span");
+      right.className = "ac-detail";
+      right.textContent = it.detail || "";
+      row.append(left, right);
+      row.onclick = () => acceptAutocomplete(idx);
+      listEl.appendChild(row);
+    });
+
+    const cur = state.acItems[state.acIndex];
+    const badge = cur.targetSupport && cur.targetSupport !== "universal" ? `[${cur.targetSupport.toUpperCase()} Only] ` : "";
+    docEl.textContent = badge + (cur.documentation || cur.detail || "");
+
+    const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+    const top = Math.max(8, Math.min(textarea.clientHeight - 230, line * lineH - textarea.scrollTop + 12));
+    const left = Math.max(12, Math.min(textarea.clientWidth - 450, col * 8.2 - textarea.scrollLeft + 8));
+    popup.style.top = top + "px";
+    popup.style.left = left + "px";
+    popup.classList.remove("hidden");
+  }
+
+  function hideAutocomplete() {
+    $("autocompletePopup").classList.add("hidden");
+    state.acItems = [];
+  }
+
+  function acceptAutocomplete(index) {
+    const item = state.acItems[index];
+    if (!item) return;
+    const pos = textarea.selectionStart;
+    const start = pos - state.acPrefixLen;
+    const val = textarea.value;
+    textarea.value = val.slice(0, start) + item.insertText + val.slice(pos);
+    const newPos = start + item.insertText.length;
+    textarea.setSelectionRange(newPos, newPos);
+    hideAutocomplete();
+    syncEditorMutation();
+    textarea.focus();
+  }
+
+  // Hover & Go-to-Definition
+  textarea.addEventListener("mousemove", (e) => {
+    clearTimeout(hoverTimer);
+    if (!state.activePath.endsWith(".gleam")) return;
+    hoverTimer = setTimeout(() => showHoverAtMouse(e), 340);
+  });
+
+  textarea.addEventListener("mouseleave", () => {
+    clearTimeout(hoverTimer);
+    $("hoverCard").classList.add("hidden");
+  });
+
+  async function showHoverAtMouse(e) {
+    const rect = textarea.getBoundingClientRect();
+    const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+    const charW = (state.settings.fontSize || 14) * 0.6;
+    const line = Math.floor((e.clientY - rect.top + textarea.scrollTop - 10) / lineH) + 1;
+    const col = Math.floor((e.clientX - rect.left + textarea.scrollLeft - 14) / charW) + 1;
+    if (line < 1 || col < 1) return;
+
+    try {
+      const res = await api("/api/intel/hover", {
+        body: { file: state.activePath, line, col, target: state.config.target, unsaved: collectUnsavedMap() },
+      });
+      const h = res.hover;
+      if (!h) {
+        $("hoverCard").classList.add("hidden");
+        return;
+      }
+      const card = $("hoverCard");
+      const targetBadge = h.targetSupport === "erlang" ? "⚡ BEAM Only"
+        : h.targetSupport === "javascript" ? "🟨 JavaScript Only"
+        : "🌐 Universal (BEAM + JS)";
+      card.innerHTML = `
+        <div class="hover-sig">${escapeHTML(h.signature)}</div>
+        <div style="font-size:11px;margin-bottom:4px;color:var(--info-blue)">${targetBadge}${h.definedIn ? " — " + escapeHTML(h.definedIn) : ""}</div>
+        ${h.documentation ? `<div class="hover-doc">${escapeHTML(h.documentation)}</div>` : ""}
+      `;
+      card.style.left = Math.min(textarea.clientWidth - 360, Math.max(10, e.clientX - rect.left + 12)) + "px";
+      card.style.top = Math.min(textarea.clientHeight - 130, Math.max(10, e.clientY - rect.top + 16)) + "px";
+      card.classList.remove("hidden");
+    } catch (_) {
+      $("hoverCard").classList.add("hidden");
+    }
+  }
+
+  async function goToDefinition() {
+    const { line, col } = getCursorLineCol();
+    const res = await api("/api/intel/definition", {
+      body: { file: state.activePath, line, col, unsaved: collectUnsavedMap() },
+    });
+    if (!res.location) {
+      toast("定義が見つかりません (標準ライブラリまたはプリミティブ)");
+      return;
+    }
+    await openFile(res.location.file, res.location.span.start.line, res.location.span.start.column);
+  }
+
+  async function findAllReferences() {
+    const { line, col } = getCursorLineCol();
+    const res = await api("/api/intel/references", {
+      body: { file: state.activePath, line, col, unsaved: collectUnsavedMap() },
+    });
+    const locs = res.locations || [];
+    activateSidebar("search");
+    const box = $("wsSearchResults");
+    box.innerHTML = `<div class="dbg-sec-title">参照箇所 (${locs.length}件)</div>`;
+    for (const loc of locs) {
+      const item = document.createElement("div");
+      item.className = "dbg-item";
+      item.innerHTML = `<div><strong>${escapeHTML(loc.file)}:${loc.span.start.line}</strong></div><div style="color:var(--text-muted)">${escapeHTML(loc.preview || "")}</div>`;
+      item.onclick = () => openFile(loc.file, loc.span.start.line, loc.span.start.column);
+      box.appendChild(item);
+    }
+  }
+
+  async function reloadWorkspaceAndOpenTabsFromDisk() {
+    try {
+      const stateSnap = await api("/api/state");
+      for (const tab of state.tabs) {
+        if (tab.kind === "package") continue;
+        const fileRes = await api(`/api/files/read?path=${encodeURIComponent(tab.path)}`).catch(() => null);
+        if (fileRes) {
+          tab.fileKind = fileRes.kind || tab.fileKind || "text";
+          tab.fileMeta = {
+            size: fileRes.size || 0,
+            ext: fileRes.ext || "",
+            mimeType: fileRes.mimeType || "",
+            truncated: Boolean(fileRes.truncated),
+            sha256: fileRes.sha256 || "",
+            pdfPages: fileRes.pdfPages || 0,
+            pe: fileRes.pe || null,
+          };
+          tab.rawBust = Date.now();
+          if (tab.fileKind === "binary" || tab.forceHex) {
+            tab.hexPatches?.clear();
+            await loadHexPage(tab, tab.hexOffset || 0, false);
+          } else {
+            const contentStr = typeof fileRes.content === "string" ? fileRes.content : "";
+            tab.content = contentStr;
+            tab.savedContent = contentStr;
+            if (tab.path === state.activePath && isTabUsingCodeEditor(tab)) {
+              applyActiveBufferUpdate(contentStr, { markSaved: true });
+            }
+          }
+        }
+      }
+      applyFullState(stateSnap);
+      renderTabs();
+      const cur = getActiveTab();
+      if (cur && cur.kind === "package") {
+        renderPackageDetailView(cur.pkgName);
+      } else if (cur) {
+        updateWorkspaceSurface(cur);
+        if (isTabUsingCodeEditor(cur)) renderEditorLayer();
+      }
+      if (state.splitOpen) renderSecondarySplit();
+    } catch (_) {}
+  }
+
+  async function renameSymbol() {
+    const { line, col } = getCursorLineCol();
+    const newName = await askInputModal({
+      title: "シンボルの名前変更 (F2)",
+      label: "新しい関数 / 変数 / 型名を入力:",
+      defaultValue: "",
+    });
+    if (!newName) return;
+    try {
+      const res = await api("/api/intel/rename", {
+        body: { file: state.activePath, line, col, newName, apply: true, unsaved: collectUnsavedMap() },
+      });
+      for (const [file, content] of Object.entries(res.updatedFiles || {})) {
+        const tab = state.tabs.find((t) => t.path === file);
+        if (tab) {
+          tab.content = content;
+          tab.savedContent = content;
+          if (file === state.activePath) {
+            applyActiveBufferUpdate(content, { markSaved: true });
+          }
+        }
+      }
+      await reloadWorkspaceAndOpenTabsFromDisk();
+      toast(`${(res.edits || []).length} 箇所のシンボル名を変更しました`);
+    } catch (err) {
+      toast("リネーム失敗: " + err.message);
+    }
+  }
+
+  async function formatActiveDocument() {
+    const tab = getActiveTab();
+    if (!tab || tab.kind === "package") return;
+
+    if (tab.fileKind === "json") {
+      const check = validateJSONStrict(tab.content);
+      if (!check.valid) {
+        jumpToLineCol(check.line, check.col);
+        toast(`✕ JSON 構文エラーのため整形できません (行 ${check.line}, 列 ${check.col}): ${check.message}`);
+        return;
+      }
+    } else if (tab.fileKind === "csv") {
+      const sep = tab.csvSep || detectCSVSeparator(tab.path, tab.content);
+      const normalized = serializeCSVGrid(parseCSVGrid(tab.content, sep), sep);
+      tab.content = normalized;
+      if (isTabUsingCodeEditor(tab)) {
+        applyActiveBufferUpdate(normalized, { markSaved: false });
+      } else {
+        renderCsvTableSurface(tab);
+        renderTabs();
+      }
+      renderFileModeBar(tab);
+      toast(`CSV のクォート・区切りを整形しました (${tab.path})`);
+      return;
+    } else if (tab.fileKind === "binary" || tab.fileKind === "pdf" || tab.fileKind === "image" || tab.forceHex) {
+      toast("バイナリ / PDF / 画像ファイルはコード整形の対象外です");
+      return;
+    }
+
+    try {
+      const res = await api("/api/intel/format", {
+        body: {
+          path: tab.path,
+          content: tab.content,
+          save: true,
+          unsaved: collectUnsavedMap(),
+        },
+      });
+      if (typeof res.formatted === "string") {
+        applyActiveBufferUpdate(res.formatted, { markSaved: Boolean(res.saved) });
+        if (res.tree) state.tree = res.tree;
+        if (res.git) state.git = res.git;
+        if (res.diagnostics) state.diagnostics = res.diagnostics;
+        if (res.outline) state.outline = res.outline;
+        if (res.symbolsByModule) state.symbolsByModule = res.symbolsByModule;
+        if (res.targetSummary) state.targetSummary = res.targetSummary;
+        if (res.tests) state.tests = res.tests;
+        if (res.preview) state.preview = res.preview;
+
+        if (tab.fileKind === "json") {
+          updateJSONValidationForTab(tab);
+        }
+
+        renderFileTree();
+        renderGitPanel();
+        renderEditorLayer();
+        renderDiagnostics();
+        renderOutlineAndCompat();
+        renderTestsList();
+        renderCompiledInspector();
+        renderStatusBar();
+        if (state.splitOpen) renderSecondarySplit();
+        const label = tab.fileKind === "json" ? `JSON を整形・保存しました (${tab.path})` : `Gleam コードを整形・反映しました (${tab.path})`;
+        toast(res.warning ? "インデント整形を適用しました" : label);
+      }
+    } catch (err) {
+      toast("整形エラー: " + err.message);
+    }
+  }
+
+  // ==================== SMART CODE EDITOR KEYBOARD & MOUSE WHEEL SCROLL ====================
+  textarea.addEventListener("scroll", () => {
+    syncEditorScroll();
+  });
+
+  function forwardWheelToEditor(e) {
+    e.preventDefault();
+    const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+    let dy = e.deltaY;
+    let dx = e.deltaX;
+    if (e.deltaMode === 1) {
+      dy *= lineH;
+      dx *= lineH;
+    } else if (e.deltaMode === 2) {
+      dy *= textarea.clientHeight * 0.85;
+    }
+    if (e.shiftKey && dx === 0) {
+      dx = dy;
+      dy = 0;
+    }
+    textarea.scrollTop += dy;
+    textarea.scrollLeft += dx;
+    syncEditorScroll();
+  }
+
+  gutterEl.addEventListener("wheel", forwardWheelToEditor, { passive: false });
+  minimap.addEventListener("wheel", forwardWheelToEditor, { passive: false });
+
+  // VS Code-style Code Editor Right-Click Context Menu
+  textarea.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const menu = $("contextMenu");
+    menu.innerHTML = "";
+    const addItem = (label, fn) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.onclick = () => {
+        menu.classList.add("hidden");
+        fn();
+      };
+      menu.appendChild(b);
+    };
+    const addSep = () => {
+      const hr = document.createElement("hr");
+      hr.style.border = "none";
+      hr.style.borderTop = "1px solid var(--border)";
+      hr.style.margin = "4px 0";
+      menu.appendChild(hr);
+    };
+
+    addItem("定義へ移動 (F12)", () => goToDefinition());
+    addItem("すべての参照を検索 (Shift+F12)", () => findAllReferences());
+    addItem("シンボルの名前変更... (F2)", () => renameSymbol());
+    addSep();
+    addItem("ドキュメントの整形 (Shift+Alt+F)", () => formatActiveDocument());
+    addItem("行コメント切替 (Ctrl+/)", () => toggleLineComment());
+    addSep();
+    addItem("コピー (Ctrl+C)", () => {
+      const sel = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
+      if (sel) navigator.clipboard?.writeText(sel);
+    });
+    addItem("貼り付け (Ctrl+V)", async () => {
+      try {
+        const clip = await navigator.clipboard.readText();
+        if (clip) {
+          const s = textarea.selectionStart;
+          const end = textarea.selectionEnd;
+          textarea.value = textarea.value.slice(0, s) + clip + textarea.value.slice(end);
+          textarea.setSelectionRange(s + clip.length, s + clip.length);
+          syncEditorMutation();
+        }
+      } catch (_) {}
+    });
+    addSep();
+    addItem("エクスプローラーで表示", () => revealInExplorer(state.activePath));
+
+    menu.style.left = Math.min(e.clientX, window.innerWidth - 230) + "px";
+    menu.style.top = Math.min(e.clientY, window.innerHeight - 280) + "px";
+    menu.classList.remove("hidden");
+  });
+
+  // Prevent browser default right-click menu outside custom areas in desktop mode
+  window.addEventListener("contextmenu", (e) => {
+    if (!e.target.closest(".tree-row") && e.target !== textarea && !e.target.closest("input")) {
+      e.preventDefault();
+    }
+  });
+
+  textarea.addEventListener("click", (e) => {
+    $("hoverCard").classList.add("hidden");
+    if (e.ctrlKey || e.metaKey) {
+      goToDefinition();
+      return;
+    }
+    hideAutocomplete();
+    updateCursorStatus();
+    renderEditorLayer();
+  });
+
+  textarea.addEventListener("keyup", (e) => {
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+      if (state.acItems.length === 0) {
+        updateCursorStatus();
+        renderEditorLayer();
+      }
+    }
+  });
+
+  textarea.addEventListener("input", (e) => {
+    syncEditorMutation();
+    const ch = e.data;
+    if (ch === "." || (ch && /[a-zA-Z_]/.test(ch))) {
+      openAutocomplete();
+    } else {
+      hideAutocomplete();
+    }
+  });
+
+  function syncEditorMutation() {
+    const tab = getActiveTab();
+    if (tab && isTabUsingCodeEditor(tab)) {
+      tab.content = textarea.value;
+      if (tab.fileKind === "json") {
+        updateJSONValidationForTab(tab);
+      } else if (tab.fileKind === "csv") {
+        renderFileModeBar(tab);
+      }
+    }
+    renderTabs();
+    updateCursorStatus();
+    renderEditorLayer();
+    if (!tab || tab.path.endsWith(".gleam") || tab.path === "gleam.toml") {
+      triggerLiveAnalyze();
+    }
+    if (state.splitOpen && (state.secondaryMode === "json_tree" || state.secondaryPath === state.activePath)) {
+      renderSecondarySplit();
+    }
+
+    if (state.settings.autoSave) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = setTimeout(saveActiveFile, 900);
+    }
+  }
+
+  textarea.addEventListener("keydown", (e) => {
+    // Autocomplete popup navigation
+    if (state.acItems.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.acIndex = (state.acIndex + 1) % state.acItems.length;
+        const { line, col } = getCursorLineCol();
+        renderAutocompletePopup(line, col);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.acIndex = (state.acIndex - 1 + state.acItems.length) % state.acItems.length;
+        const { line, col } = getCursorLineCol();
+        renderAutocompletePopup(line, col);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        acceptAutocomplete(state.acIndex);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        hideAutocomplete();
+        return;
+      }
+    }
+
+    // Ctrl+Space -> trigger IntelliSense
+    if (e.ctrlKey && e.code === "Space") {
+      e.preventDefault();
+      openAutocomplete();
+      return;
+    }
+
+    // Ctrl+/ -> toggle // line comment
+    if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+      e.preventDefault();
+      toggleLineComment();
+      return;
+    }
+
+    // Tab / Shift+Tab indentation (2 spaces)
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const val = textarea.value;
+      if (start === end && !e.shiftKey) {
+        textarea.value = val.slice(0, start) + "  " + val.slice(end);
+        textarea.setSelectionRange(start + 2, start + 2);
+      } else {
+        const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+        const block = val.slice(lineStart, end);
+        const edited = block
+          .split("\n")
+          .map((l) => (e.shiftKey ? l.replace(/^  /, "") : "  " + l))
+          .join("\n");
+        textarea.value = val.slice(0, lineStart) + edited + val.slice(end);
+        textarea.setSelectionRange(lineStart, lineStart + edited.length);
+      }
+      syncEditorMutation();
+      return;
+    }
+
+    // Smart Auto-Indent on Enter
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const pos = textarea.selectionStart;
+      const val = textarea.value;
+      const lineStart = val.lastIndexOf("\n", pos - 1) + 1;
+      const curLineText = val.slice(lineStart, pos);
+      const indentMatch = curLineText.match(/^\s*/);
+      let indent = indentMatch ? indentMatch[0] : "";
+      const trimmed = curLineText.trimEnd();
+      const nextChar = val[pos];
+
+      if (trimmed.endsWith("{") || trimmed.endsWith("(") || trimmed.endsWith("[") || trimmed.endsWith("->")) {
+        if ((nextChar === "}" || nextChar === ")" || nextChar === "]") && !trimmed.endsWith("->")) {
+          const insert = "\n" + indent + "  \n" + indent;
+          textarea.value = val.slice(0, pos) + insert + val.slice(pos);
+          const caret = pos + 1 + indent.length + 2;
+          textarea.setSelectionRange(caret, caret);
+          syncEditorMutation();
+          return;
+        }
+        indent += "  ";
+      }
+      const insert = "\n" + indent;
+      textarea.value = val.slice(0, pos) + insert + val.slice(pos);
+      textarea.setSelectionRange(pos + insert.length, pos + insert.length);
+      syncEditorMutation();
+      return;
+    }
+
+    // Auto-close brackets & quotes
+    const pairs = { "{": "}", "(": ")", "[": "]", '"': '"' };
+    if (pairs[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const start = textarea.selectionStart;
+      const end = textarea.selectionEnd;
+      const val = textarea.value;
+      if (e.key === '"' && val[start] === '"') {
+        e.preventDefault();
+        textarea.setSelectionRange(start + 1, start + 1);
+        return;
+      }
+      if (start !== end) {
+        e.preventDefault();
+        const sel = val.slice(start, end);
+        textarea.value = val.slice(0, start) + e.key + sel + pairs[e.key] + val.slice(end);
+        textarea.setSelectionRange(start + 1, end + 1);
+        syncEditorMutation();
+      } else if (!/[a-zA-Z0-9_"]/.test(val[start] || "")) {
+        e.preventDefault();
+        textarea.value = val.slice(0, start) + e.key + pairs[e.key] + val.slice(end);
+        textarea.setSelectionRange(start + 1, start + 1);
+        syncEditorMutation();
+      }
+    }
+  });
+
+  function toggleLineComment() {
+    const val = textarea.value;
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+    let lineEnd = val.indexOf("\n", end);
+    if (lineEnd < 0) lineEnd = val.length;
+
+    const lines = val.slice(lineStart, lineEnd).split("\n");
+    const allCommented = lines.every((l) => l.trim().startsWith("//"));
+    const next = lines
+      .map((l) => (allCommented ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.replace(/^(\s*)/, "$1// ")))
+      .join("\n");
+
+    textarea.value = val.slice(0, lineStart) + next + val.slice(lineEnd);
+    textarea.setSelectionRange(lineStart, lineStart + next.length);
+    syncEditorMutation();
+  }
+
+  function jumpToLineCol(line, col = 1) {
+    const lines = textarea.value.split("\n");
+    const targetLine = Math.max(1, Math.min(line, lines.length));
+    let offset = 0;
+    for (let i = 0; i < targetLine - 1; i++) {
+      offset += lines[i].length + 1;
+    }
+    offset += Math.max(0, Math.min(col - 1, lines[targetLine - 1].length));
+    textarea.focus();
+    textarea.setSelectionRange(offset, offset);
+    const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+    textarea.scrollTop = Math.max(0, (targetLine - 5) * lineH);
+    updateCursorStatus();
+    renderEditorLayer();
+  }
+
+  function updateCursorStatus() {
+    const { line, col } = getCursorLineCol();
+    $("stCursor").textContent = `Ln ${line}, Col ${col}`;
+  }
+
+  function updateLanguageBadge(path, tab = null) {
+    const lower = (path || "").toLowerCase();
+    if (tab && (tab.forceHex || tab.fileKind === "binary")) {
+      $("stLang").textContent = tab.fileMeta?.pe?.isPe ? "PE Executable (Hex)" : "Binary (Hex)";
+      return;
+    }
+    if (lower.endsWith(".gleam")) $("stLang").textContent = "Gleam";
+    else if (lower.endsWith(".toml")) $("stLang").textContent = "TOML";
+    else if (lower.endsWith(".pdf")) $("stLang").textContent = "PDF Document";
+    else if (lower.endsWith(".csv")) $("stLang").textContent = "Rainbow CSV";
+    else if (lower.endsWith(".tsv")) $("stLang").textContent = "Rainbow TSV";
+    else if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) $("stLang").textContent = "JSON (RFC 8259)";
+    else if (/\.(png|jpg|jpeg|gif|webp|svg|ico|bmp)$/.test(lower)) $("stLang").textContent = "Image";
+    else if (lower.endsWith(".mjs") || lower.endsWith(".js")) $("stLang").textContent = "JavaScript (ESM)";
+    else if (lower.endsWith(".d.ts") || lower.endsWith(".ts")) $("stLang").textContent = "TypeScript";
+    else if (lower.endsWith(".erl")) $("stLang").textContent = "Erlang";
+    else if (lower.endsWith(".md")) $("stLang").textContent = "Markdown";
+    else $("stLang").textContent = "Plain Text";
+  }
+
+  // ==================== BUILD, RUN & TEST RUNNER ====================
+  async function runProject() {
+    activateBottomTab("output");
+    $("outputMetaBar").textContent = `実行中... (Target: ${state.config.target.toUpperCase()})`;
+    $("outputConsole").textContent = "";
+    try {
+      const res = await api("/api/run", {
+        body: { target: state.config.target, unsaved: collectUnsavedMap() },
+      });
+      state.lastExecution = res;
+      if (res.beamProcesses) state.beamProcesses = res.beamProcesses;
+
+      const badge = res.target === "javascript" ? "🟨 JavaScript" : "⚡ BEAM (Erlang)";
+      const statusTxt = res.success ? "✓ 正常終了" : `✕ エラー終了 (exit ${res.exitCode})`;
+      $("outputMetaBar").textContent = `${badge} | Engine: ${res.engine} | ${statusTxt} (${res.durationMs.toFixed(2)}ms) | Return: ${res.returnValue || "Nil"}`;
+      let out = res.stdout || "";
+      if (res.stderr) out += (out ? "\n" : "") + "[stderr]\n" + res.stderr;
+      $("outputConsole").textContent = out || "(標準出力なし — 戻り値: " + (res.returnValue || "Nil") + ")";
+      renderRuntimeInspector();
+    } catch (err) {
+      $("outputMetaBar").textContent = "実行エラー";
+      $("outputConsole").textContent = err.message;
+    }
+  }
+
+  async function buildProject() {
+    activateBottomTab("output");
+    $("outputMetaBar").textContent = `ビルド中... (${state.config.target})`;
+    try {
+      const res = await api("/api/build", {
+        body: { target: state.config.target, unsaved: collectUnsavedMap() },
+      });
+      $("outputMetaBar").textContent = res.success
+        ? `🔨 ビルド成功 (${res.target}) — ${res.generatedFiles?.length || 0} ファイル出力 (${res.durationMs.toFixed(2)}ms)`
+        : `✕ ビルド失敗 (${res.target})`;
+      $("outputConsole").textContent = (res.logs || "") + (res.generatedFiles ? "\nGenerated Artifacts:\n  " + res.generatedFiles.join("\n  ") : "");
+      if (state.settings.includeBuild) refreshFileTree();
+    } catch (err) {
+      $("outputConsole").textContent = err.message;
+    }
+  }
+
+  async function runTests(filter = "", compareBoth = false) {
+    activateSidebar("testing");
+    activateBottomTab("output");
+    $("testSummaryBox").textContent = compareBoth ? "JS (Node.js) と BEAM の両ターゲットでテスト比較実行中..." : "テスト実行中...";
+    try {
+      const res = await api("/api/test", {
+        body: { target: state.config.target, filter, compareBoth, unsaved: collectUnsavedMap() },
+      });
+
+      if (res.compareBoth) {
+        const js = res.comparison.javascript;
+        const beam = res.comparison.beam;
+        $("testSummaryBox").innerHTML = `
+          <div><strong>⚖ 両ターゲット比較結果</strong></div>
+          <div style="color:var(--js-text)">🟨 JS (${escapeHTML(js.engine)}): <strong>${js.passed}/${js.total} PASS</strong> (${js.durationMs.toFixed(1)}ms)</div>
+          <div style="color:var(--lucy-pink)">⚡ BEAM (${escapeHTML(beam.engine)}): <strong>${beam.passed}/${beam.total} PASS</strong> (${beam.durationMs.toFixed(1)}ms)</div>
+        `;
+        state.tests = state.config.target === "javascript" ? js.tests : beam.tests;
+        renderTestsList(true);
+        $("outputMetaBar").textContent = `⚖ 両ターゲット比較テスト完了 — JS: ${js.passed}/${js.total}, BEAM: ${beam.passed}/${beam.total}`;
+        $("outputConsole").textContent = formatSuiteLog(js) + "\n" + formatSuiteLog(beam);
+        return;
+      }
+
+      state.tests = res.tests || [];
+      $("testSummaryBox").innerHTML = `
+        <div><strong>${res.target === "javascript" ? "🟨 JavaScript" : "⚡ BEAM"}</strong> — ${escapeHTML(res.engine)}</div>
+        <div>合計: ${res.total} | <span class="test-pass">成功: ${res.passed}</span> | <span class="test-fail">失敗: ${res.failed}</span> (${res.durationMs.toFixed(1)}ms)</div>
+      `;
+      renderTestsList(true);
+      $("outputMetaBar").textContent = `🧪 テスト完了 (${res.target}): ${res.passed}/${res.total} passed`;
+      $("outputConsole").textContent = formatSuiteLog(res);
+    } catch (err) {
+      $("testSummaryBox").textContent = "テストエラー: " + err.message;
+    }
+  }
+
+  function formatSuiteLog(suite) {
+    const lines = [`=== [${suite.target.toUpperCase()}] ${suite.engine} (${suite.durationMs.toFixed(2)}ms) ===`];
+    for (const t of suite.tests || []) {
+      lines.push(`  ${t.passed ? "PASS ✓" : "FAIL ✕"}  ${t.module}.${t.name} (${t.durationMs.toFixed(2)}ms)`);
+      if (t.error) lines.push(`          ${t.error}`);
+    }
+    return lines.join("\n");
+  }
+
+  function renderTestsList(hasResults = false) {
+    const box = $("testList");
+    box.innerHTML = "";
+    const filter = ($("testFilterInput").value || "").toLowerCase();
+    for (const t of state.tests || []) {
+      const full = `${t.module}.${t.name}`;
+      if (filter && !full.toLowerCase().includes(filter)) continue;
+      const row = document.createElement("div");
+      row.className = "test-row";
+      const badge = hasResults
+        ? (t.passed ? '<span class="test-pass">✓ PASS</span>' : '<span class="test-fail">✕ FAIL</span>')
+        : '<span style="color:var(--text-dim)">● READY</span>';
+
+      row.innerHTML = `
+        <div class="test-row-top">
+          <span style="cursor:pointer;font-family:var(--editor-font)" class="t-jump">${escapeHTML(t.name)}</span>
+          <div style="display:flex;gap:6px;align-items:center">${badge}<button class="mini-btn t-run" title="このテストのみ実行">▶</button></div>
+        </div>
+        <div style="font-size:11px;color:var(--text-dim)">${escapeHTML(t.file)}:${t.line}</div>
+        ${t.error ? `<div style="color:var(--err-red);font-size:11px;white-space:pre-wrap">${escapeHTML(t.error)}</div>` : ""}
+      `;
+      row.querySelector(".t-jump").onclick = () => openFile(t.file, t.line, 1);
+      row.querySelector(".t-run").onclick = () => runTests(t.name, false);
+      box.appendChild(row);
+    }
+  }
+
+  // ==================== INTERACTIVE STEP DEBUGGER ====================
+  function toggleBreakpoint(path, line) {
+    if (!path) return;
+    if (!state.breakpoints[path]) state.breakpoints[path] = new Set();
+    const set = state.breakpoints[path];
+    if (set.has(line)) set.delete(line);
+    else set.add(line);
+
+    renderEditorLayer();
+    renderBreakpointsList();
+
+    if (state.debugSession && state.debugSession.status === "paused") {
+      api("/api/debug/breakpoints", {
+        body: { sessionId: state.debugSession.sessionId, breakpoints: serializeBreakpoints() },
+      }).catch(() => {});
+    }
+  }
+
+  function serializeBreakpoints() {
+    const out = {};
+    for (const [file, set] of Object.entries(state.breakpoints)) {
+      if (set.size > 0) out[file] = Array.from(set);
+    }
+    return out;
+  }
+
+  function renderBreakpointsList() {
+    const box = $("debugBreakpoints");
+    box.innerHTML = "";
+    const bpMap = serializeBreakpoints();
+    let count = 0;
+    for (const [file, lines] of Object.entries(bpMap)) {
+      for (const ln of lines.sort((a, b) => a - b)) {
+        count++;
+        const item = document.createElement("div");
+        item.className = "dbg-item";
+        item.textContent = `🔴 ${file}:${ln}`;
+        item.onclick = () => openFile(file, ln, 1);
+        box.appendChild(item);
+      }
+    }
+    if (count === 0) {
+      box.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim)">ガター(行番号左)をクリックして追加</div>';
+    }
+  }
+
+  async function startDebugging() {
+    activateSidebar("debug");
+    const bpMap = serializeBreakpoints();
+    const hasAnyBP = Object.keys(bpMap).length > 0;
+    try {
+      const st = await api("/api/debug/start", {
+        body: {
+          target: state.config.target,
+          breakpoints: bpMap,
+          stopOnEntry: !hasAnyBP,
+          unsaved: collectUnsavedMap(),
+        },
+      });
+      await applyDebugState(st);
+    } catch (err) {
+      toast("デバッガ開始エラー: " + err.message);
+    }
+  }
+
+  async function debugStep(action) {
+    if (!state.debugSession) return;
+    try {
+      const st = await api("/api/debug/step", {
+        body: { sessionId: state.debugSession.sessionId, action },
+      });
+      await applyDebugState(st);
+    } catch (err) {
+      state.debugSession = null;
+      renderDebugPanel();
+    }
+  }
+
+  async function applyDebugState(st) {
+    state.debugSession = st.status === "paused" ? st : null;
+    if (st.beamProcesses) {
+      state.beamProcesses = st.beamProcesses;
+      renderRuntimeInspector();
+    }
+    if (st.status === "paused" && st.file) {
+      await openFile(st.file, st.line, 1);
+    } else if (st.status === "completed") {
+      activateBottomTab("output");
+      $("outputMetaBar").textContent = `🐞 デバッグ実行完了 (Return: ${st.returnValue || "Nil"})`;
+      $("outputConsole").textContent = st.stdout || "(完了)";
+      toast("デバッグセッションが正常終了しました");
+    } else if (st.status === "error") {
+      activateBottomTab("debugconsole");
+      $("debugConsoleLog").textContent += `\n[Error] ${st.error}\n`;
+    }
+    renderDebugPanel(st);
+    renderEditorLayer();
+  }
+
+  async function renderDebugPanel(latestState) {
+    const paused = state.debugSession && state.debugSession.status === "paused";
+    $("btnDbgContinue").disabled = !paused;
+    $("btnDbgStepOver").disabled = !paused;
+    $("btnDbgStepInto").disabled = !paused;
+    $("btnDbgStepOut").disabled = !paused;
+    $("btnDbgStop").disabled = !paused;
+
+    if (paused) {
+      $("debugStatusBanner").textContent = `⏸ 一時停止中: ${state.debugSession.file}:${state.debugSession.line}`;
+      $("debugStatusBanner").style.color = "var(--js-text)";
+    } else if (latestState?.status === "completed") {
+      $("debugStatusBanner").textContent = `✓ 実行完了 (戻り値: ${latestState.returnValue || "Nil"})`;
+      $("debugStatusBanner").style.color = "var(--ok-green)";
+    } else {
+      $("debugStatusBanner").textContent = "待機中 — ▶ 開始 またはブレークポイントを設定してデバッグ";
+      $("debugStatusBanner").style.color = "var(--text-muted)";
+    }
+
+    // Variables
+    const varsBox = $("debugVars");
+    varsBox.innerHTML = "";
+    const vars = paused ? (state.debugSession.variables || []) : [];
+    for (const v of vars) {
+      const el = document.createElement("div");
+      el.className = "dbg-item";
+      el.innerHTML = `<span style="color:var(--info-blue)">${escapeHTML(v.name)}</span>: <span style="color:var(--syn-type)">${escapeHTML(v.type)}</span> = <span style="color:var(--ok-green)">${escapeHTML(v.value)}</span>`;
+      varsBox.appendChild(el);
+    }
+    if (vars.length === 0) varsBox.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim)">(スコープ変数なし)</div>';
+
+    // Call Stack
+    const stackBox = $("debugStack");
+    stackBox.innerHTML = "";
+    const frames = paused ? (state.debugSession.callStack || []) : [];
+    for (const f of frames) {
+      const el = document.createElement("div");
+      el.className = "dbg-item";
+      el.textContent = `${f.module}.${f.function} (${f.file}:${f.line})`;
+      el.onclick = () => openFile(f.file, f.line, 1);
+      stackBox.appendChild(el);
+    }
+
+    renderBreakpointsList();
+    await refreshWatches();
+  }
+
+  async function refreshWatches() {
+    const box = $("watchList");
+    box.innerHTML = "";
+    for (let i = 0; i < state.watches.length; i++) {
+      const expr = state.watches[i];
+      let resultText = "(一時停止中に評価)";
+      if (state.debugSession && state.debugSession.status === "paused") {
+        try {
+          const r = await api("/api/debug/eval", {
+            body: { sessionId: state.debugSession.sessionId, expression: expr },
+          });
+          resultText = r.error ? `Error: ${r.error}` : `${r.value} : ${r.type}`;
+        } catch (_) {}
+      }
+      const row = document.createElement("div");
+      row.className = "dbg-item";
+      row.style.display = "flex";
+      row.style.justifyContent = "space-between";
+      row.innerHTML = `<span><strong>${escapeHTML(expr)}</strong> → ${escapeHTML(resultText)}</span><span style="opacity:0.6">✕</span>`;
+      row.lastChild.onclick = () => {
+        state.watches.splice(i, 1);
+        refreshWatches();
+      };
+      box.appendChild(row);
+    }
+  }
+
+  // ==================== RIGHT INSPECTOR: COMPILED JS/ERLANG & BEAM/JS VM ====================
+  function renderCompiledInspector() {
+    const p = state.preview;
+    if (!p) {
+      $("compiledCodeView").textContent = "// .gleam ファイルを開くと、リアルタイムで変換後の JavaScript (.mjs) / Erlang (.erl) コードが表示されます。";
+      $("dtsCodeView").textContent = "// TypeScript (.d.ts) 型定義プレビュー";
+      return;
+    }
+
+    const activeIsJS = state.config.target === "javascript";
+    const showJS = state.peekOtherTarget ? !activeIsJS : activeIsJS;
+
+    const badge = $("compiledTargetBadge");
+    if (showJS) {
+      badge.className = "target-pill js";
+      badge.textContent = `JavaScript ES Module (${p.moduleName}.mjs)`;
+      $("compiledCodeView").innerHTML = p.javascript
+        .split("\n")
+        .map((l) => highlightJSLine(l))
+        .join("\n");
+    } else {
+      badge.className = "target-pill beam";
+      badge.textContent = `BEAM / Erlang (${p.moduleName.replace(/\//g, "@")}.erl)`;
+      $("compiledCodeView").innerHTML = p.erlang
+        .split("\n")
+        .map((l) => highlightErlangLine(l))
+        .join("\n");
+    }
+
+    $("dtsCodeView").innerHTML = (p.typescript || "")
+      .split("\n")
+      .map((l) => highlightJSLine(l))
+      .join("\n");
+  }
+
+  function renderRuntimeInspector() {
+    const box = $("runtimeInspectorBody");
+    const isJS = state.config.target === "javascript";
+
+    if (isJS) {
+      const nodeInfo = state.toolchain.nodeVersion
+        ? `Node.js ${state.toolchain.nodeVersion} (システム検出済み)`
+        : "内蔵 JS エバリュエータ";
+      box.innerHTML = `
+        <div class="proc-card">
+          <div class="proc-head"><span>🟨 JavaScript ESM ランタイム</span><span>ACTIVE</span></div>
+          <div style="color:var(--text-muted);line-height:1.55">
+            <div>実行ランタイム: <strong>${escapeHTML(state.config.jsRuntime || "nodejs")}</strong></div>
+            <div>検出バイナリ: <strong>${escapeHTML(nodeInfo)}</strong></div>
+            <div>出力形式: <strong>ES Modules (.mjs)</strong></div>
+            <div>TypeScript 宣言: <strong>${state.config.typescriptDeclarations ? "有効 (.d.ts 自動生成)" : "無効"}</strong></div>
+          </div>
+        </div>
+        <div class="proc-card">
+          <div class="proc-head"><span>FFI & モジュール構成</span></div>
+          <div style="color:var(--text-muted);font-size:11.5px;line-height:1.5">
+            <code>@external(javascript, "./ffi.mjs", "fn")</code> により V8 / Node.js / ブラウザ API とゼロオーバーヘッドで連携します。<br/>
+            <code>▶ 実行</code> ボタンで <code>build/dev/javascript/${escapeHTML(state.config.name)}/</code> にビルドし実機実行します。
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    // BEAM Mode Process & Mailbox Inspector
+    let procsHTML = "";
+    if (state.beamProcesses.length === 0) {
+      procsHTML = `<div style="color:var(--text-dim);font-size:12px"><code>▶ 実行 (F5)</code> または <code>デバッグ</code> を実行すると、生成された BEAM 軽量プロセス (PID・Reductions・Mailbox送受信数) がここに表示されます。</div>`;
+    } else {
+      for (const proc of state.beamProcesses) {
+        procsHTML += `
+          <div class="proc-card">
+            <div class="proc-head">
+              <span>⚡ PID ${escapeHTML(proc.pid)}</span>
+              <span style="color:var(--ok-green)">${escapeHTML(proc.status)}</span>
+            </div>
+            <div style="font-size:11.5px;margin-bottom:4px">${escapeHTML(proc.name)}</div>
+            <div class="proc-meta">
+              <span>Reductions: ${proc.reductions}</span>
+              <span>Linked: ${proc.linked ? "Yes" : "No"}</span>
+              <span>Sent: ${proc.messagesSent}</span>
+              <span>Received: ${proc.messagesReceived}</span>
+            </div>
+            ${proc.lastMessage ? `<div style="margin-top:4px;font-size:11px;color:var(--info-blue)">Mailbox: ${escapeHTML(proc.lastMessage)}</div>` : ""}
+          </div>
+        `;
+      }
+    }
+
+    box.innerHTML = `
+      <div class="proc-card">
+        <div class="proc-head"><span>⚡ BEAM / OTP スケジューラ</span><span>ACTIVE</span></div>
+        <div style="color:var(--text-muted);font-size:11.5px;line-height:1.5">
+          エンジン: <strong>${escapeHTML(state.toolchain.erlangVersion ? "Erlang/OTP " + state.toolchain.erlangVersion : "Gleam Studio Native BEAM VM (Go Goroutine Actors)")}</strong><br/>
+          <code>gleam/erlang/process</code> の軽量プロセス生成と型付き <code>Subject</code> メッセージパッシングをサポートします。
+        </div>
+      </div>
+      <div class="dbg-sec-title">アクティブ / 直近の BEAM プロセス一覧</div>
+      ${procsHTML}
+    `;
+  }
+
+  // ==================== DIAGNOSTICS, OUTLINE & TARGET MATRIX ====================
+  function renderDiagnostics() {
+    const list = $("problemsList");
+    list.innerHTML = "";
+    let errs = 0;
+    let warns = 0;
+    const allDiags = getAllDiagnostics();
+
+    for (const d of allDiags) {
+      if (d.severity === "error") errs++;
+      else warns++;
+
+      const row = document.createElement("div");
+      row.className = "problem-row";
+      const icon = d.severity === "error"
+        ? '<span style="color:var(--err-red)">✕</span>'
+        : '<span style="color:var(--warn-amber)">⚠</span>';
+      row.innerHTML = `
+        ${icon}
+        <span><strong>[${escapeHTML(d.code)}]</strong> ${escapeHTML(d.message)}</span>
+        <span class="prob-loc">${escapeHTML(d.file || "")}:${d.span?.start?.line || 1}:${d.span?.start?.column || 1}</span>
+      `;
+      row.onclick = () => {
+        if (d.file) openFile(d.file, d.span?.start?.line || 1, d.span?.start?.column || 1);
+      };
+      list.appendChild(row);
+    }
+
+    if (allDiags.length === 0) {
+      list.innerHTML = `<div style="padding:14px;color:var(--ok-green)">✓ 問題は検出されませんでした (Target: ${state.config.target})</div>`;
+    }
+
+    $("problemsBadge").textContent = String(errs + warns);
+    $("stDiagnostics").textContent = `✕ ${errs}  ⚠ ${warns}`;
+    $("stDiagnostics").style.color = errs > 0 ? "var(--err-red)" : warns > 0 ? "var(--warn-amber)" : "var(--text-muted)";
+  }
+
+  function renderOutlineAndCompat() {
+    const sum = state.targetSummary;
+    if (sum) {
+      $("targetCompatCard").innerHTML = `
+        <div style="font-weight:700;margin-bottom:5px">🌐 デュアルターゲット互換性サマリ</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+          <span class="target-pill universal">共通: ${sum.universalCount}</span>
+          <span class="target-pill beam">BEAM専用: ${sum.beamOnlyCount}</span>
+          <span class="target-pill js">JS専用: ${sum.jsOnlyCount}</span>
+        </div>
+        <div style="font-size:11px;color:var(--text-muted)">
+          BEAM ビルド可否: <strong style="color:${sum.beamReady ? "var(--ok-green)" : "var(--warn-amber)"}">${sum.beamReady ? "✓ Ready" : "⚠ JS専用関数あり"}</strong> /
+          JS ビルド可否: <strong style="color:${sum.javascriptReady ? "var(--ok-green)" : "var(--warn-amber)"}">${sum.javascriptReady ? "✓ Ready" : "⚠ BEAM専用関数あり"}</strong>
+        </div>
+      `;
+
+      const fnBox = $("fnCompatList");
+      fnBox.innerHTML = "";
+      for (const fn of sum.functionBreakdown || []) {
+        const cls = fn.support === "erlang" ? "beam" : fn.support === "javascript" ? "js" : "universal";
+        const tag = fn.support === "erlang" ? "BEAM" : fn.support === "javascript" ? "JS" : "BOTH";
+        const item = document.createElement("div");
+        item.className = "outline-item";
+        item.style.display = "flex";
+        item.style.justifyContent = "space-between";
+        item.innerHTML = `<span>${escapeHTML(fn.module)}.<strong>${escapeHTML(fn.function)}</strong></span><span class="target-pill ${cls}">${tag}</span>`;
+        item.onclick = () => openFile(fn.file, fn.line, 1);
+        fnBox.appendChild(item);
+      }
+    }
+
+    const outTree = $("outlineTree");
+    outTree.innerHTML = "";
+    const modName = state.activePath.replace(/^(src|test)\//, "").replace(/\.gleam$/, "");
+    const syms = state.outline?.length ? state.outline : (state.symbolsByModule[modName] || []);
+    for (const s of syms) {
+      const el = document.createElement("div");
+      el.className = "outline-item";
+      const ico = s.kind === "type" ? "◆" : s.kind === "constant" ? "π" : "ƒ";
+      el.innerHTML = `<span style="color:var(--lucy-pink)">${ico}</span> <strong>${escapeHTML(s.name)}</strong> <span style="color:var(--text-dim);font-size:11px">${escapeHTML(s.type || "")}</span>`;
+      el.onclick = () => jumpToLineCol(s.nameSpan?.start?.line || s.span?.start?.line || 1, 1);
+      outTree.appendChild(el);
+    }
+    if (syms.length === 0) {
+      outTree.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim)">.gleam ファイルを開くとシンボル一覧を表示します</div>';
+    }
+  }
+
+  // ==================== GIT SOURCE CONTROL & UNIFIED DIFF VIEW ====================
+  function renderGitPanel() {
+    const g = state.git || {};
+    const badge = $("gitBadge");
+    const count = (g.changes || []).length;
+    badge.textContent = String(count);
+    badge.classList.toggle("hidden", count === 0);
+    $("stBranch").textContent = g.isRepo ? `🌿 ${g.branch || "main"}` : "🌿 No Git";
+
+    const body = $("gitPanelBody");
+    if (!g.available) {
+      body.innerHTML = '<div class="debug-banner">システムに Git が見つかりません。</div>';
+      return;
+    }
+    if (!g.isRepo) {
+      body.innerHTML = `
+        <div class="debug-banner">このワークスペースはまだ Git リポジトリとして初期化されていません。</div>
+        <button class="small-primary-btn" id="btnGitInit">🌿 Git リポジトリを初期化 (git init)</button>
+      `;
+      $("btnGitInit").onclick = async () => {
+        const res = await api("/api/git/init", { method: "POST" });
+        state.git = res.git;
+        state.tree = res.tree;
+        renderGitPanel();
+        renderFileTree();
+        toast("Git リポジトリを初期化しました");
+      };
+      return;
+    }
+
+    const staged = (g.changes || []).filter((c) => c.staged);
+    const unstaged = (g.changes || []).filter((c) => !c.staged);
+
+    body.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span>ブランチ: <strong>${escapeHTML(g.branch)}</strong></span>
+        <button class="small-btn" id="btnNewBranch">+ ブランチ</button>
+      </div>
+      <textarea id="gitCommitMsg" class="ide-input" rows="2" placeholder="コミットメッセージを入力..."></textarea>
+      <div class="btn-row">
+        <button class="small-primary-btn" id="btnGitCommit">✓ コミット</button>
+        <button class="small-btn" id="btnStageAll" title="全変更をステージ">+ 全てStage</button>
+      </div>
+      <div class="dbg-sec-title">ステージ済み (${staged.length})</div>
+      <div id="gitStagedList" class="dbg-list"></div>
+      <div class="dbg-sec-title">変更 (${unstaged.length})</div>
+      <div id="gitUnstagedList" class="dbg-list"></div>
+      <div class="dbg-sec-title">直近のコミット履歴</div>
+      <div id="gitCommitsList" class="dbg-list"></div>
+    `;
+
+    $("btnNewBranch").onclick = async () => {
+      const br = await askInputModal({
+        title: "Git ブランチの作成 / 切替",
+        label: "作成またはチェックアウトするブランチ名:",
+        defaultValue: "",
+        placeholder: "例: feature/actor-pool",
+      });
+      if (!br) return;
+      const exists = (g.branches || []).includes(br);
+      await api("/api/git/checkout", { body: { branch: br, create: !exists } });
+      await reloadWorkspaceAndOpenTabsFromDisk();
+    };
+
+    $("btnStageAll").onclick = async () => {
+      const res = await api("/api/git/stage", { body: { all: true } });
+      state.git = res.git;
+      state.tree = res.tree;
+      renderGitPanel();
+      renderFileTree();
+    };
+
+    $("btnGitCommit").onclick = async () => {
+      const msg = $("gitCommitMsg").value.trim();
+      if (!msg) { toast("コミットメッセージを入力してください"); return; }
+      try {
+        if (staged.length === 0 && unstaged.length > 0) {
+          await api("/api/git/stage", { body: { all: true } });
+        }
+        const res = await api("/api/git/commit", { body: { message: msg } });
+        state.git = res.git;
+        state.tree = res.tree;
+        renderGitPanel();
+        renderFileTree();
+        toast("コミットしました");
+      } catch (err) {
+        toast("コミット失敗: " + err.message);
+      }
+    };
+
+    const stList = $("gitStagedList");
+    for (const c of staged) {
+      const el = document.createElement("div");
+      el.className = "dbg-item";
+      el.style.display = "flex";
+      el.style.justifyContent = "space-between";
+      el.innerHTML = `<span class="c-diff">[${c.status}] ${escapeHTML(c.path)}</span><button class="mini-btn c-unstage">−</button>`;
+      el.querySelector(".c-diff").onclick = () => showGitDiff(c.path, true);
+      el.querySelector(".c-unstage").onclick = async () => {
+        const res = await api("/api/git/unstage", { body: { path: c.path } });
+        state.git = res.git;
+        state.tree = res.tree;
+        renderGitPanel();
+        renderFileTree();
+      };
+      stList.appendChild(el);
+    }
+
+    const unList = $("gitUnstagedList");
+    for (const c of unstaged) {
+      const el = document.createElement("div");
+      el.className = "dbg-item";
+      el.style.display = "flex";
+      el.style.justifyContent = "space-between";
+      el.innerHTML = `<span class="c-diff">[${c.status}] ${escapeHTML(c.path)}</span><button class="mini-btn c-stage">+</button>`;
+      el.querySelector(".c-diff").onclick = () => showGitDiff(c.path, false);
+      el.querySelector(".c-stage").onclick = async () => {
+        const res = await api("/api/git/stage", { body: { path: c.path } });
+        state.git = res.git;
+        state.tree = res.tree;
+        renderGitPanel();
+        renderFileTree();
+      };
+      unList.appendChild(el);
+    }
+
+    const cmList = $("gitCommitsList");
+    for (const cm of g.recentCommits || []) {
+      const el = document.createElement("div");
+      el.className = "dbg-item";
+      el.innerHTML = `<span style="color:var(--lucy-pink)">${escapeHTML(cm.hash)}</span> ${escapeHTML(cm.subject)} <span style="color:var(--text-dim)">(${escapeHTML(cm.date)})</span>`;
+      cmList.appendChild(el);
+    }
+  }
+
+  async function showGitDiff(path, staged) {
+    const res = await api(`/api/git/diff?path=${encodeURIComponent(path)}&staged=${staged}`);
+    state.splitOpen = true;
+    state.secondaryMode = "diff";
+    state.secondaryDiffTitle = `Git Diff: ${path}`;
+    state.secondaryDiffText = res.diff || "(差分なし / 新規Untrackedファイル)";
+    renderSecondarySplit();
+  }
+
+  // ==================== SPLIT EDITOR ====================
+  function flattenTreeFiles(node, acc = []) {
+    if (!node) return acc;
+    if (!node.isDir && node.path) acc.push(node.path);
+    for (const ch of node.children || []) flattenTreeFiles(ch, acc);
+    return acc;
+  }
+
+  function refreshSecondaryFileSelect() {
+    const sel = $("secondaryFileSelect");
+    const files = flattenTreeFiles(state.tree);
+    sel.innerHTML = "";
+    if (state.secondaryMode === "diff") {
+      const opt = document.createElement("option");
+      opt.value = "__diff__";
+      opt.textContent = state.secondaryDiffTitle;
+      sel.appendChild(opt);
+    } else if (state.secondaryMode === "json_tree") {
+      const opt = document.createElement("option");
+      opt.value = "__json_tree__";
+      opt.textContent = `🌳 JSON 構造ツリー: ${state.activePath}`;
+      sel.appendChild(opt);
+    }
+    for (const f of files) {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      if (state.secondaryMode === "file" && f === state.secondaryPath) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  async function openInSecondarySplit(path) {
+    state.splitOpen = true;
+    state.secondaryMode = "file";
+    state.secondaryPath = path;
+    await renderSecondarySplit();
+  }
+
+  async function renderSecondarySplit() {
+    const pane = $("secondaryEditorPane");
+    const splitResizer = $("splitEditorResizer");
+    pane.classList.toggle("hidden", !state.splitOpen);
+    splitResizer.classList.toggle("hidden", !state.splitOpen);
+    if (!state.splitOpen) {
+      $("primaryEditorPane").style.flex = "1";
+      pane.style.flex = "1";
+      return;
+    }
+
+    refreshSecondaryFileSelect();
+    const view = $("secondaryPreview");
+    if (state.secondaryMode === "diff") {
+      view.innerHTML = state.secondaryDiffText
+        .split("\n")
+        .map((line) => {
+          if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) {
+            return `<span class="diff-hdr">${escapeHTML(line)}</span>`;
+          }
+          if (line.startsWith("+")) return `<span class="diff-add">${escapeHTML(line)}</span>`;
+          if (line.startsWith("-")) return `<span class="diff-del">${escapeHTML(line)}</span>`;
+          return escapeHTML(line);
+        })
+        .join("\n");
+      return;
+    }
+
+    if (state.secondaryMode === "json_tree") {
+      const cur = getActiveTab();
+      if (cur && cur.fileKind === "json") {
+        const st = cur.jsonStatus || validateJSONStrict(cur.content);
+        if (st.valid) {
+          view.innerHTML = `<div class="json-tree-root">${buildJSONTreeHTML(st.value, "root", 0)}</div>`;
+        } else {
+          view.innerHTML = `<div style="color:var(--err-red);white-space:normal;padding:8px">✕ JSON 記法エラーがあるためツリーを構築できません:<br/><strong>行 ${st.line}, 列 ${st.col}:</strong> ${escapeHTML(st.message)}</div>`;
+        }
+        return;
+      }
+      state.secondaryMode = "file";
+    }
+
+    const files = flattenTreeFiles(state.tree);
+    const target = state.secondaryPath || files.find((f) => f !== state.activePath) || state.activePath;
+    state.secondaryPath = target;
+    if (!target) return;
+
+    // Prefer live editor buffer if open in tabs so post-format / post-edit src state is always displayed!
+    const openTab = state.tabs.find((t) => t.path === target);
+    let fileKind = "text";
+    let content = "";
+    let meta = null;
+    if (openTab) {
+      fileKind = openTab.fileKind || "text";
+      content = openTab.content || "";
+      meta = openTab.fileMeta || null;
+    } else {
+      const res = await api(`/api/files/read?path=${encodeURIComponent(target)}`);
+      fileKind = res.kind || "text";
+      content = typeof res.content === "string" ? res.content : "";
+      meta = res;
+    }
+
+    if (fileKind === "binary" || fileKind === "pdf" || fileKind === "image") {
+      const peLine = meta?.pe?.isPe
+        ? `\nPE Header : ${meta.pe.architecture} | ${meta.pe.subsystem}\nEntryPoint: ${meta.pe.entryPoint || "—"}`
+        : "";
+      view.innerHTML = `<div style="white-space:pre-wrap;color:var(--text-muted)">[${escapeHTML(fileKind.toUpperCase())} SAFE PREVIEW]\nFile : ${escapeHTML(target)}\nSize : ${formatBytes(meta?.size || 0)} (${meta?.size || 0} bytes)${escapeHTML(peLine)}\n\n※ 左側メインタブで開くと専用ビューア / Hex エディタで参照・編集できます。</div>`;
+      refreshSecondaryFileSelect();
+      return;
+    }
+
+    const ext = currentFileExt(target).toLowerCase();
+    view.innerHTML = content.split("\n").map((l) => highlightLine(l, ext)).join("\n");
+    refreshSecondaryFileSelect();
+  }
+
+  $("secondaryFileSelect").addEventListener("change", (e) => {
+    if (e.target.value !== "__diff__" && e.target.value !== "__json_tree__") {
+      openInSecondarySplit(e.target.value);
+    }
+  });
+
+  // ==================== MULTI-FORMAT SPECIALIZED VIEWERS & EDITORS ====================
+  // 1) PDF Viewer, 2) Image Viewer, 3) PE & Binary Hex Editor, 4) Rainbow CSV Editor, 5) Strict JSON Validator
+  const HEX_PAGE_SIZE = 4096;
+  const CSV_ROWS_PER_PAGE = 200;
+
+  function renderFileModeBar(tab) {
+    const bar = $("fileModeBar");
+    if (!tab || tab.kind === "package" || tab.forceHex) {
+      bar.classList.add("hidden");
+      return;
+    }
+
+    const fk = tab.fileKind || "text";
+
+    // A. Strict JSON Syntax Validation Banner
+    if (fk === "json") {
+      const st = tab.jsonStatus || validateJSONStrict(tab.content);
+      bar.classList.remove("hidden", "json-valid", "json-invalid", "warn-banner");
+      bar.classList.add(st.valid ? "json-valid" : "json-invalid");
+
+      if (st.valid) {
+        const lineCount = tab.content.split("\n").length;
+        bar.innerHTML = `
+          <div class="fmb-left">
+            <span class="json-badge-ok">✓ 有効な JSON (RFC 8259 準拠)</span>
+            <span style="color:var(--text-muted)">ルート構造: <strong>${escapeHTML(st.summary)}</strong> · ${lineCount} 行</span>
+          </div>
+          <div class="fmb-right">
+            <button class="fmb-btn" id="btnJsonPretty" title="2スペースインデントで綺麗に整形">✨ 整形 (Pretty Print)</button>
+            <button class="fmb-btn" id="btnJsonMinify" title="空白を除去して1行に圧縮">🗜 1行圧縮 (Minify)</button>
+            <button class="fmb-btn ${state.splitOpen && state.secondaryMode === "json_tree" ? "active" : ""}" id="btnJsonTree" title="分割ペインに折りたたみ可能な JSON 構造ツリーを表示">🌳 JSON ツリー表示</button>
+            <button class="fmb-btn" id="btnJsonToHex" title="バイト単位の Hex エディタで表示">🔢 Hex 表示</button>
+            <button class="fmb-btn primary" id="btnJsonSave">💾 保存</button>
+          </div>
+        `;
+        $("btnJsonPretty").onclick = () => {
+          try {
+            const parsed = JSON.parse(tab.content);
+            const pretty = JSON.stringify(parsed, null, 2) + "\n";
+            applyActiveBufferUpdate(pretty, { markSaved: false });
+            updateJSONValidationForTab(tab);
+            toast("JSON を 2スペースで整形しました");
+          } catch (err) {
+            toast("JSON 整形失敗: " + err.message);
+          }
+        };
+        $("btnJsonMinify").onclick = () => {
+          try {
+            const parsed = JSON.parse(tab.content);
+            const mini = JSON.stringify(parsed);
+            applyActiveBufferUpdate(mini, { markSaved: false });
+            updateJSONValidationForTab(tab);
+            toast("JSON を 1行に圧縮しました");
+          } catch (err) {
+            toast("JSON 圧縮失敗: " + err.message);
+          }
+        };
+        $("btnJsonTree").onclick = () => {
+          if (state.splitOpen && state.secondaryMode === "json_tree") {
+            state.splitOpen = false;
+            state.secondaryMode = "file";
+          } else {
+            state.splitOpen = true;
+            state.secondaryMode = "json_tree";
+          }
+          renderFileModeBar(tab);
+          renderSecondarySplit();
+        };
+        $("btnJsonToHex").onclick = () => openFile(tab.path, 0, 1, { forceHex: true });
+        $("btnJsonSave").onclick = () => saveActiveFile();
+      } else {
+        bar.innerHTML = `
+          <div class="fmb-left">
+            <span class="json-badge-err">✕ JSON 記法エラー (無効な JSON)</span>
+            <span style="color:var(--text-main)"><strong>行 ${st.line}, 列 ${st.col}:</strong> ${escapeHTML(st.message)}</span>
+          </div>
+          <div class="fmb-right">
+            <button class="fmb-btn err-jump" id="btnJsonJumpErr">🎯 エラー箇所へ移動 (Ln ${st.line}, Col ${st.col})</button>
+            <button class="fmb-btn" id="btnJsonOpenProblems">⚠ 問題パネルを開く</button>
+          </div>
+        `;
+        $("btnJsonJumpErr").onclick = () => jumpToLineCol(st.line, st.col);
+        $("btnJsonOpenProblems").onclick = () => activateBottomTab("problems");
+      }
+      return;
+    }
+
+    // B. Rainbow CSV Mode & Toolbar
+    if (fk === "csv") {
+      const sep = tab.csvSep || detectCSVSeparator(tab.path, tab.content);
+      tab.csvSep = sep;
+      const grid = parseCSVGrid(tab.content, sep);
+      const colCount = grid.reduce((m, r) => Math.max(m, r.length), 0);
+      const dataRows = Math.max(0, grid.length - 1);
+      const isTable = tab.csvMode !== "raw";
+
+      bar.classList.remove("hidden", "json-valid", "json-invalid", "warn-banner");
+      bar.innerHTML = `
+        <div class="fmb-left">
+          <button class="fmb-btn ${isTable ? "active" : ""}" id="btnCsvTableMode">📊 カラフル列テーブル編集</button>
+          <button class="fmb-btn ${!isTable ? "active" : ""}" id="btnCsvRawMode">🌈 Rainbow CSV テキスト編集</button>
+          <span class="sfv-pill">${sep === "\t" ? "TSV (タブ区切り)" : "CSV (カンマ区切り)"} · ${dataRows} データ行 × ${colCount} 列</span>
+        </div>
+        <div class="fmb-right">
+          ${isTable ? `<input type="text" id="csvFilterInput" class="ide-input small" style="width:165px" placeholder="🔍 行を絞り込み..." value="${escapeHTML(tab.csvFilter || "")}" />` : ""}
+          ${isTable ? `<button class="fmb-btn" id="btnCsvAddRow">+ 行を追加</button>` : ""}
+          ${isTable ? `<button class="fmb-btn" id="btnCsvAddCol">+ 列を追加</button>` : ""}
+          <button class="fmb-btn" id="btnCsvHex">🔢 Hex 表示</button>
+          <button class="fmb-btn primary" id="btnCsvSave">💾 保存 (Ctrl+S)</button>
+        </div>
+      `;
+
+      $("btnCsvTableMode").onclick = () => switchCsvMode(tab, "table");
+      $("btnCsvRawMode").onclick = () => switchCsvMode(tab, "raw");
+      $("btnCsvHex").onclick = () => openFile(tab.path, 0, 1, { forceHex: true });
+      $("btnCsvSave").onclick = () => saveActiveFile();
+
+      if (isTable) {
+        const filterInput = $("csvFilterInput");
+        filterInput.oninput = (e) => {
+          tab.csvFilter = e.target.value;
+          tab.csvPage = 0;
+          renderCsvTableSurface(tab);
+        };
+        $("btnCsvAddRow").onclick = () => {
+          const rows = parseCSVGrid(tab.content, sep);
+          const cols = Math.max(1, rows.reduce((m, r) => Math.max(m, r.length), 0));
+          rows.push(new Array(cols).fill(""));
+          tab.content = serializeCSVGrid(rows, sep);
+          const totalPages = Math.max(1, Math.ceil(Math.max(0, rows.length - 1) / CSV_ROWS_PER_PAGE));
+          tab.csvPage = totalPages - 1;
+          renderTabs();
+          renderFileModeBar(tab);
+          renderCsvTableSurface(tab);
+        };
+        $("btnCsvAddCol").onclick = async () => {
+          const rows = parseCSVGrid(tab.content, sep);
+          const nextIdx = (rows[0]?.length || 0) + 1;
+          const colName = await askInputModal({
+            title: "CSV 新規列の追加",
+            label: "追加する列のヘッダー名を入力してください:",
+            defaultValue: `column_${nextIdx}`,
+          });
+          if (colName === null) return;
+          if (rows.length === 0) {
+            rows.push([colName || `column_${nextIdx}`]);
+          } else {
+            const maxCols = rows.reduce((m, r) => Math.max(m, r.length), 0);
+            rows.forEach((r, rIdx) => {
+              while (r.length < maxCols) r.push("");
+              r.push(rIdx === 0 ? (colName || `column_${nextIdx}`) : "");
+            });
+          }
+          tab.content = serializeCSVGrid(rows, sep);
+          renderTabs();
+          renderFileModeBar(tab);
+          renderCsvTableSurface(tab);
+        };
+      }
+      return;
+    }
+
+    // C. Large Text (> 1MB) Truncation Guard Banner
+    if (fk === "large_text" || tab.fileMeta?.truncated) {
+      bar.classList.remove("hidden", "json-valid", "json-invalid");
+      bar.classList.add("warn-banner");
+      bar.innerHTML = `
+        <div class="fmb-left">
+          <span style="color:var(--warn-amber);font-weight:600">🛡 大容量ファイル保護モード (${formatBytes(tab.fileMeta?.size || 0)})</span>
+          <span style="color:var(--text-muted)">フリーズ防止のため先頭 1 MB のみ表示しています。全域の参照・バイト編集は Hex エディタを使用してください。</span>
+        </div>
+        <div class="fmb-right">
+          <button class="fmb-btn primary" id="btnLargeOpenHex">🔢 Hex エディタで開く</button>
+        </div>
+      `;
+      $("btnLargeOpenHex").onclick = () => openFile(tab.path, 0, 1, { forceHex: true });
+      return;
+    }
+
+    bar.classList.add("hidden");
+  }
+
+  function switchCsvMode(tab, nextMode) {
+    if (!tab || tab.csvMode === nextMode) return;
+    if (tab.csvMode === "raw") {
+      tab.content = textarea.value;
+    }
+    tab.csvMode = nextMode;
+    if (nextMode === "raw") {
+      textarea.value = tab.content;
+      updateWorkspaceSurface(tab);
+      renderEditorLayer();
+      textarea.focus();
+      updateCursorStatus();
+    } else {
+      textarea.value = "";
+      updateWorkspaceSurface(tab);
+    }
+  }
+
+  // -------------------- PDF REFERENCE VIEWER --------------------
+  function renderPdfSurface(tab) {
+    const box = $("specialFileView");
+    const sizeTxt = formatBytes(tab.fileMeta?.size || 0);
+    const pagesTxt = tab.fileMeta?.pdfPages ? `約 ${tab.fileMeta.pdfPages} ページ` : "PDF ドキュメント";
+    const rawUrl = `/api/files/raw?path=${encodeURIComponent(tab.path)}&v=${tab.rawBust || 1}`;
+
+    box.innerHTML = `
+      <div class="sfv-toolbar">
+        <div class="sfv-title-group">
+          <span style="font-size:15px">📕</span>
+          <strong>${escapeHTML(tab.path)}</strong>
+          <span class="sfv-pill">${escapeHTML(pagesTxt)}</span>
+          <span class="sfv-pill">${escapeHTML(sizeTxt)}</span>
+          <span class="sfv-pill safe">✓ 内蔵 PDF ビューア</span>
+        </div>
+        <div class="sfv-title-group">
+          <button class="fmb-btn" id="btnPdfReload">↻ 再読み込み</button>
+          <button class="fmb-btn" id="btnPdfHex" title="PDF のバイナリ・構造を Hex エディタで表示・編集">🔢 Hex バイナリ編集</button>
+          <button class="fmb-btn" id="btnPdfReveal">📂 エクスプローラーで表示</button>
+        </div>
+      </div>
+      <div class="pdf-frame-wrap">
+        <iframe class="pdf-viewer-frame" src="${rawUrl}" title="${escapeHTML(tab.path)}"></iframe>
+      </div>
+    `;
+
+    $("btnPdfReload").onclick = () => {
+      tab.rawBust = Date.now();
+      renderPdfSurface(tab);
+    };
+    $("btnPdfHex").onclick = () => openFile(tab.path, 0, 1, { forceHex: true });
+    $("btnPdfReveal").onclick = () => revealInExplorer(tab.path);
+  }
+
+  // -------------------- IMAGE VIEWER --------------------
+  function renderImageSurface(tab) {
+    const box = $("specialFileView");
+    const sizeTxt = formatBytes(tab.fileMeta?.size || 0);
+    const rawUrl = `/api/files/raw?path=${encodeURIComponent(tab.path)}&v=${tab.rawBust || 1}`;
+
+    box.innerHTML = `
+      <div class="sfv-toolbar">
+        <div class="sfv-title-group">
+          <span style="font-size:15px">🖼</span>
+          <strong>${escapeHTML(tab.path)}</strong>
+          <span class="sfv-pill" id="imgDimPill">読み込み中...</span>
+          <span class="sfv-pill">${escapeHTML(sizeTxt)}</span>
+        </div>
+        <div class="sfv-title-group">
+          <button class="fmb-btn" id="btnImgHex">🔢 Hex バイナリ編集</button>
+          <button class="fmb-btn" id="btnImgReveal">📂 エクスプローラーで表示</button>
+        </div>
+      </div>
+      <div class="image-viewer-stage">
+        <img id="sfvImagePreview" src="${rawUrl}" alt="${escapeHTML(tab.path)}" />
+      </div>
+    `;
+
+    const imgEl = $("sfvImagePreview");
+    imgEl.onload = () => {
+      const pill = $("imgDimPill");
+      if (pill) pill.textContent = `${imgEl.naturalWidth} × ${imgEl.naturalHeight} px`;
+    };
+    $("btnImgHex").onclick = () => openFile(tab.path, 0, 1, { forceHex: true });
+    $("btnImgReveal").onclick = () => revealInExplorer(tab.path);
+  }
+
+  // -------------------- ZERO-FREEZE PE EXECUTABLE & PAGINATED HEX EDITOR --------------------
+  async function loadHexPage(tab, targetOffset, rerender = true) {
+    const total = tab.hexTotalSize || tab.fileMeta?.size || 0;
+    let aligned = Math.max(0, Math.floor((targetOffset || 0) / 16) * 16);
+    if (total > 0 && aligned >= total) {
+      aligned = Math.max(0, Math.floor((total - 1) / HEX_PAGE_SIZE) * HEX_PAGE_SIZE);
+    }
+    const slice = await api(`/api/files/hex?path=${encodeURIComponent(tab.path)}&offset=${aligned}&length=${HEX_PAGE_SIZE}`);
+    tab.hexOffset = slice.offset || 0;
+    tab.hexTotalSize = slice.totalSize || 0;
+    tab.hexBytes = slice.bytes || [];
+    tab.hexPendingNibble = null;
+    if (
+      tab.hexSelectedOffset === undefined ||
+      tab.hexSelectedOffset < tab.hexOffset ||
+      tab.hexSelectedOffset >= tab.hexOffset + Math.max(1, tab.hexBytes.length)
+    ) {
+      tab.hexSelectedOffset = tab.hexOffset;
+    }
+    if (rerender && state.activePath === tab.path) {
+      renderBinaryHexSurface(tab);
+    }
+  }
+
+  function getEffectiveHexByte(tab, absOffset) {
+    if (tab.hexPatches && tab.hexPatches.has(absOffset)) {
+      return tab.hexPatches.get(absOffset);
+    }
+    const rel = absOffset - (tab.hexOffset || 0);
+    if (tab.hexBytes && rel >= 0 && rel < tab.hexBytes.length) {
+      return tab.hexBytes[rel];
+    }
+    return 0;
+  }
+
+  function setHexBytePatch(tab, absOffset, newByteVal) {
+    if (!tab.hexPatches) tab.hexPatches = new Map();
+    const clamped = Math.max(0, Math.min(255, newByteVal | 0));
+    const rel = absOffset - (tab.hexOffset || 0);
+    const orig = (tab.hexBytes && rel >= 0 && rel < tab.hexBytes.length) ? tab.hexBytes[rel] : -1;
+    if (clamped === orig) {
+      tab.hexPatches.delete(absOffset);
+    } else {
+      tab.hexPatches.set(absOffset, clamped);
+    }
+  }
+
+  function computeHexSearchMatches(tab) {
+    const q = (tab.hexSearch || "").trim();
+    const matchSet = new Set();
+    if (!q || !tab.hexBytes || tab.hexBytes.length === 0) return matchSet;
+
+    // Detect hex sequence (e.g. "4D 5A" or "0x4d 0x5a") vs ASCII string (e.g. "MZ" or "This program")
+    let pattern = null;
+    if (/^(0x)?[0-9a-fA-F]{2}(\s+(0x)?[0-9a-fA-F]{2})*$/.test(q) && (q.includes(" ") || q.toLowerCase().startsWith("0x"))) {
+      pattern = q.split(/\s+/).map((tok) => parseInt(tok.replace(/^0x/i, ""), 16));
+    } else {
+      pattern = Array.from(q).map((ch) => ch.charCodeAt(0) & 0xff);
+    }
+    if (!pattern || pattern.length === 0) return matchSet;
+
+    const len = tab.hexBytes.length;
+    for (let i = 0; i <= len - pattern.length; i++) {
+      let ok = true;
+      for (let k = 0; k < pattern.length; k++) {
+        if (getEffectiveHexByte(tab, tab.hexOffset + i + k) !== pattern[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        for (let k = 0; k < pattern.length; k++) {
+          matchSet.add(tab.hexOffset + i + k);
+        }
+      }
+    }
+    return matchSet;
+  }
+
+  function renderBinaryHexSurface(tab) {
+    const box = $("specialFileView");
+    if (!tab.hexBytes) {
+      box.innerHTML = `<div style="padding:20px;color:var(--text-muted)">バイナリスライスを読み込み中...</div>`;
+      loadHexPage(tab, tab.hexOffset || 0, true);
+      return;
+    }
+
+    const total = tab.hexTotalSize || 0;
+    const startOff = tab.hexOffset || 0;
+    const sliceLen = tab.hexBytes.length;
+    const endOff = sliceLen > 0 ? startOff + sliceLen - 1 : startOff;
+    const patchCount = tab.hexPatches ? tab.hexPatches.size : 0;
+    const pe = tab.fileMeta?.pe;
+    const canReturnNormal = tab.forceHex && tab.fileKind !== "binary";
+
+    const fmtHex8 = (n) => "0x" + Math.max(0, n).toString(16).toUpperCase().padStart(8, "0");
+    const fmtByte = (b) => (b & 0xff).toString(16).toUpperCase().padStart(2, "0");
+    const fmtAscii = (b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : ".");
+
+    let peCardsHTML = `
+      <div class="pe-kv-box">
+        <span class="pe-kv-label">ファイルサイズ</span>
+        <span class="pe-kv-val">${escapeHTML(formatBytes(total))} (${total.toLocaleString()} B)</span>
+      </div>
+    `;
+    if (pe && pe.isPe) {
+      peCardsHTML += `
+        <div class="pe-kv-box">
+          <span class="pe-kv-label">Windows PE アーキテクチャ</span>
+          <span class="pe-kv-val" title="${escapeHTML(pe.architecture)}">${escapeHTML(pe.architecture)}</span>
+        </div>
+        <div class="pe-kv-box">
+          <span class="pe-kv-label">サブシステム</span>
+          <span class="pe-kv-val" title="${escapeHTML(pe.subsystem)}">${escapeHTML(pe.subsystem)}</span>
+        </div>
+        <div class="pe-kv-box">
+          <span class="pe-kv-label">エントリーポイント / セクション</span>
+          <span class="pe-kv-val" title="${escapeHTML((pe.sections || []).join(", "))}">${escapeHTML(pe.entryPoint || "COFF")} · ${(pe.sections || []).length} sections</span>
+        </div>
+      `;
+    } else if (tab.fileMeta?.sha256) {
+      peCardsHTML += `
+        <div class="pe-kv-box" style="grid-column: span 2">
+          <span class="pe-kv-label">SHA-256 チェックサム</span>
+          <span class="pe-kv-val" title="${escapeHTML(tab.fileMeta.sha256)}">${escapeHTML(tab.fileMeta.sha256)}</span>
+        </div>
+      `;
+    }
+
+    const selOff = Math.max(startOff, Math.min(endOff, tab.hexSelectedOffset || startOff));
+    tab.hexSelectedOffset = selOff;
+    const selVal = sliceLen > 0 ? getEffectiveHexByte(tab, selOff) : 0;
+    const selOrig = sliceLen > 0 ? tab.hexBytes[selOff - startOff] : 0;
+    const matchSet = computeHexSearchMatches(tab);
+
+    // Build 16-byte rows cleanly
+    const rowsHTML = [];
+    for (let r = 0; r < sliceLen; r += 16) {
+      const rowOff = startOff + r;
+      let hexCells = "";
+      let asciiCells = "";
+      for (let c = 0; c < 16; c++) {
+        if (r + c < sliceLen) {
+          const abs = rowOff + c;
+          const val = getEffectiveHexByte(tab, abs);
+          const isPatched = tab.hexPatches && tab.hexPatches.has(abs);
+          const isSel = abs === selOff;
+          const isMatch = matchSet.has(abs);
+          const hCls = "hex-byte-cell"
+            + (val === 0 ? " zero" : "")
+            + (isPatched ? " patched" : "")
+            + (isSel ? " selected" : "")
+            + (isMatch ? " match" : "");
+          const aCls = "hex-ascii-cell"
+            + (val < 32 || val > 126 ? " nonprint" : "")
+            + (isPatched ? " patched" : "")
+            + (isSel ? " selected" : "");
+          const displayHex = isSel && tab.hexPendingNibble !== null
+            ? tab.hexPendingNibble.toUpperCase() + "_"
+            : fmtByte(val);
+          hexCells += `<span class="${hCls}" data-hex-off="${abs}">${displayHex}</span>`;
+          asciiCells += `<span class="${aCls}" data-hex-off="${abs}">${escapeHTML(fmtAscii(val))}</span>`;
+        } else {
+          hexCells += `<span>  </span>`;
+          asciiCells += `<span> </span>`;
+        }
+      }
+      rowsHTML.push(`
+        <div class="hex-data-row">
+          <span class="hex-offset-col">${rowOff.toString(16).toUpperCase().padStart(8, "0")}</span>
+          <div class="hex-bytes-col">${hexCells}</div>
+          <div class="hex-ascii-col">${asciiCells}</div>
+        </div>
+      `);
+    }
+
+    box.innerHTML = `
+      <div class="sfv-toolbar">
+        <div class="sfv-title-group">
+          ${canReturnNormal ? `<button class="fmb-btn" id="btnHexBackNormal">← 通常ビューに戻る</button>` : ""}
+          <span style="font-size:15px">${pe?.isPe ? "⚙" : "🔢"}</span>
+          <strong>${escapeHTML(tab.path)}</strong>
+          <span class="sfv-pill safe">🛡 フリーズ防止・4KBページング読込</span>
+          ${patchCount > 0 ? `<span class="sfv-pill dirty">● 未保存の変更: ${patchCount} バイト</span>` : `<span class="sfv-pill">変更なし</span>`}
+        </div>
+        <div class="sfv-title-group">
+          <button class="fmb-btn" id="btnHexDiscard" ${patchCount === 0 ? "disabled" : ""}>↺ 変更を破棄</button>
+          <button class="fmb-btn primary" id="btnHexSave" ${patchCount === 0 ? "disabled" : ""}>💾 バイナリ変更を保存 (Ctrl+S)</button>
+          <button class="fmb-btn" id="btnHexReveal">📂 エクスプローラーで表示</button>
+        </div>
+      </div>
+
+      <div class="pe-summary-bar">${peCardsHTML}</div>
+
+      <div class="hex-controls-bar">
+        <div class="fmb-left">
+          <button class="fmb-btn" id="btnHexFirst" ${startOff === 0 ? "disabled" : ""}>⏮ 先頭</button>
+          <button class="fmb-btn" id="btnHexPrev" ${startOff === 0 ? "disabled" : ""}>◀ -4KB</button>
+          <span class="sfv-pill">${fmtHex8(startOff)} – ${fmtHex8(endOff)} / ${fmtHex8(Math.max(0, total - 1))}</span>
+          <button class="fmb-btn" id="btnHexNext" ${startOff + HEX_PAGE_SIZE >= total ? "disabled" : ""}>▶ +4KB</button>
+          <button class="fmb-btn" id="btnHexLast" ${startOff + HEX_PAGE_SIZE >= total ? "disabled" : ""}>⏭ 末尾</button>
+        </div>
+        <div class="fmb-right">
+          <input type="text" id="hexJumpInput" class="ide-input small" style="width:130px;font-family:var(--editor-font)" placeholder="Offset (例: 0x100)" />
+          <button class="fmb-btn" id="btnHexJump">移動</button>
+          <input type="text" id="hexSearchInput" class="ide-input small" style="width:165px;font-family:var(--editor-font)" placeholder="検索 (例: MZ / 4D 5A)" value="${escapeHTML(tab.hexSearch || "")}" />
+        </div>
+      </div>
+
+      ${sliceLen > 0 ? `
+      <div class="hex-edit-strip">
+        <span>選択: <strong>${fmtHex8(selOff)}</strong> (${selOff})</span>
+        <span style="color:var(--text-dim)">|</span>
+        <span>元値: <code>0x${fmtByte(selOrig)}</code> ('${escapeHTML(fmtAscii(selOrig))}')</span>
+        <span style="color:var(--text-dim)">|</span>
+        <label>Hex(00-FF): <input type="text" id="hexSingleByteInput" class="ide-input small" maxlength="2" style="width:48px;text-align:center;font-family:var(--editor-font)" value="${fmtByte(selVal)}" /></label>
+        <label>ASCII: <input type="text" id="hexSingleAsciiInput" class="ide-input small" maxlength="1" style="width:38px;text-align:center;font-family:var(--editor-font)" value="${selVal >= 32 && selVal <= 126 ? escapeHTML(String.fromCharCode(selVal)) : ""}" placeholder="·" /></label>
+        <button class="fmb-btn primary" id="btnHexApplyByte">バイト変更</button>
+        ${tab.hexPatches?.has(selOff) ? `<button class="fmb-btn" id="btnHexRevertByte">この1バイトを元に戻す</button>` : ""}
+        <span style="color:var(--text-muted);font-size:11px;margin-left:auto">💡 セルをクリックして 0-9 / A-F キーで直接16進入力・矢印キーで移動可能</span>
+      </div>` : ""}
+
+      <div class="hex-scroll-area" id="hexGridScroll" tabindex="0">
+        <div class="hex-header-row">
+          <span>OFFSET</span>
+          <span>00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F</span>
+          <span style="padding-left:8px">ASCII</span>
+        </div>
+        ${sliceLen > 0 ? rowsHTML.join("") : `<div style="padding:18px;color:var(--text-dim)">(0 バイトの空ファイルです)</div>`}
+      </div>
+    `;
+
+    $("stCursor").textContent = `Offset ${fmtHex8(selOff)}`;
+
+    if (canReturnNormal) {
+      $("btnHexBackNormal").onclick = () => openFile(tab.path, 0, 1, { forceHex: false });
+    }
+    $("btnHexReveal").onclick = () => revealInExplorer(tab.path);
+    $("btnHexSave").onclick = () => saveActiveFile();
+    $("btnHexDiscard").onclick = () => {
+      tab.hexPatches?.clear();
+      tab.hexPendingNibble = null;
+      renderTabs();
+      renderBinaryHexSurface(tab);
+      toast("未保存のバイナリ変更を破棄しました");
+    };
+
+    $("btnHexFirst").onclick = () => loadHexPage(tab, 0, true);
+    $("btnHexPrev").onclick = () => loadHexPage(tab, Math.max(0, startOff - HEX_PAGE_SIZE), true);
+    $("btnHexNext").onclick = () => loadHexPage(tab, startOff + HEX_PAGE_SIZE, true);
+    $("btnHexLast").onclick = () => loadHexPage(tab, Math.max(0, Math.floor(Math.max(0, total - 1) / HEX_PAGE_SIZE) * HEX_PAGE_SIZE), true);
+
+    const doJump = async () => {
+      const raw = ($("hexJumpInput").value || "").trim();
+      if (!raw) return;
+      const parsed = raw.toLowerCase().startsWith("0x") ? parseInt(raw, 16) : parseInt(raw, 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        toast("有効なオフセット (例: 0x100 または 256) を入力してください");
+        return;
+      }
+      const clamped = Math.min(Math.max(0, total - 1), parsed);
+      tab.hexSelectedOffset = clamped;
+      const pageBase = Math.floor(clamped / HEX_PAGE_SIZE) * HEX_PAGE_SIZE;
+      await loadHexPage(tab, pageBase, true);
+    };
+    $("btnHexJump").onclick = doJump;
+    $("hexJumpInput").onkeydown = (e) => { if (e.key === "Enter") doJump(); };
+
+    $("hexSearchInput").oninput = (e) => {
+      tab.hexSearch = e.target.value;
+      const nextMatches = computeHexSearchMatches(tab);
+      box.querySelectorAll(".hex-byte-cell").forEach((el) => {
+        const off = parseInt(el.dataset.hexOff, 10);
+        el.classList.toggle("match", nextMatches.has(off));
+      });
+    };
+
+    if (sliceLen > 0) {
+      const applyManualByte = () => {
+        const rawHex = ($("hexSingleByteInput").value || "").trim();
+        if (!/^[0-9a-fA-F]{1,2}$/.test(rawHex)) {
+          toast("00 〜 FF の16進数で入力してください");
+          return;
+        }
+        setHexBytePatch(tab, selOff, parseInt(rawHex, 16));
+        tab.hexPendingNibble = null;
+        renderTabs();
+        renderBinaryHexSurface(tab);
+      };
+      $("btnHexApplyByte").onclick = applyManualByte;
+      $("hexSingleByteInput").onkeydown = (e) => { if (e.key === "Enter") applyManualByte(); };
+      $("hexSingleAsciiInput").oninput = (e) => {
+        const ch = e.target.value;
+        if (ch && ch.length === 1) {
+          $("hexSingleByteInput").value = fmtByte(ch.charCodeAt(0) & 0xff);
+        }
+      };
+      $("hexSingleAsciiInput").onkeydown = (e) => { if (e.key === "Enter") applyManualByte(); };
+      const btnRev = $("btnHexRevertByte");
+      if (btnRev) {
+        btnRev.onclick = () => {
+          tab.hexPatches?.delete(selOff);
+          tab.hexPendingNibble = null;
+          renderTabs();
+          renderBinaryHexSurface(tab);
+        };
+      }
+    }
+
+    const gridEl = $("hexGridScroll");
+    gridEl.addEventListener("click", (e) => {
+      const cell = e.target.closest("[data-hex-off]");
+      if (!cell) return;
+      const prevScroll = gridEl.scrollTop;
+      tab.hexSelectedOffset = parseInt(cell.dataset.hexOff, 10);
+      tab.hexPendingNibble = null;
+      renderBinaryHexSurface(tab);
+      const refreshedGrid = $("hexGridScroll");
+      if (refreshedGrid) {
+        refreshedGrid.scrollTop = prevScroll;
+        refreshedGrid.focus({ preventScroll: true });
+      }
+    });
+
+    gridEl.addEventListener("keydown", async (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || sliceLen === 0) return;
+      const prevScroll = gridEl.scrollTop;
+
+      // Direct Hex Nibble Typing (0-9, A-F)
+      if (/^[0-9a-fA-F]$/.test(e.key)) {
+        e.preventDefault();
+        if (tab.hexPendingNibble === null) {
+          tab.hexPendingNibble = e.key.toUpperCase();
+        } else {
+          const byteVal = parseInt(tab.hexPendingNibble + e.key, 16);
+          setHexBytePatch(tab, selOff, byteVal);
+          tab.hexPendingNibble = null;
+          if (selOff + 1 < startOff + sliceLen) {
+            tab.hexSelectedOffset = selOff + 1;
+          }
+          renderTabs();
+        }
+        renderBinaryHexSurface(tab);
+        const g2 = $("hexGridScroll");
+        if (g2) { g2.scrollTop = prevScroll; g2.focus({ preventScroll: true }); }
+        return;
+      }
+
+      if (e.key === "Escape") {
+        tab.hexPendingNibble = null;
+        renderBinaryHexSurface(tab);
+        return;
+      }
+
+      if (e.key === "Backspace" || e.key === "Delete") {
+        e.preventDefault();
+        tab.hexPendingNibble = null;
+        if (tab.hexPatches?.has(selOff)) {
+          tab.hexPatches.delete(selOff);
+          renderTabs();
+          renderBinaryHexSurface(tab);
+          const g2 = $("hexGridScroll");
+          if (g2) { g2.scrollTop = prevScroll; g2.focus({ preventScroll: true }); }
+        }
+        return;
+      }
+
+      const deltaMap = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -16, ArrowDown: 16 };
+      if (deltaMap[e.key] !== undefined) {
+        e.preventDefault();
+        tab.hexPendingNibble = null;
+        const nextOff = Math.max(0, Math.min(total - 1, selOff + deltaMap[e.key]));
+        tab.hexSelectedOffset = nextOff;
+        if (nextOff < startOff || nextOff >= startOff + sliceLen) {
+          await loadHexPage(tab, Math.floor(nextOff / HEX_PAGE_SIZE) * HEX_PAGE_SIZE, true);
+        } else {
+          renderBinaryHexSurface(tab);
+        }
+        const g2 = $("hexGridScroll");
+        if (g2) { g2.scrollTop = prevScroll; g2.focus({ preventScroll: true }); }
+      }
+    });
+  }
+
+  // -------------------- RAINBOW CSV PARSER, SERIALIZER & TABLE EDITOR --------------------
+  function detectCSVSeparator(path, content) {
+    if ((path || "").toLowerCase().endsWith(".tsv")) return "\t";
+    const firstLine = (content || "").split(/\r?\n/)[0] || "";
+    const tabs = (firstLine.match(/\t/g) || []).length;
+    const commas = (firstLine.match(/,/g) || []).length;
+    return tabs > commas ? "\t" : ",";
+  }
+
+  function parseCSVGrid(text, sep = ",") {
+    if (!text) return [[""]];
+    const rows = [];
+    let curRow = [];
+    let field = "";
+    let inQuotes = false;
+    const n = text.length;
+
+    for (let i = 0; i < n; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+        continue;
+      }
+
+      if (ch === '"' && field.length === 0) {
+        inQuotes = true;
+        continue;
+      }
+      if (ch === sep) {
+        curRow.push(field);
+        field = "";
+        continue;
+      }
+      if (ch === "\r") {
+        if (text[i + 1] === "\n") i++;
+        curRow.push(field);
+        rows.push(curRow);
+        curRow = [];
+        field = "";
+        continue;
+      }
+      if (ch === "\n") {
+        curRow.push(field);
+        rows.push(curRow);
+        curRow = [];
+        field = "";
+        continue;
+      }
+      field += ch;
+    }
+
+    // Flush last row unless file ended cleanly on a trailing newline
+    if (inQuotes || field.length > 0 || curRow.length > 0) {
+      curRow.push(field);
+      rows.push(curRow);
+    }
+    if (rows.length === 0) return [[""]];
+    return rows;
+  }
+
+  function serializeCSVGrid(rows, sep = ",") {
+    if (!rows || rows.length === 0) return "";
+    const escapeCell = (val) => {
+      const s = val == null ? "" : String(val);
+      if (s.includes(sep) || s.includes('"') || s.includes("\n") || s.includes("\r")) {
+        return '"' + s.replace(/"/g, '""') + '"';
+      }
+      return s;
+    };
+    return rows.map((row) => row.map(escapeCell).join(sep)).join("\n") + "\n";
+  }
+
+  function renderCsvTableSurface(tab) {
+    const box = $("specialFileView");
+    const sep = tab.csvSep || detectCSVSeparator(tab.path, tab.content);
+    const grid = parseCSVGrid(tab.content, sep);
+    const colCount = Math.max(1, grid.reduce((m, r) => Math.max(m, r.length), 0));
+
+    // Normalize every row to colCount columns
+    for (const r of grid) {
+      while (r.length < colCount) r.push("");
+    }
+    const headerRow = grid[0] || new Array(colCount).fill("");
+    const filterQ = (tab.csvFilter || "").toLowerCase().trim();
+
+    const matchingIndices = [];
+    for (let rIdx = 1; rIdx < grid.length; rIdx++) {
+      if (!filterQ || grid[rIdx].some((cell) => cell.toLowerCase().includes(filterQ))) {
+        matchingIndices.push(rIdx);
+      }
+    }
+
+    const totalPages = Math.max(1, Math.ceil(matchingIndices.length / CSV_ROWS_PER_PAGE));
+    tab.csvPage = Math.max(0, Math.min(tab.csvPage || 0, totalPages - 1));
+    const pageStart = tab.csvPage * CSV_ROWS_PER_PAGE;
+    const visibleRowIndices = matchingIndices.slice(pageStart, pageStart + CSV_ROWS_PER_PAGE);
+
+    const legendHTML = headerRow
+      .map(
+        (h, cIdx) => `
+          <span class="csv-legend-chip csv-c${cIdx % 8}">
+            <strong>● C${cIdx + 1}:</strong> ${escapeHTML(h || `(列 ${cIdx + 1})`)}
+          </span>
+        `
+      )
+      .join("");
+
+    const thsHTML = headerRow
+      .map(
+        (h, cIdx) => `
+          <th style="border-top: 3px solid var(--csv-col-${cIdx % 8})">
+            <div class="csv-th-inner">
+              <span class="csv-col-badge csv-c${cIdx % 8}">C${cIdx + 1}</span>
+              <input
+                type="text"
+                class="csv-hdr-input csv-c${cIdx % 8}"
+                data-csv-r="0"
+                data-csv-c="${cIdx}"
+                value="${escapeHTML(h)}"
+                placeholder="列名..."
+              />
+              ${colCount > 1 ? `<button class="csv-col-del" data-del-col="${cIdx}" title="この列 (C${cIdx + 1}) を削除">✕</button>` : ""}
+            </div>
+          </th>
+        `
+      )
+      .join("");
+
+    const trsHTML = visibleRowIndices
+      .map((realRowIdx) => {
+        const row = grid[realRowIdx];
+        const tds = row
+          .map(
+            (val, cIdx) => `
+              <td style="background: rgba(255,255,255,${cIdx % 2 === 0 ? "0.012" : "0"})">
+                <input
+                  type="text"
+                  class="csv-cell-input csv-c${cIdx % 8}"
+                  data-csv-r="${realRowIdx}"
+                  data-csv-c="${cIdx}"
+                  value="${escapeHTML(val)}"
+                />
+              </td>
+            `
+          )
+          .join("");
+        return `
+          <tr>
+            <td class="csv-rownum-cell">
+              <div class="csv-rownum-wrap">
+                <button class="csv-row-del" data-del-row="${realRowIdx}" title="行 #${realRowIdx} を削除">✕</button>
+                <span>${realRowIdx}</span>
+              </div>
+            </td>
+            ${tds}
+          </tr>
+        `;
+      })
+      .join("");
+
+    const pagerHTML = totalPages > 1
+      ? `
+        <div class="sfv-toolbar" style="padding:4px 12px">
+          <span style="color:var(--text-muted)">表示行: ${pageStart + 1} – ${Math.min(matchingIndices.length, pageStart + CSV_ROWS_PER_PAGE)} / 全 ${matchingIndices.length} 行</span>
+          <div class="sfv-title-group">
+            <button class="fmb-btn" id="btnCsvPrevPage" ${tab.csvPage === 0 ? "disabled" : ""}>◀ 前の200行</button>
+            <span class="sfv-pill">ページ ${tab.csvPage + 1} / ${totalPages}</span>
+            <button class="fmb-btn" id="btnCsvNextPage" ${tab.csvPage >= totalPages - 1 ? "disabled" : ""}>▶ 次の200行</button>
+          </div>
+        </div>
+      `
+      : "";
+
+    box.innerHTML = `
+      <div class="csv-legend-strip">${legendHTML}</div>
+      ${pagerHTML}
+      <div class="csv-table-scroll">
+        <table class="csv-grid-table">
+          <thead>
+            <tr>
+              <th class="csv-rownum-hdr">#</th>
+              ${thsHTML}
+            </tr>
+          </thead>
+          <tbody>
+            ${trsHTML || `<tr><td colspan="${colCount + 1}" style="padding:18px;color:var(--text-dim);text-align:center">${filterQ ? "条件に一致する行がありません" : "データ行がありません — 上部の「+ 行を追加」で追加できます"}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    // Live cell mutation WITHOUT rebuilding table DOM so IME & cursor focus stay uninterrupted!
+    box.querySelectorAll("input[data-csv-r]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const r = parseInt(inp.dataset.csvR, 10);
+        const c = parseInt(inp.dataset.csvC, 10);
+        grid[r][c] = inp.value;
+        tab.content = serializeCSVGrid(grid, sep);
+        renderTabs();
+        if (r === 0) {
+          const chips = box.querySelectorAll(".csv-legend-chip");
+          if (chips[c]) {
+            chips[c].innerHTML = `<strong>● C${c + 1}:</strong> ${escapeHTML(inp.value || `(列 ${c + 1})`)}`;
+          }
+        }
+        if (state.splitOpen && state.secondaryPath === tab.path) {
+          renderSecondarySplit();
+        }
+      });
+
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          const r = parseInt(inp.dataset.csvR, 10);
+          const c = parseInt(inp.dataset.csvC, 10);
+          const next = box.querySelector(`input[data-csv-r="${r + 1}"][data-csv-c="${c}"]`);
+          if (next) {
+            next.focus();
+            next.select();
+          }
+        }
+      });
+    });
+
+    box.querySelectorAll("[data-del-row]").forEach((btn) => {
+      btn.onclick = () => {
+        const r = parseInt(btn.dataset.delRow, 10);
+        grid.splice(r, 1);
+        tab.content = serializeCSVGrid(grid, sep);
+        renderTabs();
+        renderFileModeBar(tab);
+        renderCsvTableSurface(tab);
+      };
+    });
+
+    box.querySelectorAll("[data-del-col]").forEach((btn) => {
+      btn.onclick = async () => {
+        const c = parseInt(btn.dataset.delCol, 10);
+        const ok = await askConfirmModal({
+          title: "CSV 列の削除",
+          message: `列 C${c + 1} ('${headerRow[c] || ""}') をすべての行から削除しますか？`,
+          okLabel: "列を削除",
+          danger: true,
+        });
+        if (!ok) return;
+        for (const row of grid) {
+          row.splice(c, 1);
+        }
+        tab.content = serializeCSVGrid(grid, sep);
+        renderTabs();
+        renderFileModeBar(tab);
+        renderCsvTableSurface(tab);
+      };
+    });
+
+    const prevBtn = $("btnCsvPrevPage");
+    if (prevBtn) prevBtn.onclick = () => { tab.csvPage--; renderCsvTableSurface(tab); };
+    const nextBtn = $("btnCsvNextPage");
+    if (nextBtn) nextBtn.onclick = () => { tab.csvPage++; renderCsvTableSurface(tab); };
+  }
+
+  // -------------------- STRICT RFC 8259 LIVE JSON VALIDATOR & TREE VIEW --------------------
+  function offsetToLineCol(src, offset) {
+    let line = 1;
+    let col = 1;
+    const lim = Math.max(0, Math.min(offset, src.length));
+    for (let i = 0; i < lim; i++) {
+      if (src[i] === "\n") {
+        line++;
+        col = 1;
+      } else {
+        col++;
+      }
+    }
+    return { line, col };
+  }
+
+  function validateJSONStrict(src) {
+    const n = src.length;
+    let pos = 0;
+
+    const fail = (atPos, message) => {
+      const { line, col } = offsetToLineCol(src, atPos);
+      return { valid: false, line, col, message };
+    };
+
+    const skipWS = () => {
+      while (pos < n) {
+        const c = src[pos];
+        if (c === " " || c === "\t" || c === "\r" || c === "\n") {
+          pos++;
+          continue;
+        }
+        // Detect JS-style comments explicitly with crystal-clear Japanese explanation!
+        if (c === "/" && (src[pos + 1] === "/" || src[pos + 1] === "*")) {
+          throw fail(pos, "JSON 記法 (RFC 8259) ではコメント (// や /* */) は使用できません。コメントを削除してください。");
+        }
+        break;
+      }
+    };
+
+    const parseString = (forKey = false) => {
+      const startPos = pos;
+      pos++; // consume opening '"'
+      while (pos < n) {
+        const ch = src[pos];
+        if (ch === '"') {
+          pos++;
+          return;
+        }
+        if (ch === "\\") {
+          pos++;
+          if (pos >= n) {
+            throw fail(startPos, "エスケープシーケンス (\\) の途中で文字列が終了しています。");
+          }
+          const esc = src[pos];
+          if ('"\\/bfnrt'.includes(esc)) {
+            pos++;
+            continue;
+          }
+          if (esc === "u") {
+            const hex4 = src.slice(pos + 1, pos + 5);
+            if (!/^[0-9a-fA-F]{4}$/.test(hex4)) {
+              throw fail(pos - 1, `無効な Unicode エスケープ '\\u${hex4}' です (4桁の16進数 \\uXXXX が必要です)。`);
+            }
+            pos += 5;
+            continue;
+          }
+          throw fail(pos - 1, `無効なエスケープ文字 '\\${esc}' です (JSON で有効なのは \\", \\\\, \\/, \\b, \\f, \\n, \\r, \\t, \\uXXXX のみ)。`);
+        }
+        const code = ch.charCodeAt(0);
+        if (code < 0x20) {
+          if (ch === "\n" || ch === "\r") {
+            throw fail(startPos, `${forKey ? "キー名" : "文字列"}がダブルクォート (") で閉じられないまま改行されています。`);
+          }
+          throw fail(pos, `文字列内に生の制御文字 (0x${code.toString(16).padStart(2, "0")}) は含められません (\\t や \\n にエスケープしてください)。`);
+        }
+        pos++;
+      }
+      throw fail(startPos, `${forKey ? "キー名" : "文字列"}の終端ダブルクォート (") がありません。`);
+    };
+
+    const parseNumber = () => {
+      const startPos = pos;
+      if (src[pos] === "-") pos++;
+      if (pos >= n || src[pos] < "0" || src[pos] > "9") {
+        throw fail(startPos, "数値の記法が不正です ('-' の後に数字がありません)。");
+      }
+      if (src[pos] === "0") {
+        pos++;
+        if (pos < n && src[pos] >= "0" && src[pos] <= "9") {
+          throw fail(startPos, "JSON の数値では先頭のゼロ (例: 01) は許可されていません。");
+        }
+      } else {
+        while (pos < n && src[pos] >= "0" && src[pos] <= "9") pos++;
+      }
+      if (pos < n && src[pos] === ".") {
+        pos++;
+        if (pos >= n || src[pos] < "0" || src[pos] > "9") {
+          throw fail(pos - 1, "小数点 (.) の後には1桁以上の数字が必要です。");
+        }
+        while (pos < n && src[pos] >= "0" && src[pos] <= "9") pos++;
+      }
+      if (pos < n && (src[pos] === "e" || src[pos] === "E")) {
+        pos++;
+        if (pos < n && (src[pos] === "+" || src[pos] === "-")) pos++;
+        if (pos >= n || src[pos] < "0" || src[pos] > "9") {
+          throw fail(startPos, "指数表記 (e/E) の後には数字が必要です。");
+        }
+        while (pos < n && src[pos] >= "0" && src[pos] <= "9") pos++;
+      }
+    };
+
+    const parseObject = () => {
+      const openPos = pos;
+      pos++; // '{'
+      skipWS();
+      if (pos < n && src[pos] === "}") {
+        pos++;
+        return;
+      }
+      while (true) {
+        skipWS();
+        if (pos >= n) {
+          throw fail(openPos, "オブジェクト '{' が '}' で閉じられていません。");
+        }
+        const ch = src[pos];
+        if (ch === "'") {
+          throw fail(pos, "JSON ではシングルクォート (') は使用できません。キーはダブルクォート (\") で囲んでください。");
+        }
+        if (ch !== '"') {
+          let j = pos;
+          while (j < n && /[a-zA-Z0-9_$]/.test(src[j])) j++;
+          const ident = src.slice(pos, j);
+          if (ident) {
+            throw fail(pos, `オブジェクトのキー '${ident}' がクォートされていません。"${ident}": のようにダブルクォートで囲んでください。`);
+          }
+          throw fail(pos, `オブジェクトのキー（"key"）が期待される位置に '${ch}' があります。`);
+        }
+        parseString(true);
+        skipWS();
+        if (pos >= n || src[pos] !== ":") {
+          throw fail(pos, "オブジェクトのキーの後にはコロン (:) が必要です。");
+        }
+        pos++; // ':'
+        skipWS();
+        if (pos >= n) {
+          throw fail(pos, "コロン (:) の後に値が記述されていません。");
+        }
+        parseValue();
+        skipWS();
+        if (pos >= n) {
+          throw fail(openPos, "オブジェクト '{' が '}' で閉じられていません。");
+        }
+        if (src[pos] === "}") {
+          pos++;
+          return;
+        }
+        if (src[pos] === ",") {
+          const commaPos = pos;
+          pos++;
+          skipWS();
+          if (pos < n && src[pos] === "}") {
+            throw fail(commaPos, "オブジェクト末尾のカンマ (,) は JSON 記法 (RFC 8259) では許可されていません。");
+          }
+          continue;
+        }
+        throw fail(pos, `プロパティの後にカンマ (,) または '}' が必要です ('${src[pos]}' が見つかりました)。`);
+      }
+    };
+
+    const parseArray = () => {
+      const openPos = pos;
+      pos++; // '['
+      skipWS();
+      if (pos < n && src[pos] === "]") {
+        pos++;
+        return;
+      }
+      while (true) {
+        skipWS();
+        if (pos >= n) {
+          throw fail(openPos, "配列 '[' が ']' で閉じられていません。");
+        }
+        parseValue();
+        skipWS();
+        if (pos >= n) {
+          throw fail(openPos, "配列 '[' が ']' で閉じられていません。");
+        }
+        if (src[pos] === "]") {
+          pos++;
+          return;
+        }
+        if (src[pos] === ",") {
+          const commaPos = pos;
+          pos++;
+          skipWS();
+          if (pos < n && src[pos] === "]") {
+            throw fail(commaPos, "配列末尾のカンマ (,) は JSON 記法 (RFC 8259) では許可されていません。");
+          }
+          continue;
+        }
+        throw fail(pos, `配列要素の後にカンマ (,) または ']' が必要です ('${src[pos]}' が見つかりました)。`);
+      }
+    };
+
+    const parseValue = () => {
+      skipWS();
+      if (pos >= n) {
+        throw fail(pos, "JSON の値が期待される位置でファイルが終了しています。");
+      }
+      const ch = src[pos];
+      if (ch === "{") return parseObject();
+      if (ch === "[") return parseArray();
+      if (ch === '"') return parseString(false);
+      if (ch === "'") {
+        throw fail(pos, "JSON ではシングルクォート (') は使用できません。文字列はダブルクォート (\") で囲んでください。");
+      }
+      if (ch === "+") {
+        throw fail(pos, "JSON の数値では先頭のプラス記号 (+) は使用できません。");
+      }
+      if (ch === "-" || (ch >= "0" && ch <= "9")) return parseNumber();
+      if (src.startsWith("true", pos) && !/[a-zA-Z0-9_$]/.test(src[pos + 4] || "")) {
+        pos += 4;
+        return;
+      }
+      if (src.startsWith("false", pos) && !/[a-zA-Z0-9_$]/.test(src[pos + 5] || "")) {
+        pos += 5;
+        return;
+      }
+      if (src.startsWith("null", pos) && !/[a-zA-Z0-9_$]/.test(src[pos + 4] || "")) {
+        pos += 4;
+        return;
+      }
+
+      let j = pos;
+      while (j < n && /[a-zA-Z0-9_$]/.test(src[j])) j++;
+      const ident = src.slice(pos, j);
+      if (ident === "undefined") {
+        throw fail(pos, "'undefined' は JSON では無効です。null を使用するかプロパティ自体を省略してください。");
+      }
+      if (ident === "NaN" || ident === "Infinity") {
+        throw fail(pos, `'${ident}' は JSON (RFC 8259) では無効な数値リテラルです。`);
+      }
+      if (ident === "True" || ident === "False" || ident === "None") {
+        throw fail(pos, `'${ident}' は無効です。小文字の true / false / null を使用してください。`);
+      }
+      if (ident) {
+        throw fail(pos, `不正なトークン '${ident}' です (文字列の場合は "${ident}" のようにダブルクォートで囲んでください)。`);
+      }
+      throw fail(pos, `予期しない文字 '${ch}' があります。`);
+    };
+
+    try {
+      // Optional UTF-8 BOM check
+      if (src.charCodeAt(0) === 0xfeff) {
+        return fail(0, "先頭に UTF-8 BOM (0xFEFF) が含まれています。RFC 8259 JSON では BOM なしの UTF-8 を使用してください。");
+      }
+      skipWS();
+      if (pos >= n) {
+        return fail(0, "JSON が空です。オブジェクト {...} や配列 [...] などの JSON 値を記述してください。");
+      }
+      parseValue();
+      skipWS();
+      if (pos < n) {
+        return fail(pos, `ルートの JSON 値の後に余分な文字 '${src[pos]}' があります (1ファイルにつき1つのルート要素のみ有効です)。`);
+      }
+      const parsed = JSON.parse(src);
+      let summary = typeof parsed;
+      if (parsed === null) summary = "null";
+      else if (Array.isArray(parsed)) summary = `Array (${parsed.length} 要素)`;
+      else if (typeof parsed === "object") summary = `Object (${Object.keys(parsed).length} プロパティ)`;
+      else if (typeof parsed === "string") summary = `String (${parsed.length} 文字)`;
+      else if (typeof parsed === "number") summary = `Number (${parsed})`;
+      else if (typeof parsed === "boolean") summary = `Boolean (${parsed})`;
+      return { valid: true, value: parsed, summary };
+    } catch (errObj) {
+      if (errObj && errObj.valid === false) return errObj;
+      return fail(pos, errObj?.message || "JSON 構文エラー");
+    }
+  }
+
+  function updateJSONValidationForTab(tab) {
+    if (!tab || tab.fileKind !== "json") return;
+    const st = validateJSONStrict(tab.content || "");
+    tab.jsonStatus = st;
+    if (st.valid) {
+      delete state.clientDiagnostics[tab.path];
+    } else {
+      state.clientDiagnostics[tab.path] = [
+        {
+          file: tab.path,
+          severity: "error",
+          code: "JSON_SYNTAX",
+          message: st.message,
+          span: {
+            start: { line: st.line, column: st.col },
+            end: { line: st.line, column: st.col + 1 },
+          },
+        },
+      ];
+    }
+    renderFileModeBar(tab);
+    renderDiagnostics();
+  }
+
+  function buildJSONTreeHTML(val, keyLabel, depth) {
+    const keyHTML = keyLabel !== null
+      ? `<span class="tok-lbl">"${escapeHTML(String(keyLabel))}"</span>: `
+      : "";
+    if (val === null) {
+      return `<div>${keyHTML}<span class="tok-kw">null</span></div>`;
+    }
+    if (typeof val === "boolean") {
+      return `<div>${keyHTML}<span class="tok-kw">${val}</span></div>`;
+    }
+    if (typeof val === "number") {
+      return `<div>${keyHTML}<span class="tok-num">${val}</span></div>`;
+    }
+    if (typeof val === "string") {
+      return `<div>${keyHTML}<span class="tok-str">"${escapeHTML(val)}"</span></div>`;
+    }
+    if (Array.isArray(val)) {
+      if (val.length === 0) return `<div>${keyHTML}[]</div>`;
+      const openAttr = depth < 2 ? " open" : "";
+      const children = val.slice(0, 200).map((item, idx) => buildJSONTreeHTML(item, idx, depth + 1)).join("");
+      return `
+        <details${openAttr}>
+          <summary class="json-tree-summary">${keyHTML}<span style="color:var(--text-muted)">Array [${val.length}]</span></summary>
+          <div class="json-tree-node">${children}</div>
+        </details>
+      `;
+    }
+    if (typeof val === "object") {
+      const keys = Object.keys(val);
+      if (keys.length === 0) return `<div>${keyHTML}{}</div>`;
+      const openAttr = depth < 2 ? " open" : "";
+      const children = keys.slice(0, 200).map((k) => buildJSONTreeHTML(val[k], k, depth + 1)).join("");
+      return `
+        <details${openAttr}>
+          <summary class="json-tree-summary">${keyHTML}<span style="color:var(--text-muted)">Object {${keys.length}}</span></summary>
+          <div class="json-tree-node">${children}</div>
+        </details>
+      `;
+    }
+    return `<div>${keyHTML}${escapeHTML(String(val))}</div>`;
+  }
+
+  // ==================== HEX PACKAGE MANAGER (VS CODE EXTENSIONS MARKETPLACE) ====================
+  async function loadPackageCatalog() {
+    const res = await api("/api/packages/catalog");
+    state.pkgCatalog = res.catalog || [];
+    renderInstalledPackages();
+    renderCatalogPackages();
+  }
+
+  function findOrBuildPackageMeta(pkgName) {
+    const found = state.pkgCatalog.find((p) => p.name === pkgName);
+    if (found) return found;
+
+    const constraint = state.config.dependencies?.[pkgName] || state.config.devDependencies?.[pkgName] || ">= 1.0.0";
+    const isDev = Boolean(state.config.devDependencies?.[pkgName]);
+    return {
+      name: pkgName,
+      displayName: pkgName,
+      version: constraint.replace(/[^0-9.]/g, "").slice(0, 8) || "1.0.0",
+      constraint,
+      publisher: "hex.pm community",
+      verified: false,
+      downloads: "—",
+      rating: "—",
+      license: "Apache-2.0 / MIT",
+      gleamVersion: ">= 1.0.0",
+      repository: `https://hex.pm/packages/${pkgName}`,
+      hexUrl: `https://hex.pm/packages/${pkgName}`,
+      targetSupport: "universal",
+      targetNotes: "gleam.toml に手動定義されているパッケージです。",
+      category: isDev ? "Dev Dependency" : "Custom Dependency",
+      tags: [pkgName, "hex"],
+      iconGlyph: "📦",
+      iconColor: "#3d4f66",
+      description: `gleam.toml に登録されているカスタム依存パッケージ (${constraint})。`,
+      overview: `${pkgName} は現在のプロジェクトの gleam.toml (${isDev ? "[dev-dependencies]" : "[dependencies]"}) に登録されている Hex パッケージです。`,
+      features: ["gleam.toml によるバージョン制約管理: " + constraint],
+      primaryImport: `import ${pkgName.replace(/^gleam_/, "gleam/")}`,
+      modules: [
+        {
+          path: pkgName.replace(/^gleam_/, "gleam/"),
+          description: `${pkgName} のメインモジュール`,
+          signatures: [`import ${pkgName.replace(/^gleam_/, "gleam/")}`],
+        },
+      ],
+      exampleTitle: `${pkgName} のインポート例`,
+      exampleCode: `import ${pkgName.replace(/^gleam_/, "gleam/")}\n\npub fn main() {\n  Nil\n}\n`,
+      packageDeps: ["gleam_stdlib"],
+      changelog: [],
+    };
+  }
+
+  function getInstallState(pkgName) {
+    if (state.config.dependencies?.[pkgName]) {
+      return { installed: true, dev: false, constraint: state.config.dependencies[pkgName] };
+    }
+    if (state.config.devDependencies?.[pkgName]) {
+      return { installed: true, dev: true, constraint: state.config.devDependencies[pkgName] };
+    }
+    return { installed: false, dev: false, constraint: "" };
+  }
+
+  function targetLabelInfo(support) {
+    if (support === "erlang") return { cls: "beam", short: "BEAM", full: "⚡ BEAM (Erlang/OTP) 専用" };
+    if (support === "javascript") return { cls: "js", short: "JS", full: "🟨 JavaScript (ESM) 専用" };
+    return { cls: "universal", short: "BOTH", full: "🌐 Universal (BEAM + JavaScript 両対応)" };
+  }
+
+  function createSidebarExtensionCard(pkg, inst) {
+    const card = document.createElement("div");
+    const isSelected = state.activePath === `pkg:${pkg.name}`;
+    card.className = "ext-card" + (isSelected ? " selected" : "");
+
+    const tInfo = targetLabelInfo(pkg.targetSupport);
+    const verifiedHTML = pkg.verified ? '<span class="ext-verified" title="公式 / 認証済みパブリッシャー">✓</span>' : "";
+    const actionHTML = inst.installed
+      ? `<span class="ext-installed-tag">${inst.dev ? "✓ Dev追加済" : "✓ 追加済"}</span>`
+      : `<button class="ext-install-btn" title="gleam.toml の dependencies に追加">追加</button>`;
+
+    card.innerHTML = `
+      <div class="ext-icon-tile" style="background:${escapeHTML(pkg.iconColor || "#3b5998")}">${escapeHTML(pkg.iconGlyph || "📦")}</div>
+      <div class="ext-card-main">
+        <div class="ext-card-title-row">
+          <span class="ext-card-name">${escapeHTML(pkg.displayName || pkg.name)}</span>
+          <span class="ext-card-dl">${pkg.downloads && pkg.downloads !== "—" ? "⬇ " + escapeHTML(pkg.downloads) : "v" + escapeHTML(pkg.version)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--text-dim)">
+          <span style="font-family:var(--editor-font)">${escapeHTML(pkg.name)}</span>
+          <span>·</span>
+          <span>v${escapeHTML(pkg.version)}</span>
+          <span class="target-pill ${tInfo.cls}" style="font-size:9.5px;padding:0 5px;margin-left:auto">${tInfo.short}</span>
+        </div>
+        <div class="ext-card-desc">${escapeHTML(pkg.description)}</div>
+        <div class="ext-card-footer">
+          <span class="ext-publisher">${verifiedHTML}<span>${escapeHTML(pkg.publisher || "hex.pm")}</span></span>
+          ${actionHTML}
+        </div>
+      </div>
+    `;
+
+    const installBtn = card.querySelector(".ext-install-btn");
+    if (installBtn) {
+      installBtn.onclick = (e) => {
+        e.stopPropagation();
+        updatePackage(pkg.name, pkg.constraint, false, false);
+      };
+    }
+
+    card.onclick = () => openPackageDetail(pkg.name);
+    return card;
+  }
+
+  function renderInstalledPackages() {
+    const box = $("installedPkgs");
+    if (!box) return;
+    box.innerHTML = "";
+    const entries = [
+      ...Object.keys(state.config.dependencies || {}),
+      ...Object.keys(state.config.devDependencies || {}),
+    ];
+    const countEl = $("installedPkgCount");
+    if (countEl) countEl.textContent = String(entries.length);
+
+    for (const name of entries) {
+      const pkg = findOrBuildPackageMeta(name);
+      const inst = getInstallState(name);
+      box.appendChild(createSidebarExtensionCard(pkg, inst));
+    }
+    if (entries.length === 0) {
+      box.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim);padding:4px">まだパッケージが追加されていません</div>';
+    }
+  }
+
+  function renderCatalogPackages() {
+    const box = $("catalogPkgs");
+    if (!box) return;
+    box.innerHTML = "";
+    const q = ($("pkgSearchInput").value || "").toLowerCase().trim();
+
+    let shown = 0;
+    for (const pkg of state.pkgCatalog) {
+      const inst = getInstallState(pkg.name);
+      if (state.pkgFilter === "installed" && !inst.installed) continue;
+      if (state.pkgFilter !== "all" && state.pkgFilter !== "installed" && pkg.targetSupport !== state.pkgFilter) continue;
+
+      if (q) {
+        const hay = [
+          pkg.name,
+          pkg.displayName,
+          pkg.category,
+          pkg.publisher,
+          pkg.description,
+          pkg.overview,
+          ...(pkg.tags || []),
+          ...(pkg.modules || []).map((m) => m.path),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+
+      shown++;
+      box.appendChild(createSidebarExtensionCard(pkg, inst));
+    }
+
+    const countEl = $("catalogPkgCount");
+    if (countEl) countEl.textContent = String(shown);
+    if (shown === 0) {
+      box.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim);padding:8px">条件に一致するパッケージが見つかりません。</div>';
+    }
+  }
+
+  function openPackageDetail(pkgName, subtab) {
+    saveCurrentTabScroll();
+    const tabPath = `pkg:${pkgName}`;
+    let tab = state.tabs.find((t) => t.path === tabPath);
+    if (!tab) {
+      tab = {
+        kind: "package",
+        path: tabPath,
+        pkgName,
+      };
+      state.tabs.push(tab);
+    }
+    if (subtab) state.activePkgSubtab = subtab;
+    state.activePath = tabPath;
+
+    setEditorOrPackageSurface(true);
+    renderTabs();
+    renderInstalledPackages();
+    renderCatalogPackages();
+    renderPackageDetailView(pkgName);
+    $("stLang").textContent = "Hex Package";
+  }
+
+  function renderPackageDetailView(pkgName) {
+    const pkg = findOrBuildPackageMeta(pkgName);
+    const inst = getInstallState(pkg.name);
+    const tInfo = targetLabelInfo(pkg.targetSupport);
+
+    $("breadcrumbs").innerHTML = [
+      "Hex.pm パッケージ",
+      pkg.category || "Library",
+      `${pkg.displayName || pkg.name} (v${pkg.version})`,
+    ]
+      .map((p) => `<span>${escapeHTML(p)}</span>`)
+      .join('<span style="opacity:0.45">›</span>');
+
+    const activeMode = state.config.target;
+    const modeCompatible =
+      pkg.targetSupport === "universal" || pkg.targetSupport === activeMode;
+
+    const actionsHTML = inst.installed
+      ? `
+        <span class="ext-installed-tag" style="padding:6px 10px;font-size:12px">
+          ✓ インストール済み (${inst.dev ? "dev-dependencies" : "dependencies"}: ${escapeHTML(inst.constraint)})
+        </span>
+        <button class="ext-btn-danger" id="extBtnUninstall">アンインストール (削除)</button>
+      `
+      : `
+        <button class="ext-btn-primary" id="extBtnInstall">+ インストール (dependencies に追加)</button>
+        <button class="ext-btn-secondary" id="extBtnInstallDev">+ Dev依存として追加 (dev-dependencies)</button>
+      `;
+
+    const subtab = state.activePkgSubtab || "details";
+    let mainTabHTML = "";
+
+    if (subtab === "details") {
+      const overviewParagraphs = (pkg.overview || pkg.description || "")
+        .split("\n\n")
+        .map((p) => `<p class="ext-doc-p">${escapeHTML(p)}</p>`)
+        .join("");
+
+      const featuresHTML = (pkg.features || [])
+        .map((f) => `<li>${escapeHTML(f)}</li>`)
+        .join("");
+
+      const modeWarningHTML = !modeCompatible
+        ? `<div style="margin-top:8px">
+             <button class="ext-btn-secondary" id="extBtnSwitchCompatibleMode">
+               ⇄ このパッケージに対応する ${pkg.targetSupport === "erlang" ? "BEAM (Erlang) モード" : "JavaScript モード"} へ切り替える
+             </button>
+           </div>`
+        : `<div style="margin-top:6px;color:var(--ok-green);font-size:12px">✓ 現在選択中のモード（${activeMode === "javascript" ? "JavaScript Mode" : "BEAM Mode"}）でそのまま利用可能です。</div>`;
+
+      const tomlSnippet = `[dependencies]\n${pkg.name} = "${pkg.constraint}"`;
+
+      mainTabHTML = `
+        <div class="ext-doc-section">
+          <h3>どんなパッケージ・拡張機能か（概要）</h3>
+          ${overviewParagraphs}
+        </div>
+
+        ${featuresHTML ? `
+        <div class="ext-doc-section">
+          <h3>主な機能・特徴</h3>
+          <ul class="ext-feature-list">${featuresHTML}</ul>
+        </div>` : ""}
+
+        <div class="ext-doc-section">
+          <h3>ターゲットモード互換性（JavaScript モード / BEAM モード）</h3>
+          <div class="ext-target-callout">
+            <div style="font-weight:600;margin-bottom:4px">${tInfo.full}</div>
+            <div>${escapeHTML(pkg.targetNotes || "")}</div>
+            ${modeWarningHTML}
+          </div>
+        </div>
+
+        <div class="ext-doc-section">
+          <h3>クイックスタート（gleam.toml & インポート設定）</h3>
+          <div class="ext-code-card">
+            <div class="ext-code-hdr">
+              <span>gleam.toml</span>
+              <button class="mini-btn" id="extCopyTomlBtn">📋 コピー</button>
+            </div>
+            <pre class="ext-code-pre">${tomlSnippet.split("\n").map((l) => highlightTomlLine(l)).join("\n")}</pre>
+          </div>
+        </div>
+      `;
+    } else if (subtab === "modules") {
+      const mods = pkg.modules || [];
+      mainTabHTML = `
+        <div class="ext-doc-section">
+          <h3>提供モジュールと主要 API シグネチャ (${mods.length} モジュール)</h3>
+          <p class="ext-doc-p">このパッケージをインストールすると、以下のモジュールを <code>import</code> して型補完・ホバー検査付きで利用できます。</p>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            ${mods
+              .map(
+                (m, idx) => `
+              <div class="ext-module-card">
+                <div class="ext-code-hdr">
+                  <strong style="color:var(--text-main);font-family:var(--editor-font)">import ${escapeHTML(m.path)}</strong>
+                  <button class="mini-btn ext-copy-mod-btn" data-mod-import="import ${escapeHTML(m.path)}" data-idx="${idx}">📋 import をコピー</button>
+                </div>
+                <div style="padding:10px 14px;font-size:12.5px;color:var(--text-muted);border-bottom:1px solid var(--border)">
+                  ${escapeHTML(m.description || "")}
+                </div>
+                <pre class="ext-code-pre">${(m.signatures || []).map((s) => highlightGleamLine(s)).join("\n")}</pre>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    } else if (subtab === "examples") {
+      const code = pkg.exampleCode || "";
+      mainTabHTML = `
+        <div class="ext-doc-section">
+          <h3>${escapeHTML(pkg.exampleTitle || pkg.name + " の実践サンプルコード")}</h3>
+          <div class="ext-code-card">
+            <div class="ext-code-hdr">
+              <span>src/${escapeHTML(pkg.name)}_demo.gleam</span>
+              <div style="display:flex;gap:6px">
+                <button class="mini-btn" id="extBtnCopyExample">📋 コードをコピー</button>
+                <button class="mini-btn" id="extBtnOpenExampleInEditor">✦ サンプルをエディタタブで開く</button>
+              </div>
+            </div>
+            <pre class="ext-code-pre">${code.split("\n").map((l) => highlightGleamLine(l)).join("\n")}</pre>
+          </div>
+        </div>
+      `;
+    } else if (subtab === "changelog") {
+      const deps = pkg.packageDeps || [];
+      const logs = pkg.changelog || [];
+      mainTabHTML = `
+        <div class="ext-doc-section">
+          <h3>依存パッケージ (${deps.length})</h3>
+          ${
+            deps.length === 0
+              ? '<p class="ext-doc-p">外部パッケージ依存はありません（スタンドアロン動作）。</p>'
+              : `<div class="ext-tag-cloud">
+                  ${deps
+                    .map(
+                      (d) =>
+                        `<button class="ext-btn-secondary ext-jump-dep" data-dep="${escapeHTML(d)}">📦 ${escapeHTML(d)}</button>`
+                    )
+                    .join("")}
+                 </div>`
+          }
+        </div>
+
+        <div class="ext-doc-section">
+          <h3>リリース・変更履歴 (Changelog)</h3>
+          ${
+            logs.length === 0
+              ? '<p class="ext-doc-p">変更履歴情報はありません。</p>'
+              : logs
+                  .map(
+                    (lg) => `
+                <div class="ext-module-card" style="margin-bottom:10px;padding:12px 14px">
+                  <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+                    <strong>v${escapeHTML(lg.version)}</strong>
+                    <span style="color:var(--text-dim);font-size:12px">${escapeHTML(lg.date)}</span>
+                  </div>
+                  <ul class="ext-feature-list">
+                    ${(lg.changes || []).map((c) => `<li>${escapeHTML(c)}</li>`).join("")}
+                  </ul>
+                </div>
+              `
+                  )
+                  .join("")
+          }
+        </div>
+      `;
+    }
+
+    const beamSupported = pkg.targetSupport === "universal" || pkg.targetSupport === "erlang";
+    const jsSupported = pkg.targetSupport === "universal" || pkg.targetSupport === "javascript";
+
+    const container = $("packageDetailView");
+    container.innerHTML = `
+      <div class="ext-detail-container">
+        <div class="ext-hero">
+          <div class="ext-hero-icon" style="background:${escapeHTML(pkg.iconColor || "#3b5998")}">
+            ${escapeHTML(pkg.iconGlyph || "📦")}
+          </div>
+          <div class="ext-hero-info">
+            <div class="ext-hero-title-row">
+              <span class="ext-hero-title">${escapeHTML(pkg.displayName || pkg.name)}</span>
+              <span class="ext-pkg-id-pill">${escapeHTML(pkg.name)}</span>
+              <span class="ext-pkg-id-pill">v${escapeHTML(pkg.version)}</span>
+            </div>
+            <div class="ext-meta-bar">
+              <span>${pkg.verified ? '<strong style="color:var(--info-blue)">✓</strong> ' : ""}${escapeHTML(pkg.publisher || "hex.pm")}</span>
+              <span class="ext-meta-sep">|</span>
+              <span>⬇ ${escapeHTML(pkg.downloads || "—")} Downloads</span>
+              <span class="ext-meta-sep">|</span>
+              <span>★ ${escapeHTML(pkg.rating || "—")}</span>
+              <span class="ext-meta-sep">|</span>
+              <span>License: ${escapeHTML(pkg.license || "Apache-2.0")}</span>
+              <span class="ext-meta-sep">|</span>
+              <span class="target-pill ${tInfo.cls}">${tInfo.full}</span>
+            </div>
+            <div class="ext-hero-summary">${escapeHTML(pkg.description)}</div>
+            <div class="ext-hero-actions">
+              ${actionsHTML}
+              <button class="ext-btn-secondary" id="extBtnCopyImport">📋 ${escapeHTML(pkg.primaryImport || "import " + pkg.name)} をコピー</button>
+              <button class="ext-btn-secondary" id="extBtnTrySample">📄 サンプルコードをエディタで開く</button>
+              <button class="ext-btn-secondary" id="extBtnEditToml">⚙ gleam.toml を表示</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ext-subtabs">
+          <button class="ext-subtab ${subtab === "details" ? "active" : ""}" data-ext-tab="details">詳細 (Details)</button>
+          <button class="ext-subtab ${subtab === "modules" ? "active" : ""}" data-ext-tab="modules">提供モジュール &amp; API (${(pkg.modules || []).length})</button>
+          <button class="ext-subtab ${subtab === "examples" ? "active" : ""}" data-ext-tab="examples">実践サンプルコード</button>
+          <button class="ext-subtab ${subtab === "changelog" ? "active" : ""}" data-ext-tab="changelog">依存関係 &amp; 更新履歴</button>
+        </div>
+
+        <div class="ext-body-grid">
+          <div class="ext-doc-main">
+            ${mainTabHTML}
+          </div>
+
+          <aside class="ext-meta-sidebar">
+            <div class="ext-meta-group">
+              <div class="ext-meta-title">ターゲットランタイム対応</div>
+              <div class="ext-meta-kv">
+                <span>⚡ BEAM (Erlang/OTP)</span>
+                <strong style="color:${beamSupported ? "var(--ok-green)" : "var(--text-dim)"}">${beamSupported ? "✓ 対応" : "— 非対応"}</strong>
+              </div>
+              <div class="ext-meta-kv">
+                <span>🟨 JavaScript (ESM)</span>
+                <strong style="color:${jsSupported ? "var(--ok-green)" : "var(--text-dim)"}">${jsSupported ? "✓ 対応" : "— 非対応"}</strong>
+              </div>
+            </div>
+
+            <div class="ext-meta-group">
+              <div class="ext-meta-title">パッケージ仕様</div>
+              <div class="ext-meta-kv"><span>Package ID</span><strong>${escapeHTML(pkg.name)}</strong></div>
+              <div class="ext-meta-kv"><span>最新バージョン</span><strong>v${escapeHTML(pkg.version)}</strong></div>
+              <div class="ext-meta-kv"><span>推奨制約</span><strong style="font-family:var(--editor-font);font-size:11px">${escapeHTML(pkg.constraint)}</strong></div>
+              <div class="ext-meta-kv"><span>必要 Gleam</span><strong>${escapeHTML(pkg.gleamVersion || ">= 1.0.0")}</strong></div>
+              <div class="ext-meta-kv"><span>ライセンス</span><strong>${escapeHTML(pkg.license || "Apache-2.0")}</strong></div>
+              <div class="ext-meta-kv"><span>公開元</span><strong>${escapeHTML(pkg.publisher || "hex.pm")}</strong></div>
+            </div>
+
+            <div class="ext-meta-group">
+              <div class="ext-meta-title">カテゴリー &amp; タグ</div>
+              <div style="font-size:12px;margin-bottom:4px"><strong>${escapeHTML(pkg.category || "Library")}</strong></div>
+              <div class="ext-tag-cloud">
+                ${(pkg.tags || [])
+                  .map((tag) => `<span class="ext-tag-chip" data-tag="${escapeHTML(tag)}">#${escapeHTML(tag)}</span>`)
+                  .join("")}
+              </div>
+            </div>
+
+            <div class="ext-meta-group">
+              <div class="ext-meta-title">公開モジュール一覧</div>
+              ${(pkg.modules || [])
+                .map((m) => `<div style="font-family:var(--editor-font);font-size:11.5px;color:var(--info-blue)">${escapeHTML(m.path)}</div>`)
+                .join("")}
+            </div>
+
+            <div class="ext-meta-group">
+              <div class="ext-meta-title">レジストリ / リポジトリ</div>
+              <div style="font-size:11.5px;color:var(--text-muted);word-break:break-all">${escapeHTML(pkg.hexUrl || "")}</div>
+              <div style="font-size:11.5px;color:var(--text-dim);word-break:break-all">${escapeHTML(pkg.repository || "")}</div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    `;
+
+    // Wire Detail Page interactive buttons
+    container.querySelectorAll("[data-ext-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        state.activePkgSubtab = btn.dataset.extTab;
+        renderPackageDetailView(pkg.name);
+      };
+    });
+
+    const btnInstall = $("extBtnInstall");
+    if (btnInstall) btnInstall.onclick = () => updatePackage(pkg.name, pkg.constraint, false, false);
+
+    const btnInstallDev = $("extBtnInstallDev");
+    if (btnInstallDev) btnInstallDev.onclick = () => updatePackage(pkg.name, pkg.constraint, true, false);
+
+    const btnUninstall = $("extBtnUninstall");
+    if (btnUninstall) btnUninstall.onclick = () => updatePackage(pkg.name, "", inst.dev, true);
+
+    const btnCopyImport = $("extBtnCopyImport");
+    if (btnCopyImport) {
+      btnCopyImport.onclick = () => {
+        const imp = pkg.primaryImport || `import ${pkg.name}`;
+        navigator.clipboard?.writeText(imp);
+        toast(`コピーしました: ${imp}`);
+      };
+    }
+
+    const openSampleInEditor = async () => {
+      const samplePath = `examples/${pkg.name}_sample.gleam`;
+      const header = `//// ${pkg.displayName || pkg.name} (v${pkg.version}) — サンプルコード\n//// Target Support: ${pkg.targetSupport}\n\n`;
+      const res = await api("/api/files/write", {
+        body: { path: samplePath, content: header + (pkg.exampleCode || ""), formatOnSave: false },
+      });
+      if (res.tree) state.tree = res.tree;
+      renderFileTree();
+      await openFile(samplePath);
+      toast(`${samplePath} をエディタで開きました`);
+    };
+
+    const btnTrySample = $("extBtnTrySample");
+    if (btnTrySample) btnTrySample.onclick = openSampleInEditor;
+
+    const btnOpenExample2 = $("extBtnOpenExampleInEditor");
+    if (btnOpenExample2) btnOpenExample2.onclick = openSampleInEditor;
+
+    const btnCopyExample = $("extBtnCopyExample");
+    if (btnCopyExample) {
+      btnCopyExample.onclick = () => {
+        navigator.clipboard?.writeText(pkg.exampleCode || "");
+        toast("サンプルコードをクリップボードにコピーしました");
+      };
+    }
+
+    const btnCopyToml = $("extCopyTomlBtn");
+    if (btnCopyToml) {
+      btnCopyToml.onclick = () => {
+        navigator.clipboard?.writeText(`${pkg.name} = "${pkg.constraint}"`);
+        toast("gleam.toml 設定行をコピーしました");
+      };
+    }
+
+    const btnEditToml = $("extBtnEditToml");
+    if (btnEditToml) btnEditToml.onclick = () => openFile("gleam.toml");
+
+    const btnSwitchMode = $("extBtnSwitchCompatibleMode");
+    if (btnSwitchMode) {
+      btnSwitchMode.onclick = () => switchTargetMode(pkg.targetSupport === "erlang" ? "erlang" : "javascript");
+    }
+
+    container.querySelectorAll(".ext-copy-mod-btn").forEach((btn) => {
+      btn.onclick = () => {
+        navigator.clipboard?.writeText(btn.dataset.modImport);
+        toast(`コピーしました: ${btn.dataset.modImport}`);
+      };
+    });
+
+    container.querySelectorAll(".ext-jump-dep").forEach((btn) => {
+      btn.onclick = () => openPackageDetail(btn.dataset.dep, "details");
+    });
+
+    container.querySelectorAll(".ext-tag-chip").forEach((chip) => {
+      chip.onclick = () => {
+        activateSidebar("packages");
+        $("pkgSearchInput").value = chip.dataset.tag;
+        renderCatalogPackages();
+      };
+    });
+  }
+
+  async function updatePackage(name, constraint, dev, remove) {
+    const res = await api("/api/packages/update", { body: { name, constraint, dev, remove } });
+    state.config = res.config;
+    const tomlTab = state.tabs.find((t) => t.path === "gleam.toml");
+    if (tomlTab && res.gleamToml) {
+      tomlTab.content = res.gleamToml;
+      tomlTab.savedContent = res.gleamToml;
+      if (state.activePath === "gleam.toml") {
+        applyActiveBufferUpdate(res.gleamToml, { markSaved: true });
+      }
+    }
+    renderInstalledPackages();
+    renderCatalogPackages();
+    const cur = getActiveTab();
+    if (cur && cur.kind === "package") {
+      renderPackageDetailView(cur.pkgName);
+    }
+    toast(remove ? `${name} を gleam.toml から削除しました` : `${name} を gleam.toml (${dev ? "dev-dependencies" : "dependencies"}) に追加しました`);
+  }
+
+  // ==================== GLEAM REPL & INTEGRATED TERMINAL ====================
+  async function evalRepl() {
+    const inputEl = $("replInput");
+    const code = inputEl.value.trim();
+    if (!code) return;
+    state.replCmdHistory.push(code);
+    state.replHistIdx = state.replCmdHistory.length;
+    inputEl.value = "";
+
+    const res = await api("/api/repl/eval", {
+      body: { input: code, target: state.config.target, unsaved: collectUnsavedMap() },
+    });
+
+    const entry = document.createElement("div");
+    entry.className = "repl-entry";
+    if (res.error) {
+      entry.innerHTML = `<div class="repl-in">gleam&gt; ${escapeHTML(code)}</div><div class="repl-err">Error: ${escapeHTML(res.error)}</div>`;
+    } else {
+      entry.innerHTML = `
+        <div class="repl-in">gleam&gt; ${escapeHTML(code)}</div>
+        ${res.stdout ? `<div>${escapeHTML(res.stdout.trimEnd())}</div>` : ""}
+        <div><span class="repl-val">${escapeHTML(res.value)}</span> <span class="repl-type">: ${escapeHTML(res.type)}</span></div>
+        ${res.compiledPreview ? `<div class="repl-compiled">// [${res.target}] ${escapeHTML(res.compiledPreview.split("\n").slice(0, 4).join(" "))}</div>` : ""}
+      `;
+    }
+    const hist = $("replHistory");
+    hist.appendChild(entry);
+    hist.scrollTop = hist.scrollHeight;
+  }
+
+  async function execTerminal() {
+    const inputEl = $("termInput");
+    const cmd = inputEl.value.trim();
+    if (!cmd) return;
+    state.termCmdHistory.push(cmd);
+    state.termHistIdx = state.termCmdHistory.length;
+    inputEl.value = "";
+
+    const hist = $("termHistory");
+    hist.textContent += `PS> ${cmd}\n`;
+    try {
+      const res = await api("/api/terminal/exec", { body: { command: cmd } });
+      if (res.stdout) hist.textContent += res.stdout + (res.stdout.endsWith("\n") ? "" : "\n");
+      if (res.stderr) hist.textContent += res.stderr + (res.stderr.endsWith("\n") ? "" : "\n");
+      if (res.cwd) {
+        const leaf = res.cwd.split(/[\\/]/).pop();
+        $("termCwdLabel").textContent = `PS ${leaf}>`;
+      }
+      hist.scrollTop = hist.scrollHeight;
+      // Sync open src tabs & file tree in case terminal command modified workspace files (e.g. gleam format / git)
+      await reloadWorkspaceAndOpenTabsFromDisk();
+    } catch (err) {
+      hist.textContent += `Error: ${err.message}\n`;
+    }
+  }
+
+  // ==================== COMMAND PALETTE & QUICK OPEN ====================
+  const COMMANDS = [
+    { id: "target.toggle", label: "Target: JavaScript Mode ⇄ BEAM Mode を切り替え", kb: "Alt+T", run: () => switchTargetMode(state.config.target === "javascript" ? "erlang" : "javascript") },
+    { id: "target.js", label: "Target: JavaScript (ES Modules) モードへ切替", run: () => switchTargetMode("javascript") },
+    { id: "target.beam", label: "Target: BEAM (Erlang/OTP) モードへ切替", run: () => switchTargetMode("erlang") },
+    { id: "run.project", label: "Run: プロジェクトを実行", kb: "F5", run: () => runProject() },
+    { id: "debug.start", label: "Debug: ステップデバッグを開始", kb: "F9", run: () => startDebugging() },
+    { id: "build.project", label: "Build: 現在のターゲットでビルド", kb: "Ctrl+Shift+B", run: () => buildProject() },
+    { id: "test.run", label: "Test: 全ユニットテストを実行", run: () => runTests("", false) },
+    { id: "test.compare", label: "Test: JavaScript (Node.js) vs BEAM 両ターゲット比較テスト", run: () => runTests("", true) },
+    { id: "edit.format", label: "Format: Gleam コードを整形", kb: "Shift+Alt+F", run: () => formatActiveDocument() },
+    { id: "file.save", label: "File: 現在のファイルを保存", kb: "Ctrl+S", run: () => saveActiveFile() },
+    { id: "file.saveAll", label: "File: すべての変更を保存", kb: "Ctrl+Shift+S", run: () => saveAllFiles() },
+    { id: "file.new", label: "File: 新規ファイル作成", kb: "Ctrl+N", run: () => promptNewFile("src/") },
+    { id: "folder.new", label: "File: 新規フォルダ作成", run: () => promptNewFolder("src/") },
+    { id: "project.new", label: "Project: 新規 Gleam プロジェクト作成ウィザード...", run: () => $("newProjectModal").classList.remove("hidden") },
+    { id: "workspace.open", label: "File: フォルダーを開く (ワークスペース切替)...", kb: "Ctrl+O", run: () => promptOpenWorkspace() },
+    { id: "desktop.reveal", label: "File: Windows エクスプローラーで表示", kb: "Shift+Alt+R", run: () => revealInExplorer(getActiveOrLastFilePath()) },
+    { id: "desktop.fullscreen", label: "View: 全画面表示の切替", kb: "F11", run: () => api("/api/desktop/window", { body: { action: "fullscreen" } }) },
+    { id: "desktop.quit", label: "File: Gleam Studio IDE を終了", kb: "Alt+F4", run: () => api("/api/desktop/window", { body: { action: "quit" } }) },
+    { id: "go.definition", label: "Go: シンボルの定義へ移動", kb: "F12", run: () => goToDefinition() },
+    { id: "go.references", label: "Go: すべての参照を検索", kb: "Shift+F12", run: () => findAllReferences() },
+    { id: "symbol.rename", label: "Refactor: シンボルの名前変更 (クロスファイル)", kb: "F2", run: () => renameSymbol() },
+    { id: "go.line", label: "Go: 指定行へ移動...", kb: "Ctrl+G", run: () => promptGoToLine() },
+    { id: "go.symbol", label: "Go: ワークスペースシンボルへ移動...", kb: "Ctrl+Shift+O", run: () => openPalette("symbols") },
+    { id: "edit.find", label: "Find: ファイル内検索と置換", kb: "Ctrl+F", run: () => toggleFindWidget(true) },
+    { id: "sidebar.search", label: "Search: ワークスペース全文検索・一括置換", kb: "Ctrl+Shift+F", run: () => { activateSidebar("search"); $("wsSearchInput").focus(); } },
+    { id: "sidebar.packages", label: "Extensions: Hex パッケージ・拡張機能マーケットプレイスを表示", kb: "Ctrl+Shift+X", run: () => { activateSidebar("packages"); $("pkgSearchInput").focus(); } },
+    { id: "view.split", label: "View: 分割エディタ切替", kb: "Ctrl+\\", run: () => { state.splitOpen = !state.splitOpen; state.secondaryMode = "file"; renderSecondarySplit(); } },
+    { id: "view.inspector", label: "View: ターゲット変換コード & VM インスペクタ表示切替", run: () => toggleRightInspector() },
+    { id: "view.minimap", label: "View: ミニマップ表示切替", run: () => { state.settings.minimap = !state.settings.minimap; applySettingsToDOM(); renderEditorLayer(); } },
+    { id: "view.bottom", label: "View: ボトムパネル表示切替", kb: "Ctrl+J", run: () => { const h = $("bottomPanel").classList.toggle("hidden"); $("bottomPanelResizer").classList.toggle("hidden", h); } },
+    { id: "theme.cycle", label: "Theme: カラーテーマを順送り切替", run: () => cycleTheme() },
+    { id: "settings.open", label: "Preferences: IDE 設定を開く", kb: "Ctrl+,", run: () => openSettingsModal() },
+  ];
+
+  async function openPalette(mode = "commands") {
+    state.paletteMode = mode;
+    const overlay = $("paletteOverlay");
+    const input = $("paletteInput");
+    overlay.classList.remove("hidden");
+    input.value = "";
+    if (mode === "commands") input.placeholder = "> コマンド名を入力...";
+    else if (mode === "files") input.placeholder = "ファイル名を入力してジャンプ...";
+    else if (mode === "symbols") {
+      input.placeholder = "@ シンボル名 (関数・型・コンストラクタ) を検索...";
+      const res = await api("/api/intel/symbols");
+      state.allWorkspaceSymbols = res.symbols || [];
+    }
+    state.paletteIndex = 0;
+    renderPaletteList("");
+    input.focus();
+  }
+
+  function renderPaletteList(query) {
+    const q = query.toLowerCase().trim();
+    const list = $("paletteList");
+    list.innerHTML = "";
+    let items = [];
+
+    if (state.paletteMode === "commands") {
+      items = COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q)).map((c) => ({
+        label: c.label,
+        right: c.kb || "",
+        action: c.run,
+      }));
+    } else if (state.paletteMode === "files") {
+      const files = flattenTreeFiles(state.tree);
+      items = files.filter((f) => !q || f.toLowerCase().includes(q)).map((f) => ({
+        label: fileIcon(f, false, false) + " " + f,
+        right: "",
+        action: () => openFile(f),
+      }));
+    } else if (state.paletteMode === "symbols") {
+      items = (state.allWorkspaceSymbols || [])
+        .filter((s) => !q || s.name.toLowerCase().includes(q))
+        .map((s) => ({
+          label: `${s.kind === "type" ? "◆" : "ƒ"} ${s.name} — ${s.signature}`,
+          right: `${s.file}:${s.span?.start?.line || 1}`,
+          action: () => openFile(s.file, s.nameSpan?.start?.line || 1, 1),
+        }));
+    }
+
+    state.paletteItems = items;
+    state.paletteIndex = Math.min(state.paletteIndex, Math.max(0, items.length - 1));
+
+    items.forEach((it, idx) => {
+      const row = document.createElement("div");
+      row.className = "palette-item" + (idx === state.paletteIndex ? " selected" : "");
+      row.innerHTML = `<span>${escapeHTML(it.label)}</span><kbd style="color:var(--text-dim);font-size:11px">${escapeHTML(it.right)}</kbd>`;
+      row.onclick = () => {
+        $("paletteOverlay").classList.add("hidden");
+        it.action();
+      };
+      list.appendChild(row);
+    });
+  }
+
+  // ==================== IN-FILE FIND & WORKSPACE SEARCH ====================
+  function toggleFindWidget(show) {
+    if (show) {
+      const cur = getActiveTab();
+      if (cur && (cur.fileKind === "binary" || cur.forceHex)) {
+        const hexInp = $("hexSearchInput");
+        if (hexInp) { hexInp.focus(); hexInp.select(); return; }
+      }
+      if (cur && cur.fileKind === "csv" && cur.csvMode !== "raw") {
+        const csvInp = $("csvFilterInput");
+        if (csvInp) { csvInp.focus(); csvInp.select(); return; }
+      }
+      if (!isTabUsingCodeEditor(cur)) return;
+    }
+    const w = $("findWidget");
+    w.classList.toggle("hidden", !show);
+    if (show) {
+      $("findInput").focus();
+      $("findInput").select();
+      findInEditor(true);
+    }
+  }
+
+  function findInEditor(forward = true) {
+    const q = $("findInput").value;
+    if (!q) {
+      $("findCount").textContent = "0/0";
+      return;
+    }
+    const text = textarea.value.toLowerCase();
+    const needle = q.toLowerCase();
+    const positions = [];
+    let idx = 0;
+    while ((idx = text.indexOf(needle, idx)) !== -1) {
+      positions.push(idx);
+      idx += needle.length;
+    }
+    if (positions.length === 0) {
+      $("findCount").textContent = "0/0";
+      return;
+    }
+    const cur = forward ? textarea.selectionEnd : textarea.selectionStart - 1;
+    let pickIdx = 0;
+    if (forward) {
+      pickIdx = positions.findIndex((p) => p >= cur);
+      if (pickIdx < 0) pickIdx = 0;
+    } else {
+      for (let i = positions.length - 1; i >= 0; i--) {
+        if (positions[i] < cur) { pickIdx = i; break; }
+      }
+    }
+    const start = positions[pickIdx];
+    textarea.focus();
+    textarea.setSelectionRange(start, start + q.length);
+    $("findCount").textContent = `${pickIdx + 1}/${positions.length}`;
+    const beforeLines = textarea.value.slice(0, start).split("\n").length;
+    const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+    textarea.scrollTop = Math.max(0, (beforeLines - 5) * lineH);
+    renderEditorLayer();
+  }
+
+  async function runWorkspaceSearch() {
+    const query = $("wsSearchInput").value;
+    if (!query) return;
+    const res = await api("/api/search", {
+      body: {
+        query,
+        isRegex: state.wsRegex,
+        caseSensitive: state.wsCaseSensitive,
+        includeGlob: $("wsGlobInput").value,
+      },
+    });
+    const matches = res.matches || [];
+    const box = $("wsSearchResults");
+    box.innerHTML = `<div class="dbg-sec-title">検索結果: ${matches.length} 件</div>`;
+    for (const m of matches) {
+      const item = document.createElement("div");
+      item.className = "dbg-item";
+      item.innerHTML = `<div><strong>${escapeHTML(m.file)}:${m.line}</strong></div><div style="color:var(--text-muted)">${escapeHTML(m.preview)}</div>`;
+      item.onclick = () => openFile(m.file, m.line, m.column);
+      box.appendChild(item);
+    }
+  }
+
+  async function runWorkspaceReplaceAll() {
+    const query = $("wsSearchInput").value;
+    const replacement = $("wsReplaceInput").value;
+    if (!query) return;
+    const res = await api("/api/search/replace", {
+      body: {
+        query,
+        replacement,
+        isRegex: state.wsRegex,
+        caseSensitive: state.wsCaseSensitive,
+        includeGlob: $("wsGlobInput").value,
+      },
+    });
+    await reloadWorkspaceAndOpenTabsFromDisk();
+    runWorkspaceSearch();
+    toast(`${res.filesChanged} ファイル内 ${res.replacements} 箇所を置換しました`);
+  }
+
+  // ==================== DIALOGS, STATUSBAR & HELPERS ====================
+  function renderStatusBar() {
+    const t = state.toolchain;
+    const parts = [];
+    if (t.gleamVersion) parts.push(t.gleamVersion);
+    else parts.push("Go Native Gleam Engine");
+    if (t.nodeVersion) parts.push(`Node ${t.nodeVersion}`);
+    if (t.erlangVersion) parts.push(`OTP ${t.erlangVersion}`);
+    $("stToolchain").textContent = parts.join(" · ");
+  }
+
+  async function promptNewFile(prefix = "src/") {
+    const path = await askInputModal({
+      title: "新規ファイルの作成",
+      label: "作成するファイルパス (例: src/utils.gleam / data/table.csv / config/app.json):",
+      defaultValue: prefix + "new_module.gleam",
+    });
+    if (!path) return;
+    let starter = "";
+    const lower = path.toLowerCase();
+    if (lower.endsWith(".gleam")) {
+      starter = "import gleam/io\n\npub fn hello() -> Nil {\n  io.println(\"Hello from Gleam!\")\n}\n";
+    } else if (lower.endsWith(".json")) {
+      starter = "{\n  \"name\": \"example\",\n  \"enabled\": true\n}\n";
+    } else if (lower.endsWith(".csv")) {
+      starter = "id,name,category,status\n1,sample_item,core,active\n";
+    } else if (lower.endsWith(".tsv")) {
+      starter = "id\tname\tstatus\n1\tsample_item\tactive\n";
+    }
+    const res = await api("/api/files/write", { body: { path, content: starter } });
+    state.tree = res.tree;
+    renderFileTree();
+    openFile(res.path);
+  }
+
+  async function promptNewFolder(prefix = "src/") {
+    const path = await askInputModal({
+      title: "新規フォルダーの作成",
+      label: "作成するフォルダーパス:",
+      defaultValue: prefix + "new_folder",
+    });
+    if (!path) return;
+    const res = await api("/api/files/mkdir", { body: { path } });
+    state.tree = res.tree;
+    renderFileTree();
+  }
+
+  async function promptOpenWorkspace() {
+    let pickedPath = "";
+    try {
+      const pick = await api("/api/desktop/pick-folder", { method: "POST" });
+      if (pick.supported) {
+        if (pick.cancelled || !pick.path) return;
+        pickedPath = pick.path;
+      }
+    } catch (_) {}
+
+    if (!pickedPath) {
+      pickedPath = await askInputModal({
+        title: "フォルダーを開く",
+        label: "Gleam プロジェクトのディレクトリパス:",
+        defaultValue: state.workspaceDir,
+      });
+    }
+    if (!pickedPath) return;
+
+    try {
+      const data = await api("/api/workspace/open", { body: { path: pickedPath } });
+      state.tabs = [];
+      state.activePath = "";
+      state.clientDiagnostics = {};
+      applyFullState(data);
+      if (data.defaultFile) openFile(data.defaultFile);
+      toast(`フォルダーを開きました: ${data.workspaceDir}`);
+    } catch (err) {
+      toast("オープン失敗: " + err.message);
+    }
+  }
+
+  async function promptGoToLine() {
+    const raw = await askInputModal({
+      title: "指定行へ移動 (Ctrl+G)",
+      label: "ジャンプ先の行番号を入力:",
+      defaultValue: String(getCursorLineCol().line),
+    });
+    const ln = parseInt(raw || "", 10);
+    if (ln > 0) jumpToLineCol(ln, 1);
+  }
+
+  async function refreshFileTree() {
+    const res = await api(`/api/files/tree?includeBuild=${state.settings.includeBuild}`);
+    state.tree = res.tree;
+    state.git = res.git;
+    renderFileTree();
+    renderGitPanel();
+  }
+
+  function cycleTheme() {
+    const order = ["vscode-dark", "one-dark", "catppuccin", "lucy-dark", "github-light"];
+    const idx = order.indexOf(state.settings.theme);
+    const next = order[(idx < 0 ? 0 : idx + 1) % order.length];
+    state.settings.theme = next;
+    applySettingsToDOM();
+    renderEditorLayer();
+    api("/api/settings", { body: state.settings }).catch(() => {});
+  }
+
+  function openSettingsModal() {
+    const s = state.settings;
+    $("setTheme").value = s.theme || "vscode-dark";
+    $("setFontSize").value = s.fontSize || 14;
+    $("setFormatOnSave").checked = s.formatOnSave !== false;
+    $("setAutoSave").checked = Boolean(s.autoSave);
+    $("setMinimap").checked = s.minimap !== false;
+    $("setIncludeBuild").checked = Boolean(s.includeBuild);
+    $("setGleamPath").value = s.customPaths?.gleamPath || "";
+    $("setErlPath").value = s.customPaths?.erlangPath || "";
+    $("setNodePath").value = s.customPaths?.nodePath || "";
+    $("settingsModal").classList.remove("hidden");
+  }
+
+  function activateSidebar(panelName, allowToggleCollapse = false) {
+    const sidebar = $("leftSidebar");
+    const resizer = $("leftSidebarResizer");
+    const curBtn = document.querySelector(`.act-btn[data-panel="${panelName}"]`);
+    const alreadyActive = curBtn && curBtn.classList.contains("active") && !sidebar.classList.contains("collapsed");
+
+    if (allowToggleCollapse && alreadyActive) {
+      sidebar.classList.add("collapsed");
+      resizer.classList.add("hidden");
+      curBtn.classList.remove("active");
+      return;
+    }
+
+    sidebar.classList.remove("collapsed");
+    resizer.classList.remove("hidden");
+    document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === panelName));
+    document.querySelectorAll(".side-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${panelName}`));
+  }
+
+  function toggleRightInspector() {
+    const pane = $("inspectorPane");
+    const resizer = $("rightInspectorResizer");
+    const hidden = pane.classList.toggle("hidden");
+    resizer.classList.toggle("hidden", hidden);
+  }
+
+  function initPanelResizers() {
+    const leftSidebar = $("leftSidebar");
+    const leftResizer = $("leftSidebarResizer");
+    const rightInspector = $("inspectorPane");
+    const rightResizer = $("rightInspectorResizer");
+    const bottomPanel = $("bottomPanel");
+    const bottomResizer = $("bottomPanelResizer");
+    const splitResizer = $("splitEditorResizer");
+
+    // Restore persisted dimensions
+    const savedLeft = parseInt(localStorage.getItem("gleam_ide_left_w") || "", 10);
+    if (savedLeft >= 140 && savedLeft <= window.innerWidth * 0.7) {
+      leftSidebar.style.width = savedLeft + "px";
+    }
+    const savedRight = parseInt(localStorage.getItem("gleam_ide_right_w") || "", 10);
+    if (savedRight >= 180 && savedRight <= window.innerWidth * 0.65) {
+      rightInspector.style.width = savedRight + "px";
+    }
+    const savedBottom = parseInt(localStorage.getItem("gleam_ide_bottom_h") || "", 10);
+    if (savedBottom >= 90 && savedBottom <= window.innerHeight * 0.75) {
+      bottomPanel.style.height = savedBottom + "px";
+    }
+
+    // 1. Left Sidebar Resizer
+    leftResizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      leftResizer.classList.add("dragging");
+      document.body.classList.add("is-resizing-col");
+      const startX = e.clientX;
+      const startWidth = leftSidebar.getBoundingClientRect().width;
+
+      const onMove = (ev) => {
+        const nextW = startWidth + (ev.clientX - startX);
+        if (nextW < 75) {
+          leftSidebar.classList.add("collapsed");
+          return;
+        }
+        leftSidebar.classList.remove("collapsed");
+        const clamped = Math.max(140, Math.min(Math.floor(window.innerWidth * 0.72), nextW));
+        leftSidebar.style.width = clamped + "px";
+        localStorage.setItem("gleam_ide_left_w", String(Math.round(clamped)));
+      };
+      const onUp = () => {
+        leftResizer.classList.remove("dragging");
+        document.body.classList.remove("is-resizing-col");
+        if (leftSidebar.classList.contains("collapsed")) {
+          leftResizer.classList.add("hidden");
+          document.querySelectorAll(".act-btn").forEach((b) => b.classList.remove("active"));
+        }
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    leftResizer.addEventListener("dblclick", () => {
+      leftSidebar.classList.remove("collapsed");
+      leftSidebar.style.width = "272px";
+      localStorage.setItem("gleam_ide_left_w", "272");
+    });
+
+    // 2. Right Target Inspector Resizer
+    rightResizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      rightResizer.classList.add("dragging");
+      document.body.classList.add("is-resizing-col");
+      const startX = e.clientX;
+      const startWidth = rightInspector.getBoundingClientRect().width;
+
+      const onMove = (ev) => {
+        const nextW = startWidth - (ev.clientX - startX);
+        const clamped = Math.max(180, Math.min(Math.floor(window.innerWidth * 0.68), nextW));
+        rightInspector.style.width = clamped + "px";
+        localStorage.setItem("gleam_ide_right_w", String(Math.round(clamped)));
+      };
+      const onUp = () => {
+        rightResizer.classList.remove("dragging");
+        document.body.classList.remove("is-resizing-col");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    rightResizer.addEventListener("dblclick", () => {
+      rightInspector.style.width = "345px";
+      localStorage.setItem("gleam_ide_right_w", "345");
+    });
+
+    // 3. Bottom Panel Resizer
+    bottomResizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      bottomPanel.classList.remove("maximized");
+      bottomResizer.classList.add("dragging");
+      document.body.classList.add("is-resizing-row");
+      const startY = e.clientY;
+      const startHeight = bottomPanel.getBoundingClientRect().height;
+
+      const onMove = (ev) => {
+        const nextH = startHeight - (ev.clientY - startY);
+        const clamped = Math.max(90, Math.min(Math.floor(window.innerHeight * 0.78), nextH));
+        bottomPanel.style.height = clamped + "px";
+        localStorage.setItem("gleam_ide_bottom_h", String(Math.round(clamped)));
+      };
+      const onUp = () => {
+        bottomResizer.classList.remove("dragging");
+        document.body.classList.remove("is-resizing-row");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    bottomResizer.addEventListener("dblclick", () => {
+      bottomPanel.classList.remove("maximized");
+      bottomPanel.style.height = "235px";
+      localStorage.setItem("gleam_ide_bottom_h", "235");
+    });
+
+    // 4. Split Editor Resizer
+    splitResizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      splitResizer.classList.add("dragging");
+      document.body.classList.add("is-resizing-col");
+      const splitBox = $("editorsSplit");
+      const primaryPane = $("primaryEditorPane");
+      const secondaryPane = $("secondaryEditorPane");
+
+      const onMove = (ev) => {
+        const rect = splitBox.getBoundingClientRect();
+        const ratio = Math.max(0.18, Math.min(0.82, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+        primaryPane.style.flex = `0 0 ${Math.round(ratio * 1000) / 10}%`;
+        secondaryPane.style.flex = "1 1 0";
+      };
+      const onUp = () => {
+        splitResizer.classList.remove("dragging");
+        document.body.classList.remove("is-resizing-col");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+
+    splitResizer.addEventListener("dblclick", () => {
+      $("primaryEditorPane").style.flex = "1";
+      $("secondaryEditorPane").style.flex = "1";
+    });
+
+    // Keep Minimap Canvas pixel height synced when panels resize
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => {
+        const h = $("primaryEditorPane").clientHeight;
+        if (h > 40 && minimap.height !== h) {
+          minimap.height = h;
+          syncEditorScroll();
+        }
+      });
+      ro.observe($("primaryEditorPane"));
+    }
+  }
+
+  function activateBottomTab(tabName) {
+    $("bottomPanel").classList.remove("hidden");
+    $("bottomPanelResizer").classList.remove("hidden");
+    document.querySelectorAll(".bot-tab").forEach((b) => b.classList.toggle("active", b.dataset.btab === tabName));
+    document.querySelectorAll(".bot-pane").forEach((p) => p.classList.toggle("active", p.id === `bpane-${tabName}`));
+  }
+
+  // ==================== WIRE UI EVENTS & GLOBAL KEYBINDINGS ====================
+  function bindEvents() {
+    // Target Mode Switcher
+    $("btnModeBeam").onclick = () => switchTargetMode("erlang");
+    $("btnModeJS").onclick = () => switchTargetMode("javascript");
+    $("jsRuntimeSelect").onchange = () => switchTargetMode("javascript", $("jsRuntimeSelect").value, $("chkTsDecls").checked);
+    $("chkTsDecls").onchange = () => switchTargetMode("javascript", $("jsRuntimeSelect").value, $("chkTsDecls").checked);
+    $("stTargetMode").onclick = () => switchTargetMode(state.config.target === "javascript" ? "erlang" : "javascript");
+
+    // Top Action Buttons
+    $("btnRun").onclick = () => runProject();
+    $("btnDebug").onclick = () => startDebugging();
+    $("btnBuild").onclick = () => buildProject();
+    $("btnTest").onclick = () => runTests("", false);
+    $("btnFormat").onclick = () => formatActiveDocument();
+    $("btnPalette").onclick = () => openPalette("commands");
+    $("btnSettings").onclick = () => openSettingsModal();
+
+    // Top Menubar
+    document.querySelectorAll(".menu-item").forEach((item) => {
+      item.addEventListener("click", (e) => {
+        if (e.target.closest(".menu-dropdown")) return;
+        const wasOpen = item.classList.contains("open");
+        document.querySelectorAll(".menu-item.open").forEach((m) => m.classList.remove("open"));
+        if (!wasOpen) item.classList.add("open");
+      });
+    });
+
+    document.querySelectorAll("[data-cmd]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".menu-item.open").forEach((m) => m.classList.remove("open"));
+        const cmd = COMMANDS.find((c) => c.id === btn.dataset.cmd);
+        if (cmd) cmd.run();
+        else if (btn.dataset.cmd === "quickopen.open") openPalette("files");
+        else if (btn.dataset.cmd === "palette.open") openPalette("commands");
+        else if (btn.dataset.cmd === "edit.comment") toggleLineComment();
+      });
+    });
+
+    window.addEventListener("click", (e) => {
+      if (!e.target.closest(".menu-item")) {
+        document.querySelectorAll(".menu-item.open").forEach((m) => m.classList.remove("open"));
+      }
+      if (!e.target.closest("#contextMenu")) {
+        $("contextMenu").classList.add("hidden");
+      }
+    });
+
+    // Activity Bar & Tabs
+    document.querySelectorAll(".act-btn").forEach((btn) => {
+      btn.onclick = () => activateSidebar(btn.dataset.panel, true);
+    });
+    document.querySelectorAll(".bot-tab").forEach((btn) => {
+      btn.onclick = () => activateBottomTab(btn.dataset.btab);
+    });
+    document.querySelectorAll(".insp-tab").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(".insp-tab").forEach((t) => t.classList.toggle("active", t === btn));
+        document.querySelectorAll(".insp-pane").forEach((p) => p.classList.toggle("active", p.id === `ipane-${btn.dataset.itab}`));
+      };
+    });
+
+    // Explorer Toolbar
+    $("btnNewFile").onclick = () => promptNewFile("src/");
+    $("btnNewFolder").onclick = () => promptNewFolder("src/");
+    $("btnRefreshTree").onclick = () => refreshFileTree();
+    $("btnToggleBuildFiles").onclick = () => {
+      state.settings.includeBuild = !state.settings.includeBuild;
+      refreshFileTree();
+      toast(state.settings.includeBuild ? "build/ 生成物を表示しています" : "build/ ディレクトリを非表示にしました");
+    };
+
+    // Split & Inspector
+    $("btnSplitEditor").onclick = () => {
+      state.splitOpen = !state.splitOpen;
+      state.secondaryMode = "file";
+      renderSecondarySplit();
+    };
+    $("btnCloseSplit").onclick = () => {
+      state.splitOpen = false;
+      renderSecondarySplit();
+    };
+    $("btnToggleInspector").onclick = () => toggleRightInspector();
+    $("btnPeekOtherTarget").onclick = () => {
+      state.peekOtherTarget = !state.peekOtherTarget;
+      renderCompiledInspector();
+    };
+    $("btnCopyCompiled").onclick = () => {
+      navigator.clipboard?.writeText($("compiledCodeView").textContent || "");
+      toast("変換コードをクリップボードにコピーしました");
+    };
+
+    // Search & Replace
+    $("wsCaseBtn").onclick = () => {
+      state.wsCaseSensitive = !state.wsCaseSensitive;
+      $("wsCaseBtn").classList.toggle("active", state.wsCaseSensitive);
+    };
+    $("wsRegexBtn").onclick = () => {
+      state.wsRegex = !state.wsRegex;
+      $("wsRegexBtn").classList.toggle("active", state.wsRegex);
+    };
+    $("btnWsSearch").onclick = () => runWorkspaceSearch();
+    $("wsSearchInput").onkeydown = (e) => { if (e.key === "Enter") runWorkspaceSearch(); };
+    $("btnWsReplaceAll").onclick = () => runWorkspaceReplaceAll();
+    $("btnGitRefresh").onclick = () => refreshFileTree();
+
+    // Debugger Controls
+    $("btnDbgStart").onclick = () => startDebugging();
+    $("btnDbgContinue").onclick = () => debugStep("continue");
+    $("btnDbgStepOver").onclick = () => debugStep("step_over");
+    $("btnDbgStepInto").onclick = () => debugStep("step_into");
+    $("btnDbgStepOut").onclick = () => debugStep("step_out");
+    $("btnDbgStop").onclick = () => debugStep("stop");
+    $("btnAddWatch").onclick = () => {
+      const expr = $("watchExprInput").value.trim();
+      if (!expr) return;
+      state.watches.push(expr);
+      $("watchExprInput").value = "";
+      refreshWatches();
+    };
+    $("btnDebugEval").onclick = async () => {
+      const expr = $("debugEvalInput").value.trim();
+      if (!expr || !state.debugSession) return;
+      $("debugEvalInput").value = "";
+      const r = await api("/api/debug/eval", {
+        body: { sessionId: state.debugSession.sessionId, expression: expr },
+      });
+      $("debugConsoleLog").textContent += `debug> ${expr}\n  => ${r.error ? "Error: " + r.error : r.value + " : " + r.type}\n`;
+    };
+    $("debugEvalInput").onkeydown = (e) => { if (e.key === "Enter") $("btnDebugEval").click(); };
+
+    // Test Runner
+    $("btnRunAllTests").onclick = () => runTests("", false);
+    $("btnCompareTargetTests").onclick = () => runTests("", true);
+    $("testFilterInput").oninput = () => renderTestsList();
+
+    // Packages
+    $("pkgSearchInput").oninput = () => renderCatalogPackages();
+    const btnOpenGleamToml = $("btnOpenGleamToml");
+    if (btnOpenGleamToml) btnOpenGleamToml.onclick = () => openFile("gleam.toml");
+    document.querySelectorAll("[data-pkg-filter]").forEach((btn) => {
+      btn.onclick = () => {
+        state.pkgFilter = btn.dataset.pkgFilter;
+        document.querySelectorAll("[data-pkg-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderCatalogPackages();
+      };
+    });
+
+    // Bottom Console, REPL & Terminal
+    $("btnClearConsole").onclick = () => {
+      $("outputConsole").textContent = "";
+      $("termHistory").textContent = "";
+      $("debugConsoleLog").textContent = "";
+    };
+    $("btnToggleBottomSize").onclick = () => $("bottomPanel").classList.toggle("maximized");
+    $("btnEvalRepl").onclick = () => evalRepl();
+    $("btnResetRepl").onclick = async () => {
+      await api("/api/repl/eval", { body: { reset: true } });
+      $("replHistory").innerHTML = "";
+      toast("Gleam REPL セッションをリセットしました");
+    };
+    $("replInput").onkeydown = (e) => {
+      if (e.key === "Enter") evalRepl();
+      else if (e.key === "ArrowUp" && state.replCmdHistory.length > 0) {
+        state.replHistIdx = Math.max(0, state.replHistIdx - 1);
+        $("replInput").value = state.replCmdHistory[state.replHistIdx] || "";
+      }
+    };
+    $("btnExecTerm").onclick = () => execTerminal();
+    $("termInput").onkeydown = (e) => {
+      if (e.key === "Enter") execTerminal();
+      else if (e.key === "ArrowUp" && state.termCmdHistory.length > 0) {
+        state.termHistIdx = Math.max(0, state.termHistIdx - 1);
+        $("termInput").value = state.termCmdHistory[state.termHistIdx] || "";
+      }
+    };
+
+    // Find & Replace Widget
+    $("findInput").oninput = () => findInEditor(true);
+    $("findInput").onkeydown = (e) => {
+      if (e.key === "Enter") findInEditor(!e.shiftKey);
+      if (e.key === "Escape") toggleFindWidget(false);
+    };
+    $("btnFindNext").onclick = () => findInEditor(true);
+    $("btnFindPrev").onclick = () => findInEditor(false);
+    $("btnCloseFind").onclick = () => toggleFindWidget(false);
+    $("btnReplaceOne").onclick = () => {
+      const q = $("findInput").value;
+      if (!q) return;
+      const sel = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
+      if (sel.toLowerCase() === q.toLowerCase()) {
+        const rep = $("replaceInput").value;
+        const s = textarea.selectionStart;
+        textarea.value = textarea.value.slice(0, s) + rep + textarea.value.slice(textarea.selectionEnd);
+        syncEditorMutation();
+      }
+      findInEditor(true);
+    };
+    $("btnReplaceFileAll").onclick = () => {
+      const q = $("findInput").value;
+      if (!q) return;
+      textarea.value = textarea.value.split(q).join($("replaceInput").value);
+      syncEditorMutation();
+      toast("ファイル内すべて置換しました");
+    };
+
+    // Statusbar Clicks
+    $("stDiagnostics").onclick = () => activateBottomTab("problems");
+    $("stCursor").onclick = () => promptGoToLine();
+    $("stTheme").onclick = () => cycleTheme();
+
+    // Command Palette Modal
+    $("paletteInput").oninput = (e) => {
+      state.paletteIndex = 0;
+      renderPaletteList(e.target.value);
+    };
+    $("paletteInput").onkeydown = (e) => {
+      if (e.key === "Escape") $("paletteOverlay").classList.add("hidden");
+      else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.paletteIndex = (state.paletteIndex + 1) % Math.max(1, state.paletteItems.length);
+        renderPaletteList(e.target.value);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.paletteIndex = (state.paletteIndex - 1 + Math.max(1, state.paletteItems.length)) % Math.max(1, state.paletteItems.length);
+        renderPaletteList(e.target.value);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const picked = state.paletteItems[state.paletteIndex];
+        $("paletteOverlay").classList.add("hidden");
+        if (picked) picked.action();
+      }
+    };
+    $("paletteOverlay").onclick = (e) => {
+      if (e.target === $("paletteOverlay")) $("paletteOverlay").classList.add("hidden");
+    };
+
+    // Dialog Modals
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.onclick = () => $(btn.dataset.closeModal).classList.add("hidden");
+    });
+
+    $("btnConfirmNewProject").onclick = async () => {
+      const name = $("newProjName").value.trim();
+      const template = $("newProjTemplate").value;
+      const data = await api("/api/project/new", { body: { name, template } });
+      $("newProjectModal").classList.add("hidden");
+      state.tabs = [];
+      state.activePath = "";
+      applyFullState(data);
+      if (data.defaultFile) openFile(data.defaultFile);
+      toast(`新規プロジェクト '${data.config.name}' を作成しました`);
+    };
+
+    $("btnSaveSettings").onclick = async () => {
+      const next = {
+        theme: $("setTheme").value,
+        fontSize: parseInt($("setFontSize").value, 10) || 14,
+        tabSize: 2,
+        formatOnSave: $("setFormatOnSave").checked,
+        autoSave: $("setAutoSave").checked,
+        minimap: $("setMinimap").checked,
+        includeBuild: $("setIncludeBuild").checked,
+        customPaths: {
+          gleamPath: $("setGleamPath").value.trim(),
+          erlangPath: $("setErlPath").value.trim(),
+          nodePath: $("setNodePath").value.trim(),
+        },
+      };
+      const res = await api("/api/settings", { body: next });
+      state.settings = res.settings;
+      state.toolchain = res.toolchain;
+      $("settingsModal").classList.add("hidden");
+      applySettingsToDOM();
+      renderStatusBar();
+      renderEditorLayer();
+      refreshFileTree();
+      toast("設定を保存しました");
+    };
+
+    // Global IDE Keyboard Shortcuts
+    window.addEventListener("keydown", (e) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (ctrl && e.shiftKey && (e.key === "P" || e.key === "p")) {
+        e.preventDefault();
+        openPalette("commands");
+      } else if (e.key === "F1") {
+        e.preventDefault();
+        openPalette("commands");
+      } else if (ctrl && !e.shiftKey && (e.key === "p" || e.key === "P")) {
+        e.preventDefault();
+        openPalette("files");
+      } else if (ctrl && e.shiftKey && (e.key === "O" || e.key === "o")) {
+        e.preventDefault();
+        openPalette("symbols");
+      } else if (ctrl && !e.shiftKey && (e.key === "s" || e.key === "S")) {
+        e.preventDefault();
+        saveActiveFile();
+      } else if (ctrl && e.shiftKey && (e.key === "S" || e.key === "s")) {
+        e.preventDefault();
+        saveAllFiles();
+      } else if (ctrl && !e.shiftKey && (e.key === "f" || e.key === "F")) {
+        e.preventDefault();
+        toggleFindWidget(true);
+      } else if (ctrl && e.shiftKey && (e.key === "F" || e.key === "f")) {
+        e.preventDefault();
+        activateSidebar("search");
+        $("wsSearchInput").focus();
+      } else if (ctrl && e.shiftKey && (e.key === "X" || e.key === "x")) {
+        e.preventDefault();
+        activateSidebar("packages");
+        $("pkgSearchInput").focus();
+      } else if (ctrl && (e.key === "g" || e.key === "G")) {
+        e.preventDefault();
+        promptGoToLine();
+      } else if (ctrl && (e.key === "j" || e.key === "J")) {
+        e.preventDefault();
+        const hidden = $("bottomPanel").classList.toggle("hidden");
+        $("bottomPanelResizer").classList.toggle("hidden", hidden);
+      } else if (ctrl && e.key === "\\") {
+        e.preventDefault();
+        state.splitOpen = !state.splitOpen;
+        state.secondaryMode = "file";
+        renderSecondarySplit();
+      } else if (ctrl && e.key === ",") {
+        e.preventDefault();
+        openSettingsModal();
+      } else if (e.shiftKey && e.altKey && (e.key === "F" || e.key === "f")) {
+        e.preventDefault();
+        formatActiveDocument();
+      } else if (ctrl && e.shiftKey && (e.key === "B" || e.key === "b")) {
+        e.preventDefault();
+        buildProject();
+      } else if (e.key === "F5") {
+        e.preventDefault();
+        if (state.debugSession) debugStep("continue");
+        else runProject();
+      } else if (e.key === "F10" && state.debugSession) {
+        e.preventDefault();
+        debugStep("step_over");
+      } else if (e.key === "F11" && !e.shiftKey && state.debugSession) {
+        e.preventDefault();
+        debugStep("step_into");
+      } else if (ctrl && !e.shiftKey && (e.key === "o" || e.key === "O")) {
+        e.preventDefault();
+        promptOpenWorkspace();
+      } else if (e.shiftKey && e.altKey && (e.key === "R" || e.key === "r")) {
+        e.preventDefault();
+        revealInExplorer(getActiveOrLastFilePath());
+      } else if (e.key === "F11" && !ctrl && !e.shiftKey && !state.debugSession) {
+        e.preventDefault();
+        api("/api/desktop/window", { body: { action: "fullscreen" } }).catch(() => {});
+      } else if (e.key === "F11" && e.shiftKey && state.debugSession) {
+        e.preventDefault();
+        debugStep("step_out");
+      } else if (e.key === "F12" && !e.shiftKey) {
+        e.preventDefault();
+        goToDefinition();
+      } else if (e.key === "F12" && e.shiftKey) {
+        e.preventDefault();
+        findAllReferences();
+      } else if (e.key === "F2") {
+        e.preventDefault();
+        renameSymbol();
+      } else if (e.altKey && (e.key === "t" || e.key === "T")) {
+        e.preventDefault();
+        switchTargetMode(state.config.target === "javascript" ? "erlang" : "javascript");
+      }
+    });
+  }
+
+  initPanelResizers();
+  bindEvents();
+  bootstrap();
+})();
