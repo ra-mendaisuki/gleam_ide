@@ -99,7 +99,20 @@
     debugSession: null, // DebugState when active
     watches: [],
     splitOpen: false,
-    secondaryMode: "file", // "file" | "diff"
+    splitOrientation: localStorage.getItem("gleam_ide_split_orient") === "vertical" ? "vertical" : "horizontal", // "horizontal" (Left/Right) | "vertical" (Top/Bottom)
+    splitRatio: (() => {
+      const r = parseFloat(localStorage.getItem("gleam_ide_split_ratio") || "0.5");
+      return Number.isFinite(r) && r >= 0.15 && r <= 0.85 ? r : 0.5;
+    })(),
+    maximizedGroup: "", // "" | "left" | "right"
+    editorAreaMaximized: false,
+    prevMaxEditorState: null,
+    syncSplitScroll: false,
+    focusedEditorGroup: "left", // "left" | "right"
+    rightTabs: [], // tabs open in the Right / Bottom Editor Group
+    closedTabsHistory: [], // stack of { path, kind, pkgName, group } for Ctrl+Shift+T
+    dragTabPayload: null, // { source: "left"|"right"|"tree", path }
+    secondaryMode: "file", // "file" | "diff" | "json_tree"
     secondaryPath: "",
     secondaryDiffTitle: "",
     secondaryDiffText: "",
@@ -125,6 +138,11 @@
   const gutterEl = $("primaryGutter");
   const gutterContent = $("primaryGutterContent");
   const minimap = $("minimapCanvas");
+  const secTextarea = $("secondaryTextarea");
+  const secHighlightContent = $("secondaryHighlightContent");
+  const secGutterEl = $("secondaryGutter");
+  const secGutterContent = $("secondaryGutterContent");
+  const secMinimap = $("secondaryMinimapCanvas");
 
   let analyzeTimer = null;
   let analyzeAbort = null;
@@ -134,11 +152,16 @@
   let hoverAbort = null;
   let autoSaveTimer = null;
   let scrollRafPending = false;
+  let secScrollRafPending = false;
+  let syncScrollLock = false;
   let lastRenderedCurLine = -1;
   let lastRenderedPath = "";
   let cachedMinimap = { lines: [""], fileDiags: new Map(), bpSet: new Set() };
   const minimapOffscreen = document.createElement("canvas");
   let minimapStaticDirty = true;
+  let cachedSecMinimap = { lines: [""], fileDiags: new Map(), bpSet: new Set() };
+  const secMinimapOffscreen = document.createElement("canvas");
+  let secMinimapStaticDirty = true;
   const gitCommitDetailCache = new Map(); // fullHash -> GitCommitDetail
   let lastGitDetailCacheVersion = "";
   let lastRenderedInspectorKey = "";
@@ -254,8 +277,8 @@
 
   function collectUnsavedMap() {
     const map = {};
-    for (const t of state.tabs) {
-      if (t.kind === "package" || t.kind === "git") continue;
+    for (const t of [...state.tabs, ...(state.rightTabs || [])]) {
+      if (!t || t.kind === "package" || t.kind === "git") continue;
       const fk = t.fileKind || "text";
       if (fk !== "text" && fk !== "json" && fk !== "csv") continue;
       if (t.fileMeta?.truncated) continue;
@@ -365,14 +388,47 @@
   }
 
   function syncLayoutButtonsUI() {
-    const leftOpen = !$("leftSidebar")?.classList.contains("collapsed");
-    const bottomOpen = !$("bottomPanel")?.classList.contains("hidden");
-    const rightOpen = !$("inspectorPane")?.classList.contains("hidden");
+    const leftSidebar = $("leftSidebar");
+    const leftResizer = $("leftSidebarResizer");
+    const bottomPanel = $("bottomPanel");
+    const bottomResizer = $("bottomPanelResizer");
+    const rightInspector = $("inspectorPane");
+    const rightResizer = $("rightInspectorResizer");
+
+    const leftOpen = !leftSidebar?.classList.contains("collapsed");
+    const bottomOpen = !bottomPanel?.classList.contains("hidden");
+    const rightOpen = !rightInspector?.classList.contains("hidden");
+
     $("btnLayoutLeft")?.classList.toggle("active", leftOpen);
     $("btnLayoutBottom")?.classList.toggle("active", bottomOpen);
     $("btnLayoutRight")?.classList.toggle("active", rightOpen);
+    $("btnToggleInspector")?.classList.toggle("active", rightOpen);
     $("ideActionToolbar")?.classList.toggle("hidden", !state.showActionToolbar);
     document.querySelector(".statusbar")?.classList.toggle("hidden", !state.showStatusBar);
+
+    // Keep sashes active on collapsed edges (except in Zen Mode) so panels can be dragged back open smoothly like VS Code!
+    if (leftResizer) {
+      leftResizer.classList.toggle("hidden", Boolean(state.zenMode));
+      leftResizer.classList.toggle("edge-collapsed", !leftOpen);
+      leftResizer.title = leftOpen
+        ? "ドラッグして左サイドバーの幅を調整 (左端までドラッグで折りたたみ / ダブルクリックで標準幅 272px)"
+        : "右へドラッグまたはダブルクリックして左サイドバーを展開 (Ctrl+B)";
+    }
+    if (rightResizer) {
+      rightResizer.classList.toggle("hidden", Boolean(state.zenMode));
+      rightResizer.classList.toggle("edge-collapsed", !rightOpen);
+      rightResizer.title = rightOpen
+        ? "ドラッグして右インスペクタの幅を調整 (右端までドラッグで折りたたみ / ダブルクリックで標準幅 345px)"
+        : "左へドラッグまたはダブルクリックして右インスペクタを展開 (Ctrl+Alt+B)";
+    }
+    if (bottomResizer) {
+      bottomResizer.classList.toggle("hidden", Boolean(state.zenMode));
+      bottomResizer.classList.toggle("edge-collapsed", !bottomOpen);
+      bottomResizer.title = bottomOpen
+        ? "ドラッグしてボトムパネルの高さを調整 (下端までドラッグで折りたたみ / ダブルクリックで標準高さ 235px)"
+        : "上へドラッグまたはダブルクリックしてボトムパネルを展開 (Ctrl+J)";
+    }
+    applyEditorsSplitLayout();
   }
 
   function applyFullState(data) {
@@ -519,9 +575,12 @@
     document.documentElement.style.setProperty("--editor-font-size", (s.fontSize || 14) + "px");
     document.documentElement.style.setProperty("--editor-line-height", Math.round((s.fontSize || 14) * 1.5) + "px");
     minimap.classList.toggle("hidden", !s.minimap);
+    if (secMinimap) secMinimap.classList.toggle("hidden", !s.minimap);
     const wrapOn = Boolean(s.wordWrap);
     $("primaryStage")?.classList.toggle("word-wrap", wrapOn);
+    $("secondaryStage")?.classList.toggle("word-wrap", wrapOn);
     textarea.setAttribute("wrap", wrapOn ? "soft" : "off");
+    secTextarea?.setAttribute("wrap", wrapOn ? "soft" : "off");
     const themeNames = {
       "vscode-dark": "🎨 VS Code Dark",
       "one-dark": "🎨 One Dark",
@@ -671,6 +730,21 @@
       row.appendChild(gt);
     }
 
+    if (!node.isDir && node.path) {
+      row.draggable = true;
+      row.addEventListener("dragstart", (e) => {
+        state.dragTabPayload = { source: "tree", path: node.path };
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "copyMove";
+          e.dataTransfer.setData("text/plain", node.path);
+        }
+      });
+      row.addEventListener("dragend", () => {
+        state.dragTabPayload = null;
+        hideSplitDropOverlays();
+      });
+    }
+
     row.addEventListener("click", () => {
       if (node.isDir) {
         if (isCollapsed) state.collapsedDirs.delete(node.path);
@@ -695,83 +769,231 @@
     }
   }
 
-  function showFileContextMenu(x, y, node) {
+  // Reusable VS Code-style Context Menu Renderer (labels, keyboard shortcuts, separators, disabled states, viewport clamping)
+  function showVSCodeContextMenu(x, y, entries) {
     const menu = $("contextMenu");
+    if (!menu) return;
+    closeAllTopMenus();
     menu.innerHTML = "";
-    const addItem = (label, fn) => {
-      const b = document.createElement("button");
-      b.textContent = label;
-      b.onclick = () => {
-        menu.classList.add("hidden");
-        fn();
-      };
-      menu.appendChild(b);
-    };
 
-    if (!node.isDir) {
-      addItem("開く", () => openFile(node.path));
-      addItem("🔢 Hex バイナリエディタで開く", () => openFile(node.path, 0, 1, { forceHex: true }));
-      addItem("分割エディタで右側に開く", () => openInSecondarySplit(node.path));
-      addItem("複製を作成", async () => {
-        const res = await api("/api/files/duplicate", { body: { path: node.path } });
-        state.tree = res.tree;
-        renderFileTree();
-        openFile(res.path);
-      });
-    } else {
-      addItem("このフォルダ内に新規ファイル...", () => promptNewFile(node.path + "/"));
-      addItem("このフォルダ内に新規フォルダ...", () => promptNewFolder(node.path + "/"));
+    for (const item of entries) {
+      if (!item) continue;
+      if (item.sep) {
+        if (menu.lastElementChild && !menu.lastElementChild.classList.contains("ctx-sep")) {
+          const hr = document.createElement("hr");
+          hr.className = "ctx-sep";
+          menu.appendChild(hr);
+        }
+        continue;
+      }
+      const isDisabled = typeof item.disabled === "function" ? Boolean(item.disabled()) : Boolean(item.disabled);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ctx-item" + (isDisabled ? " disabled" : "");
+
+      const leftSpan = document.createElement("span");
+      leftSpan.className = "ctx-left";
+      leftSpan.textContent = item.label || "";
+      btn.appendChild(leftSpan);
+
+      if (item.kb) {
+        const kbSpan = document.createElement("span");
+        kbSpan.className = "ctx-kb";
+        kbSpan.textContent = item.kb;
+        btn.appendChild(kbSpan);
+      }
+
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        if (isDisabled) return;
+        menu.classList.add("hidden");
+        if (typeof item.run === "function") item.run();
+      };
+      menu.appendChild(btn);
     }
 
-    addItem("エクスプローラーで表示", () => revealInExplorer(node.path));
+    if (menu.lastElementChild && menu.lastElementChild.classList.contains("ctx-sep")) {
+      menu.lastElementChild.remove();
+    }
 
-    addItem("名前の変更...", async () => {
-      const next = await askInputModal({
-        title: "ファイル / フォルダー名の変更",
-        label: "新しいパスを入力してください:",
-        defaultValue: node.path,
-      });
-      if (!next || next === node.path) return;
-      const res = await api("/api/files/rename", { body: { oldPath: node.path, newPath: next } });
-      state.tree = res.tree;
-      const tab = state.tabs.find((t) => t.path === node.path);
-      if (tab) {
-        tab.path = next;
-        if (state.activePath === node.path) state.activePath = next;
-      }
-      renderFileTree();
-      renderTabs();
-    });
-
-    addItem("削除...", async () => {
-      const ok = await askConfirmModal({
-        title: "削除の確認",
-        message: `'${node.path}' をディスクから削除してもよろしいですか？`,
-        okLabel: "削除する",
-        danger: true,
-      });
-      if (!ok) return;
-      const res = await api("/api/files/delete", { body: { path: node.path } });
-      state.tree = res.tree;
-      state.diagnostics = res.diagnostics || [];
-      delete state.clientDiagnostics[node.path];
-      closeTab(node.path, true);
-      renderFileTree();
-      renderDiagnostics();
-    });
-
-    menu.style.left = Math.min(x, window.innerWidth - 210) + "px";
-    menu.style.top = Math.min(y, window.innerHeight - 190) + "px";
+    menu.style.left = Math.max(6, x) + "px";
+    menu.style.top = Math.max(6, y) + "px";
     menu.classList.remove("hidden");
+
+    requestAnimationFrame(() => {
+      const rect = menu.getBoundingClientRect();
+      const clampedX = Math.max(6, Math.min(x, window.innerWidth - rect.width - 8));
+      const clampedY = Math.max(6, Math.min(y, window.innerHeight - rect.height - 8));
+      menu.style.left = clampedX + "px";
+      menu.style.top = clampedY + "px";
+    });
+  }
+
+  function copySpecificFilePath(relPath, relative = false) {
+    if (!relPath || relPath.startsWith("pkg:") || relPath.startsWith("git:")) return;
+    const text = relative
+      ? relPath
+      : `${(state.workspaceDir || "").replace(/[\\/]+$/, "")}\\${relPath.replace(/\//g, "\\")}`;
+    navigator.clipboard?.writeText(text);
+    toast(`パスをコピーしました: ${text}`);
+  }
+
+  function revealFileInSidebarTree(relPath) {
+    if (!relPath || relPath.startsWith("pkg:") || relPath.startsWith("git:")) return;
+    const parts = relPath.split("/");
+    let acc = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? `${acc}/${parts[i]}` : parts[i];
+      state.collapsedDirs.delete(acc);
+    }
+    activateSidebar("explorer");
+    renderFileTree();
+    requestAnimationFrame(() => {
+      const container = $("fileTree");
+      if (!container) return;
+      container.querySelectorAll(".tree-row").forEach((el) => {
+        if (el.dataset.treePath === relPath) {
+          el.classList.add("active");
+          el.scrollIntoView({ block: "nearest" });
+        }
+      });
+    });
+  }
+
+  function isRunnableFilePath(relPath) {
+    if (!relPath || relPath.startsWith("pkg:") || relPath.startsWith("git:")) return false;
+    const lower = relPath.toLowerCase();
+    return (
+      lower.endsWith(".gleam") ||
+      lower.endsWith(".mjs") ||
+      lower.endsWith(".js") ||
+      lower === "gleam.toml" ||
+      lower.endsWith("/gleam.toml")
+    );
+  }
+
+  function showFileContextMenu(x, y, node) {
+    const items = [];
+    if (!node.isDir) {
+      const canRun = isRunnableFilePath(node.path);
+      const isGleam = (node.path || "").toLowerCase().endsWith(".gleam");
+      const activeTargetName = state.config.target === "javascript" ? "JavaScript" : "BEAM";
+      items.push(
+        {
+          label: `▶ このファイルを実行 (Run — ${activeTargetName})`,
+          disabled: !canRun,
+          run: () => runFile(node.path),
+        }
+      );
+      if (isGleam) {
+        const altTarget = state.config.target === "javascript" ? "erlang" : "javascript";
+        const altLabel = altTarget === "javascript"
+          ? "🟨 JavaScript モードでこのファイルを実行"
+          : "⚡ BEAM モードでこのファイルを実行";
+        items.push(
+          { label: altLabel, run: () => runFile(node.path, altTarget) },
+          { label: "🐞 このファイルをデバッグ実行", run: () => startDebugging(node.path) }
+        );
+      }
+      items.push(
+        { sep: true },
+        { label: "プライマリ エディターで開く", run: () => openFile(node.path) },
+        { label: "右側に分割して開く (左右2画面)", kb: "Ctrl+\\", run: () => splitEditorInDirection("right", node.path) },
+        { label: "下側に分割して開く (上下2画面)", run: () => splitEditorInDirection("down", node.path) },
+        { label: "🔢 Hex バイナリエディタで開く", run: () => openFile(node.path, 0, 1, { forceHex: true }) },
+        { sep: true },
+        { label: "パスのコピー", kb: "Shift+Alt+C", run: () => copySpecificFilePath(node.path, false) },
+        { label: "相対パスのコピー", run: () => copySpecificFilePath(node.path, true) },
+        { label: "エクスプローラーで表示", kb: "Shift+Alt+R", run: () => revealInExplorer(node.path) },
+        { sep: true },
+        {
+          label: "複製を作成",
+          run: async () => {
+            const res = await api("/api/files/duplicate", { body: { path: node.path } });
+            state.tree = res.tree;
+            renderFileTree();
+            openFile(res.path);
+          },
+        }
+      );
+    } else {
+      items.push(
+        { label: "新しいファイル...", run: () => promptNewFile(node.path + "/") },
+        { label: "新しいフォルダー...", run: () => promptNewFolder(node.path + "/") },
+        { sep: true },
+        { label: "パスのコピー", run: () => copySpecificFilePath(node.path, false) },
+        { label: "相対パスのコピー", run: () => copySpecificFilePath(node.path, true) },
+        { label: "エクスプローラーで表示", run: () => revealInExplorer(node.path) }
+      );
+    }
+
+    items.push(
+      { sep: true },
+      {
+        label: "名前の変更...",
+        run: async () => {
+          const next = await askInputModal({
+            title: "ファイル / フォルダー名の変更",
+            label: "新しいパスを入力してください:",
+            defaultValue: node.path,
+          });
+          if (!next || next === node.path) return;
+          const res = await api("/api/files/rename", { body: { oldPath: node.path, newPath: next } });
+          state.tree = res.tree;
+          for (const list of [state.tabs, state.rightTabs]) {
+            const tab = list.find((t) => t.path === node.path);
+            if (tab) tab.path = next;
+          }
+          if (state.activePath === node.path) state.activePath = next;
+          if (state.secondaryPath === node.path) state.secondaryPath = next;
+          renderFileTree();
+          renderTabs();
+          if (state.splitOpen) renderSecondarySplit();
+        },
+      },
+      {
+        label: "削除...",
+        run: async () => {
+          const ok = await askConfirmModal({
+            title: "削除の確認",
+            message: `'${node.path}' をディスクから削除してもよろしいですか？`,
+            okLabel: "削除する",
+            danger: true,
+          });
+          if (!ok) return;
+          const res = await api("/api/files/delete", { body: { path: node.path } });
+          state.tree = res.tree;
+          state.diagnostics = res.diagnostics || [];
+          delete state.clientDiagnostics[node.path];
+          await closeTab(node.path, true);
+          await closeRightTab(node.path, true);
+          renderFileTree();
+          renderDiagnostics();
+        },
+      }
+    );
+
+    showVSCodeContextMenu(x, y, items);
   }
 
   function getActiveTab() {
     return state.tabs.find((t) => t.path === state.activePath) || null;
   }
 
+  function getRightActiveTab() {
+    return state.rightTabs.find((t) => t.path === state.secondaryPath) || null;
+  }
+
+  function setFocusedEditorGroup(group) {
+    state.focusedEditorGroup = group === "right" ? "right" : "left";
+    $("leftEditorGroup")?.classList.toggle("focused-group", state.focusedEditorGroup === "left");
+    $("secondaryEditorPane")?.classList.toggle("focused-group", state.focusedEditorGroup === "right");
+  }
+
   function setEditorOrPackageSurface(isPackageView) {
+    const primaryPane = $("primaryEditorPane");
     if (isPackageView) {
-      $("editorsSplit").classList.add("hidden");
+      primaryPane.classList.add("hidden");
       $("specialFileView").classList.add("hidden");
       $("gitCenterView").classList.add("hidden");
       $("fileModeBar").classList.add("hidden");
@@ -786,7 +1008,7 @@
   }
 
   function updateWorkspaceSurface(tab) {
-    const editorsSplit = $("editorsSplit");
+    const primaryPane = $("primaryEditorPane");
     const pkgView = $("packageDetailView");
     const specialView = $("specialFileView");
     const gitView = $("gitCenterView");
@@ -797,12 +1019,12 @@
       specialView.classList.add("hidden");
       gitView.classList.add("hidden");
       modeBar.classList.add("hidden");
-      editorsSplit.classList.remove("hidden");
+      primaryPane.classList.remove("hidden");
       return;
     }
 
     if (tab.kind === "package") {
-      editorsSplit.classList.add("hidden");
+      primaryPane.classList.add("hidden");
       specialView.classList.add("hidden");
       gitView.classList.add("hidden");
       modeBar.classList.add("hidden");
@@ -813,7 +1035,7 @@
     }
 
     if (tab.kind === "git") {
-      editorsSplit.classList.add("hidden");
+      primaryPane.classList.add("hidden");
       pkgView.classList.add("hidden");
       specialView.classList.add("hidden");
       modeBar.classList.add("hidden");
@@ -830,7 +1052,7 @@
 
     // 1. Hex / Binary / Executable (.exe, .dll, etc.) or explicit Hex override
     if (tab.forceHex || fk === "binary") {
-      editorsSplit.classList.add("hidden");
+      primaryPane.classList.add("hidden");
       modeBar.classList.add("hidden");
       $("findWidget").classList.add("hidden");
       $("quickFixBar").classList.add("hidden");
@@ -841,7 +1063,7 @@
 
     // 2. Embedded PDF Reference Viewer
     if (fk === "pdf") {
-      editorsSplit.classList.add("hidden");
+      primaryPane.classList.add("hidden");
       modeBar.classList.add("hidden");
       $("findWidget").classList.add("hidden");
       $("quickFixBar").classList.add("hidden");
@@ -852,7 +1074,7 @@
 
     // 3. Image Viewer
     if (fk === "image") {
-      editorsSplit.classList.add("hidden");
+      primaryPane.classList.add("hidden");
       modeBar.classList.add("hidden");
       $("findWidget").classList.add("hidden");
       $("quickFixBar").classList.add("hidden");
@@ -865,14 +1087,14 @@
     if (fk === "csv") {
       renderFileModeBar(tab);
       if (tab.csvMode !== "raw") {
-        editorsSplit.classList.add("hidden");
+        primaryPane.classList.add("hidden");
         $("findWidget").classList.add("hidden");
         $("quickFixBar").classList.add("hidden");
         specialView.classList.remove("hidden");
         renderCsvTableSurface(tab);
       } else {
         specialView.classList.add("hidden");
-        editorsSplit.classList.remove("hidden");
+        primaryPane.classList.remove("hidden");
       }
       return;
     }
@@ -880,14 +1102,14 @@
     // 5. Strict Live JSON Validator + Code Editor
     if (fk === "json") {
       specialView.classList.add("hidden");
-      editorsSplit.classList.remove("hidden");
+      primaryPane.classList.remove("hidden");
       updateJSONValidationForTab(tab);
       return;
     }
 
     // 6. Large Text (> 1MB safety cap) or Standard Code Editor (.gleam, .toml, .erl, .mjs, .md...)
     specialView.classList.add("hidden");
-    editorsSplit.classList.remove("hidden");
+    primaryPane.classList.remove("hidden");
     if (fk === "large_text" || tab.fileMeta?.truncated) {
       renderFileModeBar(tab);
     } else {
@@ -908,44 +1130,53 @@
 
     let tab = state.tabs.find((t) => t.path === path);
     if (!tab) {
-      const res = await api(`/api/files/read?path=${encodeURIComponent(path)}`);
-      const contentStr = typeof res.content === "string" ? res.content : "";
-      tab = {
-        kind: "file",
-        path: res.path,
-        fileKind: res.kind || "text",
-        fileMeta: {
-          size: res.size || 0,
-          ext: res.ext || "",
-          mimeType: res.mimeType || "",
-          truncated: Boolean(res.truncated),
-          sha256: res.sha256 || "",
-          pdfPages: res.pdfPages || 0,
-          pe: res.pe || null,
-        },
-        content: contentStr,
-        savedContent: contentStr,
-        scrollTop: 0,
-        scrollLeft: 0,
-        selectionStart: 0,
-        csvMode: "table", // "table" | "raw"
-        csvSep: detectCSVSeparator(res.path, contentStr),
-        csvFilter: "",
-        csvPage: 0,
-        hexOffset: 0,
-        hexTotalSize: res.size || 0,
-        hexBytes: null,
-        hexSelectedOffset: 0,
-        hexPendingNibble: null,
-        hexSearch: "",
-        hexPatches: new Map(),
-        forceHex: Boolean(opts.forceHex),
-        rawBust: Date.now(),
-      };
+      const existingRight = state.rightTabs.find((t) => t.path === path);
+      if (existingRight) {
+        tab = { ...existingRight, pinned: false, scrollTop: 0, scrollLeft: 0, selectionStart: 0 };
+        if (opts.forceHex !== undefined) tab.forceHex = Boolean(opts.forceHex);
+      } else {
+        const res = await api(`/api/files/read?path=${encodeURIComponent(path)}`);
+        const contentStr = typeof res.content === "string" ? res.content : "";
+        tab = {
+          kind: "file",
+          path: res.path,
+          pinned: false,
+          fileKind: res.kind || "text",
+          fileMeta: {
+            size: res.size || 0,
+            ext: res.ext || "",
+            mimeType: res.mimeType || "",
+            truncated: Boolean(res.truncated),
+            sha256: res.sha256 || "",
+            pdfPages: res.pdfPages || 0,
+            pe: res.pe || null,
+          },
+          content: contentStr,
+          savedContent: contentStr,
+          scrollTop: 0,
+          scrollLeft: 0,
+          selectionStart: 0,
+          csvMode: "table", // "table" | "raw"
+          csvSep: detectCSVSeparator(res.path, contentStr),
+          csvFilter: "",
+          csvPage: 0,
+          hexOffset: 0,
+          hexTotalSize: res.size || 0,
+          hexBytes: null,
+          hexSelectedOffset: 0,
+          hexPendingNibble: null,
+          hexSearch: "",
+          hexPatches: new Map(),
+          forceHex: Boolean(opts.forceHex),
+          rawBust: Date.now(),
+        };
+      }
       state.tabs.push(tab);
     } else if (opts.forceHex !== undefined) {
       tab.forceHex = Boolean(opts.forceHex);
     }
+
+    setFocusedEditorGroup("left");
 
     state.activePath = tab.path;
     recordRecentFile(tab.path);
@@ -1018,31 +1249,64 @@
     }
   }
 
+  function pushClosedTabHistory(tab, group) {
+    if (!tab) return;
+    state.closedTabsHistory = state.closedTabsHistory.filter((h) => !(h.path === tab.path && h.group === group));
+    state.closedTabsHistory.push({
+      path: tab.path,
+      kind: tab.kind || "file",
+      pkgName: tab.pkgName || "",
+      group: group || "left",
+    });
+    if (state.closedTabsHistory.length > 30) {
+      state.closedTabsHistory.shift();
+    }
+  }
+
+  async function reopenLastClosedTab(preferredGroup = null) {
+    if (state.closedTabsHistory.length === 0) {
+      toast("最近閉じたタブはありません");
+      return;
+    }
+    const last = state.closedTabsHistory.pop();
+    const grp = preferredGroup || last.group || "left";
+    if (last.kind === "package") {
+      openPackageDetail(last.pkgName);
+    } else if (last.kind === "git") {
+      openGitCenter();
+    } else if (grp === "right") {
+      await openInSecondarySplit(last.path);
+    } else {
+      await openFile(last.path);
+    }
+  }
+
   async function closeTab(path, force = false) {
     const idx = state.tabs.findIndex((t) => t.path === path);
-    if (idx < 0) return;
+    if (idx < 0) return true;
     const tab = state.tabs[idx];
-    if (!force && isTabDirty(tab)) {
+    const alsoOpenOnRight = state.splitOpen && state.rightTabs.some((rt) => rt.path === path);
+    if (!force && !alsoOpenOnRight && isTabDirty(tab)) {
       const ok = await askConfirmModal({
         title: "未保存の変更",
         message: `'${tab.path}' には未保存の変更があります。保存せずに閉じますか？`,
         okLabel: "保存せず閉じる",
         danger: true,
       });
-      if (!ok) return;
+      if (!ok) return false;
     }
-    // Clear any unsaved client-side JSON diagnostics if file is reverted/closed
-    if (tab.fileKind === "json" && tab.content !== tab.savedContent) {
+    if (!alsoOpenOnRight && tab.fileKind === "json" && tab.content !== tab.savedContent) {
       const savedCheck = validateJSONStrict(tab.savedContent || "");
       if (savedCheck.valid) delete state.clientDiagnostics[tab.path];
     }
+    pushClosedTabHistory(tab, "left");
     state.tabs.splice(idx, 1);
     if (state.activePath === path) {
       const next = state.tabs[idx] || state.tabs[idx - 1] || null;
       if (next) {
         if (next.kind === "package") openPackageDetail(next.pkgName);
         else if (next.kind === "git") openGitCenter();
-        else openFile(next.path);
+        else await openFile(next.path);
       } else {
         state.activePath = "";
         updateWorkspaceSurface(null);
@@ -1054,60 +1318,748 @@
       renderTabs();
     }
     renderDiagnostics();
+    return true;
+  }
+
+  async function closeRightTab(path, force = false) {
+    const idx = state.rightTabs.findIndex((t) => t.path === path);
+    if (idx < 0) return true;
+    const tab = state.rightTabs[idx];
+    const alsoOpenOnLeft = state.tabs.some((lt) => lt.path === path);
+    if (!force && !alsoOpenOnLeft && isTabDirty(tab)) {
+      const ok = await askConfirmModal({
+        title: "未保存の変更",
+        message: `'${tab.path}' には未保存の変更があります。保存せずに閉じますか？`,
+        okLabel: "保存せず閉じる",
+        danger: true,
+      });
+      if (!ok) return false;
+    }
+    pushClosedTabHistory(tab, "right");
+    state.rightTabs.splice(idx, 1);
+    if (state.rightTabs.length === 0 && state.secondaryMode === "file") {
+      state.secondaryPath = "";
+      state.splitOpen = false;
+      setFocusedEditorGroup("left");
+      await renderSecondarySplit();
+      renderTabs();
+      return true;
+    }
+    if (state.secondaryPath === path) {
+      const next = state.rightTabs[idx] || state.rightTabs[idx - 1] || null;
+      state.secondaryPath = next ? next.path : "";
+    }
+    await renderSecondarySplit();
+    return true;
+  }
+
+  function getGroupTabs(group) {
+    return group === "right" ? state.rightTabs : state.tabs;
+  }
+
+  async function closeTabsBatch(group, predicate) {
+    const list = [...getGroupTabs(group)];
+    for (const t of list) {
+      if (predicate(t)) {
+        const closed = group === "right"
+          ? await closeRightTab(t.path, false)
+          : await closeTab(t.path, false);
+        if (!closed) break;
+      }
+    }
+  }
+
+  async function closeOtherTabs(group, keepPath) {
+    await closeTabsBatch(group, (t) => t.path !== keepPath && !t.pinned);
+  }
+
+  async function closeTabsToRight(group, anchorPath) {
+    const list = getGroupTabs(group);
+    const idx = list.findIndex((t) => t.path === anchorPath);
+    if (idx < 0) return;
+    const targets = list.slice(idx + 1).filter((t) => !t.pinned).map((t) => t.path);
+    for (const p of targets) {
+      const ok = group === "right" ? await closeRightTab(p, false) : await closeTab(p, false);
+      if (!ok) break;
+    }
+  }
+
+  async function closeTabsToLeft(group, anchorPath) {
+    const list = getGroupTabs(group);
+    const idx = list.findIndex((t) => t.path === anchorPath);
+    if (idx <= 0) return;
+    const targets = list.slice(0, idx).filter((t) => !t.pinned).map((t) => t.path);
+    for (const p of targets) {
+      const ok = group === "right" ? await closeRightTab(p, false) : await closeTab(p, false);
+      if (!ok) break;
+    }
+  }
+
+  async function closeSavedTabs(group = null) {
+    const grp = group || state.focusedEditorGroup || "left";
+    await closeTabsBatch(grp, (t) => !t.pinned && !isTabDirty(t));
+  }
+
+  async function closeAllTabsInGroup(group) {
+    const targets = getGroupTabs(group).map((t) => t.path);
+    for (const p of targets) {
+      const ok = group === "right" ? await closeRightTab(p, false) : await closeTab(p, false);
+      if (!ok) break;
+    }
+  }
+
+  function togglePinTab(group, path) {
+    const list = getGroupTabs(group);
+    const idx = list.findIndex((t) => t.path === path);
+    if (idx < 0) return;
+    const tab = list[idx];
+    tab.pinned = !tab.pinned;
+    list.splice(idx, 1);
+    if (tab.pinned) {
+      let insertAt = 0;
+      while (insertAt < list.length && list[insertAt].pinned) insertAt++;
+      list.splice(insertAt, 0, tab);
+    } else {
+      let insertAt = 0;
+      while (insertAt < list.length && list[insertAt].pinned) insertAt++;
+      list.splice(insertAt, 0, tab);
+    }
+    if (group === "right") renderSecondaryTabs();
+    else renderTabs();
+  }
+
+  async function moveTabToOtherSide(path, fromGroup) {
+    if (!path || path.startsWith("pkg:") || path.startsWith("git:")) return;
+    if (fromGroup === "left") {
+      await openInSecondarySplit(path);
+      // Only remove from Left if Left has another tab (e.g. File B remains on Left, File A moves to Right!)
+      if (state.tabs.length > 1) {
+        await closeTab(path, true);
+      }
+      setFocusedEditorGroup("right");
+    } else {
+      await openFile(path);
+      await closeRightTab(path, true);
+      setFocusedEditorGroup("left");
+    }
+  }
+
+  async function swapLeftAndRightEditors() {
+    if (!state.splitOpen || state.secondaryMode !== "file") {
+      toast("2画面分割モード時に左右のファイルを入れ替えられます");
+      return;
+    }
+    const leftTab = getActiveTab();
+    const rightPath = state.secondaryPath;
+    if (!leftTab || leftTab.kind === "package" || leftTab.kind === "git" || !rightPath) {
+      toast("左右両方にファイルを開いた状態で実行してください");
+      return;
+    }
+    const leftPath = leftTab.path;
+    if (leftPath === rightPath) {
+      // If both sides show the same file and another tab exists, pick the other tab for left!
+      const alt = state.tabs.find((t) => t.kind !== "package" && t.kind !== "git" && t.path !== rightPath)
+        || state.rightTabs.find((t) => t.path !== leftPath);
+      if (alt) {
+        await openFile(alt.path);
+        toast(`左: ${alt.path.split("/").pop()} ⇄ 右: ${rightPath.split("/").pop()}`);
+      }
+      return;
+    }
+    saveCurrentTabScroll();
+    saveSecondaryTabScroll();
+
+    // Swap tab membership cleanly if each file lived exclusively on one side
+    const leftHadRight = state.tabs.some((t) => t.path === rightPath);
+    const rightHadLeft = state.rightTabs.some((t) => t.path === leftPath);
+
+    await openFile(rightPath);
+    await openInSecondarySplit(leftPath);
+
+    if (!leftHadRight && state.tabs.length > 1) {
+      const oldLeftIdx = state.tabs.findIndex((t) => t.path === leftPath && !t.pinned);
+      if (oldLeftIdx >= 0 && state.activePath !== leftPath) {
+        state.tabs.splice(oldLeftIdx, 1);
+      }
+    }
+    if (!rightHadLeft && state.rightTabs.length > 1) {
+      const oldRightIdx = state.rightTabs.findIndex((t) => t.path === rightPath && !t.pinned);
+      if (oldRightIdx >= 0 && state.secondaryPath !== rightPath) {
+        state.rightTabs.splice(oldRightIdx, 1);
+      }
+    }
+    renderTabs();
+    await renderSecondarySplit();
+    toast(`左右を入れ替えました — 左: ${rightPath.split("/").pop()}  |  右: ${leftPath.split("/").pop()}`);
+  }
+
+  function showTabContextMenu(e, tab, group = "left") {
+    e.preventDefault();
+    e.stopPropagation();
+    const list = getGroupTabs(group);
+    const idx = list.findIndex((t) => t.path === tab.path);
+    const isFile = tab.kind !== "package" && tab.kind !== "git";
+    const dirty = isTabDirty(tab);
+
+    const hasOtherClosable = list.some((t) => t.path !== tab.path && !t.pinned);
+    const hasRightClosable = idx >= 0 && list.slice(idx + 1).some((t) => !t.pinned);
+    const hasLeftClosable = idx > 0 && list.slice(0, idx).some((t) => !t.pinned);
+    const hasSavedClosable = list.some((t) => !t.pinned && !isTabDirty(t));
+    const canSwap = Boolean(
+      state.splitOpen &&
+      state.secondaryMode === "file" &&
+      state.secondaryPath &&
+      getActiveTab() &&
+      getActiveTab().kind !== "package" &&
+      getActiveTab().kind !== "git"
+    );
+
+    const canRunTab = isFile && isRunnableFilePath(tab.path);
+    const isGleamTab = isFile && tab.path.toLowerCase().endsWith(".gleam");
+
+    const menuItems = [
+      {
+        label: "▶ このファイルを実行 (Run)",
+        disabled: !canRunTab,
+        run: () => runFile(tab.path),
+      },
+      ...(isGleamTab
+        ? [{ label: "🐞 このファイルをデバッグ実行", run: () => startDebugging(tab.path) }]
+        : []),
+      { sep: true },
+      {
+        label: "閉じる",
+        kb: "Ctrl+W",
+        run: () => (group === "right" ? closeRightTab(tab.path) : closeTab(tab.path)),
+      },
+      {
+        label: "他を閉じる",
+        disabled: !hasOtherClosable,
+        run: () => closeOtherTabs(group, tab.path),
+      },
+      {
+        label: "右のタブを閉じる",
+        disabled: !hasRightClosable,
+        run: () => closeTabsToRight(group, tab.path),
+      },
+      {
+        label: "左のタブを閉じる",
+        disabled: !hasLeftClosable,
+        run: () => closeTabsToLeft(group, tab.path),
+      },
+      {
+        label: "保存したものを閉じる",
+        kb: "Ctrl+K U",
+        disabled: !hasSavedClosable,
+        run: () => closeSavedTabs(group),
+      },
+      {
+        label: "すべて閉じる",
+        kb: "Ctrl+K Ctrl+W",
+        run: () => closeAllTabsInGroup(group),
+      },
+      { sep: true },
+      {
+        label: "閉じたタブを再度開く",
+        kb: "Ctrl+Shift+T",
+        disabled: state.closedTabsHistory.length === 0,
+        run: () => reopenLastClosedTab(group),
+      },
+    ];
+
+    if (isFile && dirty) {
+      menuItems.push({
+        label: "保存",
+        kb: "Ctrl+S",
+        run: async () => {
+          if (group === "right") {
+            state.secondaryPath = tab.path;
+            await saveSpecificTab(tab);
+          } else {
+            await openFile(tab.path);
+            await saveActiveFile();
+          }
+        },
+      });
+    }
+
+    menuItems.push(
+      {
+        label: tab.pinned ? "📌 タブのピン留めを外す" : "📌 タブをピン留めする",
+        run: () => togglePinTab(group, tab.path),
+      },
+      { sep: true },
+      {
+        label: "パスのコピー",
+        kb: "Shift+Alt+C",
+        disabled: !isFile,
+        run: () => copySpecificFilePath(tab.path, false),
+      },
+      {
+        label: "相対パスのコピー",
+        kb: "Ctrl+K Ctrl+Shift+C",
+        disabled: !isFile,
+        run: () => copySpecificFilePath(tab.path, true),
+      },
+      {
+        label: "エクスプローラーで表示",
+        kb: "Shift+Alt+R",
+        disabled: !isFile,
+        run: () => revealInExplorer(tab.path),
+      },
+      {
+        label: "サイドバーのツリーで選択",
+        disabled: !isFile,
+        run: () => revealFileInSidebarTree(tab.path),
+      },
+      { sep: true }
+    );
+
+    const isVert = state.splitOrientation === "vertical";
+    if (group === "left") {
+      menuItems.push(
+        {
+          label: "右側に分割して開く (左右2画面)",
+          kb: "Ctrl+\\",
+          disabled: !isFile,
+          run: () => splitEditorInDirection("right", tab.path),
+        },
+        {
+          label: "下側に分割して開く (上下2画面)",
+          disabled: !isFile,
+          run: () => splitEditorInDirection("down", tab.path),
+        },
+        {
+          label: isVert ? "下側のエディターへ移動" : "右側のエディターへ移動",
+          disabled: !isFile,
+          run: () => moveTabToOtherSide(tab.path, "left"),
+        }
+      );
+    } else {
+      menuItems.push(
+        {
+          label: isVert ? "上側のエディターで開く" : "左側のエディターで開く",
+          disabled: !isFile,
+          run: () => openFile(tab.path),
+        },
+        {
+          label: isVert ? "上側のエディターへ移動" : "左側のエディターへ移動",
+          disabled: !isFile,
+          run: () => moveTabToOtherSide(tab.path, "right"),
+        }
+      );
+    }
+
+    menuItems.push(
+      {
+        label: isVert ? "上下のエディターを入れ替える (上 ⇄ 下)" : "左右のエディターを入れ替える (左 ⇄ 右)",
+        disabled: !canSwap,
+        run: () => swapLeftAndRightEditors(),
+      },
+      {
+        label: isVert ? "分割方向を左右分割に切り替える (◫)" : "分割方向を上下分割に切り替える (⊟)",
+        kb: "Alt+Shift+0",
+        disabled: !state.splitOpen,
+        run: () => toggleSplitOrientation(),
+      },
+      {
+        label: "このエディターグループを最大化 / 復元",
+        kb: "Ctrl+K Ctrl+M",
+        run: () => toggleMaximizeEditorArea(group),
+      }
+    );
+
+    showVSCodeContextMenu(e.clientX, e.clientY, menuItems);
+  }
+
+  function showTabBarEmptyContextMenu(e, group = "left") {
+    if (e.target.closest(".tab-item")) return;
+    e.preventDefault();
+    const list = getGroupTabs(group);
+    const hasSaved = list.some((t) => !t.pinned && !isTabDirty(t));
+    const isVert = state.splitOrientation === "vertical";
+    showVSCodeContextMenu(e.clientX, e.clientY, [
+      { label: "新しいテキスト ファイル", kb: "Ctrl+N", run: () => promptNewFile("src/") },
+      {
+        label: "閉じたタブを再度開く",
+        kb: "Ctrl+Shift+T",
+        disabled: state.closedTabsHistory.length === 0,
+        run: () => reopenLastClosedTab(group),
+      },
+      { sep: true },
+      {
+        label: "保存したものを閉じる",
+        kb: "Ctrl+K U",
+        disabled: !hasSaved,
+        run: () => closeSavedTabs(group),
+      },
+      {
+        label: "すべて閉じる",
+        kb: "Ctrl+K Ctrl+W",
+        disabled: list.length === 0,
+        run: () => closeAllTabsInGroup(group),
+      },
+      { sep: true },
+      {
+        label: "エディターを右に分割 (左右2画面)",
+        kb: "Ctrl+\\",
+        run: () => splitEditorInDirection("right"),
+      },
+      {
+        label: "エディターを下に分割 (上下2画面)",
+        run: () => splitEditorInDirection("down"),
+      },
+      {
+        label: isVert ? "分割方向を左右分割に切替 (◫)" : "分割方向を上下分割に切替 (⊟)",
+        kb: "Alt+Shift+0",
+        disabled: !state.splitOpen,
+        run: () => toggleSplitOrientation(),
+      },
+      {
+        label: "分割比率を 50:50 に均等化",
+        disabled: !state.splitOpen,
+        run: () => resetSplitRatio(),
+      },
+      {
+        label: "エディター表示領域を最大化 / 復元",
+        kb: "Ctrl+K Ctrl+M",
+        run: () => toggleMaximizeEditorArea(group),
+      },
+    ]);
+  }
+
+  function buildTabDomElement(tab, group, activePathInGroup) {
+    const el = document.createElement("div");
+    el.className = "tab-item"
+      + (tab.path === activePathInGroup ? " active" : "")
+      + (tab.pinned ? " pinned" : "");
+    el.dataset.tabPath = tab.path;
+    el.dataset.tabGroup = group;
+
+    const isPkg = tab.kind === "package";
+    const isGit = tab.kind === "git";
+    const isFile = !isPkg && !isGit;
+    const name = isPkg
+      ? `Hex: ${tab.pkgName}`
+      : isGit
+      ? `Git: ${state.git?.repo?.name || state.config.name || "管理センター"}`
+      : tab.path.split("/").pop();
+    const dirty = isTabDirty(tab);
+
+    if (tab.pinned) {
+      const pinSpan = document.createElement("span");
+      pinSpan.className = "tab-pin-icon";
+      pinSpan.textContent = "📌";
+      pinSpan.title = "ピン留め中 (クリックで解除)";
+      pinSpan.onclick = (ev) => {
+        ev.stopPropagation();
+        togglePinTab(group, tab.path);
+      };
+      el.appendChild(pinSpan);
+    }
+
+    const ico = document.createElement("span");
+    ico.textContent = isPkg ? "📦" : isGit ? "🌿" : fileIcon(name, false, false);
+    if (isFile && name.endsWith(".gleam")) ico.style.color = "var(--gleam-star)";
+
+    const lbl = document.createElement("span");
+    lbl.textContent = name;
+    lbl.title = isPkg
+      ? `Hex Package: ${tab.pkgName}`
+      : isGit
+      ? "Git 管理センター & 変更履歴・コード差分"
+      : `${tab.path} (${group === "right" ? "右側エディター" : "左側エディター"} — 右クリックでタブメニュー / ドラッグで移動)`;
+
+    el.append(ico, lbl);
+    if (dirty) {
+      const dot = document.createElement("span");
+      dot.className = "tab-dirty";
+      dot.textContent = "●";
+      el.appendChild(dot);
+    }
+
+    if (!tab.pinned) {
+      const closeBtn = document.createElement("span");
+      closeBtn.className = "tab-close";
+      closeBtn.textContent = "✕";
+      closeBtn.title = "閉じる (Ctrl+W)";
+      closeBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        if (group === "right") closeRightTab(tab.path);
+        else closeTab(tab.path);
+      };
+      el.appendChild(closeBtn);
+    }
+
+    // Left click activates tab in its group
+    el.onclick = () => {
+      setFocusedEditorGroup(group);
+      if (group === "right") {
+        openInSecondarySplit(tab.path);
+      } else {
+        if (isPkg) openPackageDetail(tab.pkgName);
+        else if (isGit) openGitCenter();
+        else openFile(tab.path);
+      }
+    };
+
+    // Middle click closes unpinned tab (VS Code standard!)
+    el.addEventListener("auxclick", (ev) => {
+      if (ev.button === 1 && !tab.pinned) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (group === "right") closeRightTab(tab.path);
+        else closeTab(tab.path);
+      }
+    });
+
+    // Right click opens authentic VS Code Tab Context Menu!
+    el.addEventListener("contextmenu", (ev) => showTabContextMenu(ev, tab, group));
+
+    // Drag & Drop (reorder within tab bar OR drag across Left <-> Right editor groups!)
+    if (isFile) {
+      el.draggable = true;
+      el.addEventListener("dragstart", (ev) => {
+        state.dragTabPayload = { source: group, path: tab.path };
+        el.classList.add("dragging");
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "copyMove";
+          ev.dataTransfer.setData("text/plain", tab.path);
+        }
+      });
+      el.addEventListener("dragend", () => {
+        el.classList.remove("dragging");
+        state.dragTabPayload = null;
+        clearTabDropIndicators();
+        hideSplitDropOverlays();
+      });
+      el.addEventListener("dragover", (ev) => {
+        if (!state.dragTabPayload) return;
+        ev.preventDefault();
+        clearTabDropIndicators();
+        const rect = el.getBoundingClientRect();
+        const after = ev.clientX > rect.left + rect.width / 2;
+        el.classList.add(after ? "drop-after" : "drop-before");
+      });
+      el.addEventListener("dragleave", () => {
+        el.classList.remove("drop-before", "drop-after");
+      });
+      el.addEventListener("drop", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const payload = state.dragTabPayload;
+        const rect = el.getBoundingClientRect();
+        const insertAfter = ev.clientX > rect.left + rect.width / 2;
+        clearTabDropIndicators();
+        hideSplitDropOverlays();
+        if (!payload || !payload.path) return;
+        await handleDropOnTabBar(payload, group, tab.path, insertAfter);
+      });
+    }
+
+    return el;
+  }
+
+  function clearTabDropIndicators() {
+    document.querySelectorAll(".tab-item.drop-before, .tab-item.drop-after").forEach((el) => {
+      el.classList.remove("drop-before", "drop-after");
+    });
+  }
+
+  async function handleDropOnTabBar(payload, targetGroup, targetTabPath = "", insertAfter = true) {
+    const srcPath = payload.path;
+    if (!srcPath || srcPath.startsWith("pkg:") || srcPath.startsWith("git:")) return;
+
+    if (payload.source === targetGroup) {
+      // Reorder tabs within the same group!
+      const list = getGroupTabs(targetGroup);
+      const fromIdx = list.findIndex((t) => t.path === srcPath);
+      if (fromIdx < 0) return;
+      const [moved] = list.splice(fromIdx, 1);
+      if (!targetTabPath) {
+        list.push(moved);
+      } else {
+        let toIdx = list.findIndex((t) => t.path === targetTabPath);
+        if (toIdx < 0) list.push(moved);
+        else {
+          if (insertAfter) toIdx++;
+          list.splice(toIdx, 0, moved);
+        }
+      }
+      if (targetGroup === "right") renderSecondaryTabs();
+      else renderTabs();
+      return;
+    }
+
+    // Cross-group move (Left -> Right, Right -> Left, or Explorer Tree -> Left/Right)!
+    if (targetGroup === "right") {
+      await openInSecondarySplit(srcPath);
+      if (payload.source === "left" && state.tabs.length > 1) {
+        await closeTab(srcPath, true);
+      }
+      setFocusedEditorGroup("right");
+    } else {
+      await openFile(srcPath);
+      if (payload.source === "right") {
+        await closeRightTab(srcPath, true);
+      }
+      setFocusedEditorGroup("left");
+    }
+  }
+
+  function revealActiveTabInStrip(bar) {
+    if (!bar) return;
+    requestAnimationFrame(() => {
+      const activeEl = bar.querySelector(".tab-item.active");
+      if (activeEl && bar.scrollWidth > bar.clientWidth) {
+        activeEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    });
   }
 
   function renderTabs() {
     const bar = $("tabsBar");
+    if (!bar) return;
     bar.innerHTML = "";
     for (const tab of state.tabs) {
-      const el = document.createElement("div");
-      el.className = "tab-item" + (tab.path === state.activePath ? " active" : "");
-
-      const isPkg = tab.kind === "package";
-      const isGit = tab.kind === "git";
-      const name = isPkg
-        ? `Hex: ${tab.pkgName}`
-        : isGit
-        ? `Git: ${state.git?.repo?.name || state.config.name || "管理センター"}`
-        : tab.path.split("/").pop();
-      const dirty = isTabDirty(tab);
-
-      const ico = document.createElement("span");
-      ico.textContent = isPkg ? "📦" : isGit ? "🌿" : fileIcon(name, false, false);
-      if (!isPkg && !isGit && name.endsWith(".gleam")) ico.style.color = "var(--gleam-star)";
-
-      const lbl = document.createElement("span");
-      lbl.textContent = name;
-      lbl.title = isPkg ? `Hex Package: ${tab.pkgName}` : isGit ? "Git 管理センター & 変更履歴・コード差分" : tab.path;
-
-      el.append(ico, lbl);
-      if (dirty) {
-        const dot = document.createElement("span");
-        dot.className = "tab-dirty";
-        dot.textContent = "●";
-        el.appendChild(dot);
-      }
-
-      const closeBtn = document.createElement("span");
-      closeBtn.className = "tab-close";
-      closeBtn.textContent = "✕";
-      closeBtn.onclick = (e) => {
-        e.stopPropagation();
-        closeTab(tab.path);
-      };
-      el.appendChild(closeBtn);
-
-      el.onclick = () => {
-        if (isPkg) openPackageDetail(tab.pkgName);
-        else if (isGit) openGitCenter();
-        else openFile(tab.path);
-      };
-      bar.appendChild(el);
+      bar.appendChild(buildTabDomElement(tab, "left", state.activePath));
     }
+    revealActiveTabInStrip(bar);
+
+    const isVert = state.splitOrientation === "vertical";
+    const swapBtn = $("btnSwapLeftRight");
+    if (swapBtn) {
+      swapBtn.classList.toggle("hidden", !state.splitOpen);
+      swapBtn.textContent = isVert ? "⇅ 上下入替" : "⇄ 左右入替";
+      swapBtn.title = isVert
+        ? "上側のファイルと下側のファイルを入れ替える (上 ⇄ 下)"
+        : "左側のファイルと右側のファイルを入れ替える (左 ⇄ 右)";
+    }
+    const orientBtn = $("btnSplitOrientation");
+    if (orientBtn) {
+      orientBtn.classList.toggle("hidden", !state.splitOpen);
+      orientBtn.textContent = isVert ? "◫ 左右分割へ" : "⊟ 上下分割へ";
+    }
+    const secOrientBtn = $("btnSecSplitOrientation");
+    if (secOrientBtn) {
+      secOrientBtn.textContent = isVert ? "◫" : "⊟";
+      secOrientBtn.title = isVert
+        ? "左右2画面分割へ切り替え (Alt+Shift+0)"
+        : "上下2画面分割へ切り替え (Alt+Shift+0)";
+    }
+    const splitBtn = $("btnSplitEditor");
+    if (splitBtn) {
+      splitBtn.textContent = state.splitOpen
+        ? (isVert ? "⊟ 分割解除" : "◫ 分割解除")
+        : "◫ 2画面分割";
+    }
+    const maxBtn = $("btnMaximizeEditor");
+    if (maxBtn) {
+      const isMax = state.splitOpen ? state.maximizedGroup === "left" : state.editorAreaMaximized;
+      maxBtn.classList.toggle("active", Boolean(isMax));
+      maxBtn.textContent = isMax ? "⤡" : "⤢";
+    }
+    const secMaxBtn = $("btnMaximizeSecondaryGroup");
+    if (secMaxBtn) {
+      const isSecMax = state.maximizedGroup === "right";
+      secMaxBtn.classList.toggle("active", isSecMax);
+      secMaxBtn.textContent = isSecMax ? "⤡" : "⤢";
+    }
+    const syncBtn = $("btnSyncScrollToggle");
+    if (syncBtn) {
+      syncBtn.classList.toggle("active", Boolean(state.syncSplitScroll));
+    }
+    applyEditorsSplitLayout();
     syncNativeWindowTitle();
   }
 
+  function renderSecondaryTabs() {
+    const bar = $("secondaryTabsBar");
+    if (!bar) return;
+    bar.innerHTML = "";
+    if (state.secondaryMode === "diff") {
+      const pill = document.createElement("div");
+      pill.className = "tab-item active";
+      pill.innerHTML = `<span>⇄</span><span>${escapeHTML(state.secondaryDiffTitle || "差分プレビュー")}</span>`;
+      bar.appendChild(pill);
+      return;
+    }
+    if (state.secondaryMode === "json_tree") {
+      const pill = document.createElement("div");
+      pill.className = "tab-item active";
+      pill.innerHTML = `<span>🌳</span><span>JSON 構造ツリー: ${escapeHTML(state.activePath)}</span>`;
+      bar.appendChild(pill);
+      return;
+    }
+    for (const tab of state.rightTabs) {
+      bar.appendChild(buildTabDomElement(tab, "right", state.secondaryPath));
+    }
+    revealActiveTabInStrip(bar);
+  }
+
+  function syncBufferAcrossGroups(path, newContent, markSaved = false) {
+    for (const list of [state.tabs, state.rightTabs]) {
+      const t = list.find((item) => item.path === path);
+      if (t) {
+        t.content = newContent;
+        if (markSaved) t.savedContent = newContent;
+      }
+    }
+  }
+
+  async function saveSpecificTab(tab) {
+    if (!tab || tab.kind === "package" || tab.kind === "git") return;
+    if (tab.fileKind === "pdf" || tab.fileKind === "image" || tab.fileMeta?.truncated) {
+      toast("参照専用ビュー表示中です");
+      return;
+    }
+    try {
+      const res = await api("/api/files/write", {
+        body: { path: tab.path, content: tab.content },
+      });
+      syncBufferAcrossGroups(tab.path, res.content, true);
+      if (state.activePath === tab.path && isTabUsingCodeEditor(getActiveTab()) && textarea.value !== res.content) {
+        applyActiveBufferUpdate(res.content, { markSaved: true });
+      }
+      if (state.splitOpen && state.secondaryPath === tab.path && secTextarea && secTextarea.value !== res.content) {
+        secTextarea.value = res.content;
+        renderSecondaryCodeLayer();
+      }
+      if (res.config) state.config = res.config;
+      if (res.tree) state.tree = res.tree;
+      if (res.git) state.git = res.git;
+      if (res.diagnostics) state.diagnostics = res.diagnostics;
+      if (res.targetSummary) state.targetSummary = res.targetSummary;
+      if (res.symbolsByModule) state.symbolsByModule = res.symbolsByModule;
+      if (res.tests) state.tests = res.tests;
+      if (res.preview) state.preview = res.preview;
+
+      renderTargetModeUI();
+      renderTabs();
+      renderSecondaryTabs();
+      renderFileTree();
+      renderGitPanel();
+      renderEditorLayer();
+      if (state.splitOpen) renderSecondaryCodeLayer();
+      renderDiagnostics();
+      renderOutlineAndCompat();
+      renderTestsList();
+      renderCompiledInspector();
+      renderStatusBar();
+      toast(`保存しました: ${tab.path}`);
+    } catch (err) {
+      toast("保存失敗: " + err.message);
+    }
+  }
+
   async function saveActiveFile() {
+    if (state.splitOpen && state.focusedEditorGroup === "right") {
+      const rTab = getRightActiveTab();
+      if (rTab) {
+        await saveSpecificTab(rTab);
+        return;
+      }
+    }
     const tab = getActiveTab();
     if (!tab || tab.kind === "package" || tab.kind === "git") return;
 
@@ -1164,10 +2116,13 @@
       });
       const usesCode = isTabUsingCodeEditor(tab);
       const selLoc = usesCode ? getCursorLineCol() : { line: 1, col: 1 };
-      tab.content = res.content;
-      tab.savedContent = res.content;
+      syncBufferAcrossGroups(tab.path, res.content, true);
       if (usesCode && textarea.value !== res.content) {
         applyActiveBufferUpdate(res.content, { markSaved: true, preserveLineCol: selLoc });
+      }
+      if (state.splitOpen && state.secondaryPath === tab.path && secTextarea && secTextarea.value !== res.content) {
+        secTextarea.value = res.content;
+        renderSecondaryCodeLayer();
       }
       if (res.config) state.config = res.config;
       if (res.tree) state.tree = res.tree;
@@ -1206,16 +2161,17 @@
   }
 
   async function saveAllFiles() {
-    for (const tab of state.tabs) {
-      if (!isTabDirty(tab)) continue;
+    const seenPaths = new Set();
+    for (const tab of [...state.tabs, ...state.rightTabs]) {
+      if (!tab || seenPaths.has(tab.path) || !isTabDirty(tab)) continue;
+      seenPaths.add(tab.path);
       if (tab.fileKind === "binary" || tab.forceHex) {
         const patches = Array.from(tab.hexPatches.entries()).map(([offset, value]) => ({ offset, value }));
         await api("/api/files/hex-patch", { body: { path: tab.path, patches } });
         tab.hexPatches.clear();
       } else if (!tab.fileMeta?.truncated) {
         const res = await api("/api/files/write", { body: { path: tab.path, content: tab.content } });
-        tab.content = res.content;
-        tab.savedContent = res.content;
+        syncBufferAcrossGroups(tab.path, res.content, true);
       }
     }
     const cur = getActiveTab();
@@ -1223,6 +2179,7 @@
       await loadHexPage(cur, cur.hexOffset || 0, true);
     }
     renderTabs();
+    renderSecondaryTabs();
     triggerLiveAnalyze();
     toast("すべてのファイルを保存しました");
   }
@@ -1503,6 +2460,22 @@
       cur.scrollTop = st;
       cur.scrollLeft = sl;
     }
+    if (
+      state.syncSplitScroll &&
+      state.splitOpen &&
+      state.secondaryMode === "file" &&
+      secTextarea &&
+      !syncScrollLock &&
+      !$("secondaryCodePane")?.classList.contains("hidden")
+    ) {
+      syncScrollLock = true;
+      const ratio = maxTop > 0 ? st / maxTop : 0;
+      const secMaxTop = Math.max(0, secTextarea.scrollHeight - secTextarea.clientHeight);
+      secTextarea.scrollTop = Math.round(ratio * secMaxTop);
+      secTextarea.scrollLeft = sl;
+      syncSecondaryEditorScroll();
+      syncScrollLock = false;
+    }
     if (!scrollRafPending) {
       scrollRafPending = true;
       requestAnimationFrame(() => {
@@ -1728,21 +2701,49 @@
     toast("クイックフィックスを適用しました");
   }
 
-  function rebuildMinimapStaticLayer() {
-    const { lines, fileDiags, bpSet } = cachedMinimap;
-    const w = minimap.width;
-    const h = minimap.height;
-    if (minimapOffscreen.width !== w || minimapOffscreen.height !== h) {
-      minimapOffscreen.width = w;
-      minimapOffscreen.height = h;
-    }
-    const ctx = minimapOffscreen.getContext("2d");
-    ctx.clearRect(0, 0, w, h);
+  // ==================== AUTHENTIC VS CODE MINIMAP VIEWPORT SLIDER ENGINE ====================
+  const primaryMinimapUI = { hovering: false, overSlider: false, dragging: false, grabOffset: 0 };
+  const secondaryMinimapUI = { hovering: false, overSlider: false, dragging: false, grabOffset: 0 };
 
-    const rowH = Math.max(2, Math.min(4, Math.floor(h / Math.max(lines.length, 45))));
+  function computeMinimapMetrics(canvasEl, taEl, lineCount) {
+    const h = Math.max(1, canvasEl.height || canvasEl.clientHeight || 1);
+    const w = Math.max(1, canvasEl.width || canvasEl.clientWidth || 76);
+    const count = Math.max(1, lineCount || 1);
+    const rowH = count <= 140 ? 3 : 2;
+    const rawContentH = count * rowH + 12;
+    const maxScrollTop = Math.max(0, taEl.scrollHeight - taEl.clientHeight);
+    const scrollRatio = maxScrollTop > 0 ? Math.max(0, Math.min(1, taEl.scrollTop / maxScrollTop)) : 0;
+
+    // Visible fraction of the buffer inside the editor viewport
+    const visibleFrac = taEl.scrollHeight > 0
+      ? Math.min(1, taEl.clientHeight / Math.max(1, taEl.scrollHeight))
+      : 1;
+
+    const trackH = Math.min(h, Math.max(36, rawContentH));
+    const vpHeight = Math.min(trackH, Math.max(24, Math.round(visibleFrac * trackH)));
+    const sliderTravel = Math.max(0, trackH - vpHeight);
+    const vpTop = Math.round(scrollRatio * sliderTravel);
+
+    // When file is taller than the minimap canvas, scroll minimap content proportionally just like VS Code!
+    const minimapOverflow = Math.max(0, rawContentH - h);
+    const minimapScrollY = Math.round(scrollRatio * minimapOverflow);
+
+    return { w, h, rowH, rawContentH, trackH, vpTop, vpHeight, sliderTravel, maxScrollTop, minimapScrollY };
+  }
+
+  function paintMinimapLinesToCanvas(offCanvas, cacheObj, w, contentH, rowH) {
+    const targetH = Math.min(16384, Math.max(1, contentH));
+    if (offCanvas.width !== w || offCanvas.height !== targetH) {
+      offCanvas.width = w;
+      offCanvas.height = targetH;
+    }
+    const ctx = offCanvas.getContext("2d");
+    ctx.clearRect(0, 0, w, targetH);
+
+    const { lines, fileDiags, bpSet } = cacheObj;
     for (let i = 0; i < lines.length; i++) {
       const y = i * rowH + 4;
-      if (y > h) break;
+      if (y > targetH) break;
       const line = lines[i];
       const trimmed = line.trim();
       if (trimmed) {
@@ -1750,12 +2751,12 @@
         const x = Math.min(26, 4 + indent * 1.5);
         const len = Math.min(w - x - 6, trimmed.length * 1.1);
 
-        if (trimmed.startsWith("//")) ctx.fillStyle = "rgba(106, 153, 85, 0.55)";
-        else if (trimmed.startsWith("pub ") || trimmed.startsWith("fn ") || trimmed.startsWith("type ")) ctx.fillStyle = "rgba(86, 156, 214, 0.78)";
-        else if (trimmed.startsWith("import ")) ctx.fillStyle = "rgba(78, 201, 176, 0.68)";
-        else ctx.fillStyle = "rgba(195, 200, 210, 0.34)";
+        if (trimmed.startsWith("//")) ctx.fillStyle = "rgba(106, 153, 85, 0.58)";
+        else if (trimmed.startsWith("pub ") || trimmed.startsWith("fn ") || trimmed.startsWith("type ")) ctx.fillStyle = "rgba(86, 156, 214, 0.82)";
+        else if (trimmed.startsWith("import ")) ctx.fillStyle = "rgba(78, 201, 176, 0.72)";
+        else ctx.fillStyle = "rgba(195, 200, 210, 0.36)";
 
-        ctx.fillRect(x, y, Math.max(4, len), Math.max(1.5, rowH - 1));
+        ctx.fillRect(x, y, Math.max(4, len), Math.max(1.2, rowH - 0.8));
       }
       const diag = fileDiags.get(i + 1);
       if (diag) {
@@ -1767,50 +2768,148 @@
         ctx.fillRect(0, y, 4, Math.max(2, rowH));
       }
     }
-    minimapStaticDirty = false;
+  }
+
+  function renderMinimapCanvasSurface(canvasEl, offCanvas, cacheObj, isDirtyFlag, taEl, uiState) {
+    if (!state.settings.minimap || !canvasEl || !taEl) return false;
+    const m = computeMinimapMetrics(canvasEl, taEl, cacheObj.lines.length);
+    const neededOffH = Math.min(16384, Math.max(m.h, m.rawContentH));
+    if (isDirtyFlag || offCanvas.width !== m.w || offCanvas.height !== neededOffH) {
+      paintMinimapLinesToCanvas(offCanvas, cacheObj, m.w, neededOffH, m.rowH);
+    }
+
+    const ctx = canvasEl.getContext("2d");
+    ctx.clearRect(0, 0, m.w, m.h);
+    ctx.drawImage(offCanvas, 0, m.minimapScrollY, m.w, m.h, 0, 0, m.w, m.h);
+
+    // Draw authentic VS Code shaded viewport slider thumb
+    if (uiState.dragging) {
+      ctx.fillStyle = "rgba(130, 145, 165, 0.36)";
+      ctx.strokeStyle = "rgba(0, 120, 212, 0.88)";
+    } else if (uiState.overSlider) {
+      ctx.fillStyle = "rgba(135, 135, 135, 0.30)";
+      ctx.strokeStyle = "rgba(180, 180, 180, 0.52)";
+    } else if (uiState.hovering) {
+      ctx.fillStyle = "rgba(121, 121, 121, 0.24)";
+      ctx.strokeStyle = "rgba(160, 160, 160, 0.38)";
+    } else {
+      ctx.fillStyle = "rgba(121, 121, 121, 0.17)";
+      ctx.strokeStyle = "rgba(150, 150, 150, 0.24)";
+    }
+    ctx.fillRect(0, m.vpTop, m.w, m.vpHeight);
+    ctx.strokeRect(0.5, m.vpTop + 0.5, m.w - 1, Math.max(1, m.vpHeight - 1));
+    return true;
   }
 
   function drawMinimapViewport() {
-    if (!state.settings.minimap) return;
-    const w = minimap.width;
-    const h = minimap.height;
-    if (minimapStaticDirty || minimapOffscreen.height !== h) {
-      rebuildMinimapStaticLayer();
+    if (renderMinimapCanvasSurface(minimap, minimapOffscreen, cachedMinimap, minimapStaticDirty, textarea, primaryMinimapUI)) {
+      minimapStaticDirty = false;
     }
-    const ctx = minimap.getContext("2d");
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(minimapOffscreen, 0, 0);
-
-    const lines = cachedMinimap.lines;
-    const rowH = Math.max(2, Math.min(4, Math.floor(h / Math.max(lines.length, 45))));
-    const totalScrollable = Math.max(1, textarea.scrollHeight);
-    const trackH = Math.min(h, lines.length * rowH + 20);
-    const vpTop = (textarea.scrollTop / totalScrollable) * trackH;
-    const vpHeight = Math.max(22, (textarea.clientHeight / totalScrollable) * trackH);
-    ctx.fillStyle = "rgba(121, 121, 121, 0.2)";
-    ctx.strokeStyle = "rgba(150, 150, 150, 0.3)";
-    ctx.fillRect(0, vpTop, w, vpHeight);
-    ctx.strokeRect(0.5, vpTop, w - 1, vpHeight);
   }
 
-  function scrollMinimapToClientY(clientY) {
-    const rect = minimap.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
-    textarea.scrollTop = ratio * Math.max(0, textarea.scrollHeight - textarea.clientHeight);
-    syncEditorScroll();
+  function drawSecondaryMinimapViewport() {
+    if (!secMinimap || !secTextarea || !state.splitOpen) return;
+    if (renderMinimapCanvasSurface(secMinimap, secMinimapOffscreen, cachedSecMinimap, secMinimapStaticDirty, secTextarea, secondaryMinimapUI)) {
+      secMinimapStaticDirty = false;
+    }
   }
 
-  let minimapDragging = false;
-  minimap.addEventListener("mousedown", (e) => {
-    minimapDragging = true;
-    scrollMinimapToClientY(e.clientY);
-  });
-  window.addEventListener("mousemove", (e) => {
-    if (minimapDragging) scrollMinimapToClientY(e.clientY);
-  });
-  window.addEventListener("mouseup", () => {
-    minimapDragging = false;
-  });
+  function bindVSCodeMinimapSlider(canvasEl, getTa, getCache, uiState, syncFn, drawFn) {
+    if (!canvasEl) return;
+
+    const clientYToCanvasY = (clientY) => {
+      const rect = canvasEl.getBoundingClientRect();
+      const scaleY = (canvasEl.height || rect.height || 1) / Math.max(1, rect.height);
+      return (clientY - rect.top) * scaleY;
+    };
+
+    const applyDraggedSliderTop = (desiredVpTop) => {
+      const taEl = getTa();
+      if (!taEl) return;
+      const m = computeMinimapMetrics(canvasEl, taEl, getCache().lines.length);
+      if (m.sliderTravel <= 0 || m.maxScrollTop <= 0) {
+        taEl.scrollTop = 0;
+      } else {
+        const ratio = Math.max(0, Math.min(1, desiredVpTop / m.sliderTravel));
+        taEl.scrollTop = Math.round(ratio * m.maxScrollTop);
+      }
+      syncFn();
+    };
+
+    canvasEl.addEventListener("pointermove", (e) => {
+      const taEl = getTa();
+      if (!taEl) return;
+      const y = clientYToCanvasY(e.clientY);
+      if (uiState.dragging) {
+        applyDraggedSliderTop(y - uiState.grabOffset);
+        return;
+      }
+      const m = computeMinimapMetrics(canvasEl, taEl, getCache().lines.length);
+      const over = y >= m.vpTop && y <= m.vpTop + m.vpHeight;
+      const changed = !uiState.hovering || uiState.overSlider !== over;
+      uiState.hovering = true;
+      uiState.overSlider = over;
+      canvasEl.style.cursor = over ? "grab" : "pointer";
+      if (changed) drawFn();
+    });
+
+    canvasEl.addEventListener("pointerleave", () => {
+      if (uiState.dragging) return;
+      uiState.hovering = false;
+      uiState.overSlider = false;
+      canvasEl.style.cursor = "pointer";
+      drawFn();
+    });
+
+    canvasEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const taEl = getTa();
+      if (!taEl) return;
+      e.preventDefault();
+      try {
+        canvasEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      const y = clientYToCanvasY(e.clientY);
+      const m = computeMinimapMetrics(canvasEl, taEl, getCache().lines.length);
+      uiState.dragging = true;
+      uiState.hovering = true;
+      document.body.classList.add("is-minimap-dragging");
+      canvasEl.style.cursor = "grabbing";
+
+      if (y >= m.vpTop && y <= m.vpTop + m.vpHeight) {
+        // Grabbed inside viewport slider -> lock exact thumb offset (zero jump, 1:1 tracking!)
+        uiState.grabOffset = y - m.vpTop;
+        drawFn();
+      } else {
+        // Clicked outside slider -> center slider smoothly on clicked position and continue tracking!
+        uiState.grabOffset = m.vpHeight / 2;
+        applyDraggedSliderTop(y - uiState.grabOffset);
+      }
+    });
+
+    const endMinimapDrag = (e) => {
+      if (!uiState.dragging) return;
+      uiState.dragging = false;
+      document.body.classList.remove("is-minimap-dragging");
+      try {
+        if (e && e.pointerId !== undefined) canvasEl.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+      canvasEl.style.cursor = uiState.overSlider ? "grab" : "pointer";
+      drawFn();
+    };
+
+    canvasEl.addEventListener("pointerup", endMinimapDrag);
+    canvasEl.addEventListener("pointercancel", endMinimapDrag);
+  }
+
+  bindVSCodeMinimapSlider(
+    minimap,
+    () => textarea,
+    () => cachedMinimap,
+    primaryMinimapUI,
+    syncEditorScroll,
+    drawMinimapViewport
+  );
 
   // ==================== LIVE SEMANTIC ANALYSIS & INTELLISENSE ====================
   function triggerLiveAnalyze() {
@@ -2199,61 +3298,61 @@
   minimap.addEventListener("wheel", forwardWheelToEditor, { passive: false });
 
   // VS Code-style Code Editor Right-Click Context Menu
+  textarea.addEventListener("focus", () => setFocusedEditorGroup("left"));
+
   textarea.addEventListener("contextmenu", (e) => {
     e.preventDefault();
-    const menu = $("contextMenu");
-    menu.innerHTML = "";
-    const addItem = (label, fn) => {
-      const b = document.createElement("button");
-      b.textContent = label;
-      b.onclick = () => {
-        menu.classList.add("hidden");
-        fn();
-      };
-      menu.appendChild(b);
-    };
-    const addSep = () => {
-      const hr = document.createElement("hr");
-      hr.style.border = "none";
-      hr.style.borderTop = "1px solid var(--border)";
-      hr.style.margin = "4px 0";
-      menu.appendChild(hr);
-    };
-
-    addItem("定義へ移動 (F12)", () => goToDefinition());
-    addItem("すべての参照を検索 (Shift+F12)", () => findAllReferences());
-    addItem("シンボルの名前変更... (F2)", () => renameSymbol());
-    addSep();
-    addItem("ドキュメントの整形 (Shift+Alt+F)", () => formatActiveDocument());
-    addItem("行コメント切替 (Ctrl+/)", () => toggleLineComment());
-    addSep();
-    addItem("コピー (Ctrl+C)", () => {
-      const sel = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
-      if (sel) navigator.clipboard?.writeText(sel);
-    });
-    addItem("貼り付け (Ctrl+V)", async () => {
-      try {
-        const clip = await navigator.clipboard.readText();
-        if (clip) {
-          const s = textarea.selectionStart;
-          const end = textarea.selectionEnd;
-          textarea.value = textarea.value.slice(0, s) + clip + textarea.value.slice(end);
-          textarea.setSelectionRange(s + clip.length, s + clip.length);
-          syncEditorMutation();
-        }
-      } catch (_) {}
-    });
-    addSep();
-    addItem("エクスプローラーで表示", () => revealInExplorer(state.activePath));
-
-    menu.style.left = Math.min(e.clientX, window.innerWidth - 230) + "px";
-    menu.style.top = Math.min(e.clientY, window.innerHeight - 280) + "px";
-    menu.classList.remove("hidden");
+    setFocusedEditorGroup("left");
+    const canRunCur = isRunnableFilePath(state.activePath);
+    const isGleamCur = (state.activePath || "").toLowerCase().endsWith(".gleam");
+    showVSCodeContextMenu(e.clientX, e.clientY, [
+      {
+        label: "▶ このファイルを実行 (Run)",
+        disabled: !canRunCur,
+        run: () => runFile(state.activePath),
+      },
+      ...(isGleamCur
+        ? [{ label: "🐞 このファイルをデバッグ実行", run: () => startDebugging(state.activePath) }]
+        : []),
+      { sep: true },
+      { label: "定義へ移動", kb: "F12", run: () => goToDefinition() },
+      { label: "定義を右側の画面で開く", kb: "Ctrl+K F12", run: () => openDefinitionToSide() },
+      { label: "すべての参照を検索", kb: "Shift+F12", run: () => findAllReferences() },
+      { label: "シンボルの名前変更...", kb: "F2", run: () => renameSymbol() },
+      { sep: true },
+      { label: "ドキュメントの整形", kb: "Shift+Alt+F", run: () => formatActiveDocument() },
+      { label: "行コメントの切り替え", kb: "Ctrl+/", run: () => toggleLineComment() },
+      { sep: true },
+      { label: "切り取り", kb: "Ctrl+X", run: () => editorCut() },
+      { label: "コピー", kb: "Ctrl+C", run: () => editorCopy() },
+      { label: "貼り付け", kb: "Ctrl+V", run: () => editorPaste() },
+      { sep: true },
+      {
+        label: "このファイルを右側に分割して表示",
+        kb: "Ctrl+\\",
+        disabled: !state.activePath || state.activePath.startsWith("pkg:") || state.activePath.startsWith("git:"),
+        run: () => splitEditorInDirection("right", state.activePath),
+      },
+      {
+        label: "このファイルを下側に分割して表示 (上下2画面)",
+        disabled: !state.activePath || state.activePath.startsWith("pkg:") || state.activePath.startsWith("git:"),
+        run: () => splitEditorInDirection("down", state.activePath),
+      },
+      { label: "エクスプローラーで表示", kb: "Shift+Alt+R", run: () => revealInExplorer(state.activePath) },
+    ]);
   });
 
   // Prevent browser default right-click menu outside custom areas in desktop mode
   window.addEventListener("contextmenu", (e) => {
-    if (!e.target.closest(".tree-row") && e.target !== textarea && !e.target.closest("input") && !e.target.closest("textarea")) {
+    if (
+      !e.target.closest(".tree-row") &&
+      !e.target.closest(".tab-item") &&
+      !e.target.closest(".tabs-bar") &&
+      e.target !== textarea &&
+      e.target !== secTextarea &&
+      !e.target.closest("input") &&
+      !e.target.closest("textarea")
+    ) {
       e.preventDefault();
     }
   });
@@ -2294,6 +3393,7 @@
     const wasDirty = tab ? Boolean(tab._uiDirty) : false;
     if (tab && isTabUsingCodeEditor(tab)) {
       tab.content = textarea.value;
+      syncBufferAcrossGroups(tab.path, textarea.value, false);
       if (tab.fileKind === "json") {
         updateJSONValidationForTab(tab);
       } else if (tab.fileKind === "csv") {
@@ -2304,6 +3404,7 @@
     if (tab) tab._uiDirty = nowDirty;
     if (wasDirty !== nowDirty) {
       renderTabs();
+      renderSecondaryTabs();
     }
     updateCursorStatus();
     renderEditorLayer();
@@ -2311,7 +3412,12 @@
       triggerLiveAnalyze();
     }
     if (state.splitOpen && (state.secondaryMode === "json_tree" || state.secondaryPath === state.activePath)) {
-      renderSecondarySplit();
+      if (state.secondaryMode === "file" && secTextarea && document.activeElement !== secTextarea) {
+        secTextarea.value = textarea.value;
+        renderSecondaryCodeLayer();
+      } else {
+        renderSecondarySplit();
+      }
     }
 
     if (state.settings.autoSave) {
@@ -2347,6 +3453,22 @@
         hideAutocomplete();
         return;
       }
+    }
+
+    // VS Code Viewport Line Scroll without moving caret (Ctrl+ArrowUp / Ctrl+ArrowDown & Alt+PageUp / Alt+PageDown)
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+      textarea.scrollTop += e.key === "ArrowUp" ? -lineH : lineH;
+      syncEditorScroll();
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === "PageUp" || e.key === "PageDown")) {
+      e.preventDefault();
+      const step = Math.max(84, Math.floor(textarea.clientHeight * 0.5));
+      textarea.scrollTop += e.key === "PageUp" ? -step : step;
+      syncEditorScroll();
+      return;
     }
 
     // Ctrl+Space -> trigger IntelliSense
@@ -2503,28 +3625,43 @@
   }
 
   // ==================== BUILD, RUN & TEST RUNNER ====================
-  async function runProject() {
+  async function runFile(filePath = "", targetOverride = "") {
+    const activeTarget = targetOverride || state.config.target;
     activateBottomTab("output");
-    $("outputMetaBar").textContent = `実行中... (Target: ${state.config.target.toUpperCase()})`;
+    const labelTarget = activeTarget.toUpperCase();
+    const targetDesc = filePath ? `${filePath} (Target: ${labelTarget})` : `Project (Target: ${labelTarget})`;
+    $("outputMetaBar").textContent = `▶ 実行中... ${targetDesc}`;
     $("outputConsole").textContent = "";
     try {
       const res = await api("/api/run", {
-        body: { target: state.config.target, unsaved: collectUnsavedMap() },
+        body: {
+          target: activeTarget,
+          filePath: filePath || "",
+          unsaved: collectUnsavedMap(),
+        },
       });
       state.lastExecution = res;
       if (res.beamProcesses) state.beamProcesses = res.beamProcesses;
 
       const badge = res.target === "javascript" ? "🟨 JavaScript" : "⚡ BEAM (Erlang)";
       const statusTxt = res.success ? "✓ 正常終了" : `✕ エラー終了 (exit ${res.exitCode})`;
-      $("outputMetaBar").textContent = `${badge} | Engine: ${res.engine} | ${statusTxt} (${res.durationMs.toFixed(2)}ms) | Return: ${res.returnValue || "Nil"}`;
+      const fileTag = filePath ? ` [${filePath}]` : "";
+      $("outputMetaBar").textContent = `${badge}${fileTag} | Engine: ${res.engine} | ${statusTxt} (${res.durationMs.toFixed(2)}ms) | Return: ${res.returnValue || "Nil"}`;
       let out = res.stdout || "";
       if (res.stderr) out += (out ? "\n" : "") + "[stderr]\n" + res.stderr;
       $("outputConsole").textContent = out || "(標準出力なし — 戻り値: " + (res.returnValue || "Nil") + ")";
       renderRuntimeInspector();
+      if (filePath) {
+        toast(res.success ? `▶ 実行完了: ${filePath}` : `✕ 実行エラー: ${filePath}`);
+      }
     } catch (err) {
       $("outputMetaBar").textContent = "実行エラー";
       $("outputConsole").textContent = err.message;
     }
+  }
+
+  async function runProject() {
+    await runFile("", "");
   }
 
   async function buildProject() {
@@ -2663,7 +3800,7 @@
     }
   }
 
-  async function startDebugging() {
+  async function startDebugging(filePath = "") {
     activateSidebar("debug");
     const bpMap = serializeBreakpoints();
     const hasAnyBP = Object.keys(bpMap).length > 0;
@@ -2671,6 +3808,7 @@
       const st = await api("/api/debug/start", {
         body: {
           target: state.config.target,
+          filePath: typeof filePath === "string" ? filePath : "",
           breakpoints: bpMap,
           stopOnEntry: !hasAnyBP,
           unsaved: collectUnsavedMap(),
@@ -3145,7 +4283,11 @@
     try {
       const data = await api("/api/git/clone", { body: { url, destDir } });
       state.tabs = [];
+      state.rightTabs = [];
+      state.closedTabsHistory = [];
       state.activePath = "";
+      state.secondaryPath = "";
+      state.splitOpen = false;
       state.clientDiagnostics = {};
       state.gitLogCommits = null;
       state.gitSelectedHash = "";
@@ -4901,15 +6043,13 @@
       toast("Git 変更履歴の表示領域サイズをすべて標準にリセットしました");
     };
 
-    // 1. Wire draggable splitter between Commit Graph Pane and Diff Workspace (wide 6%..94% range!)
+    // 1. Wire draggable splitter between Commit Graph Pane and Diff Workspace (wide 6%..94% range, Pointer-Capture safe!)
     const resizer = $("gitHistoryResizer");
     const wsBox = $("gitHistoryWorkspace");
     const graphPane = $("gitGraphPane");
-    resizer.onmousedown = (e) => {
-      e.preventDefault();
-      resizer.classList.add("dragging");
-      document.body.classList.add(isVert ? "is-resizing-row" : "is-resizing-col");
-      const onMove = (ev) => {
+    bindPointerSash(resizer, {
+      getAxis: () => (isVert ? "row" : "col"),
+      onDrag: (ev) => {
         const rect = wsBox.getBoundingClientRect();
         if (isVert) {
           const pct = Math.max(8, Math.min(92, ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100));
@@ -4922,95 +6062,71 @@
           graphPane.style.width = state.gitGraphWidthPx + "px";
           localStorage.setItem("gleam_ide_git_graph_w", String(state.gitGraphWidthPx));
         }
-      };
-      const onUp = () => {
-        resizer.classList.remove("dragging");
-        document.body.classList.remove("is-resizing-row", "is-resizing-col");
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-    };
-    resizer.ondblclick = () => {
-      if (isVert) {
-        state.gitGraphHeightPct = 42;
-        graphPane.style.height = "42%";
-        localStorage.setItem("gleam_ide_git_graph_h", "42");
-      } else {
-        state.gitGraphWidthPx = 450;
-        graphPane.style.width = "450px";
-        localStorage.setItem("gleam_ide_git_graph_w", "450");
-      }
-    };
+      },
+      onDoubleClick: () => {
+        if (isVert) {
+          state.gitGraphHeightPct = 42;
+          graphPane.style.height = "42%";
+          localStorage.setItem("gleam_ide_git_graph_h", "42");
+        } else {
+          state.gitGraphWidthPx = 450;
+          graphPane.style.width = "450px";
+          localStorage.setItem("gleam_ide_git_graph_w", "450");
+        }
+      },
+    });
 
     // 2. Wire draggable vertical splitter between Commit/Files Sidebar and Code Diff Editor!
     const inspResizer = $("gitInspectorResizer");
     const inspBox = $("gitInspectorWorkspace");
     const commitSideEl = $("gitCommitSidebarPane");
     if (inspResizer && inspBox && commitSideEl) {
-      inspResizer.onmousedown = (e) => {
-        e.preventDefault();
-        inspResizer.classList.add("dragging");
-        document.body.classList.add("is-resizing-col");
-        const onMove = (ev) => {
+      bindPointerSash(inspResizer, {
+        getAxis: () => "col",
+        onDrag: (ev) => {
           const rect = inspBox.getBoundingClientRect();
           const nextW = Math.max(130, Math.min(Math.floor(rect.width - 160), ev.clientX - rect.left));
           state.gitFilesPaneWidth = Math.round(nextW);
           commitSideEl.style.width = state.gitFilesPaneWidth + "px";
           localStorage.setItem("gleam_ide_git_files_w", String(state.gitFilesPaneWidth));
-        };
-        const onUp = () => {
-          inspResizer.classList.remove("dragging");
-          document.body.classList.remove("is-resizing-col");
-          window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
-        };
-        window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
-      };
-      inspResizer.ondblclick = () => {
-        state.gitFilesPaneWidth = 305;
-        commitSideEl.style.width = "305px";
-        localStorage.setItem("gleam_ide_git_files_w", "305");
-      };
+        },
+        onDoubleClick: () => {
+          state.gitFilesPaneWidth = 305;
+          commitSideEl.style.width = "305px";
+          localStorage.setItem("gleam_ide_git_files_w", "305");
+        },
+      });
     }
 
     // 3. Wire draggable column resizers on Commit Graph Table headers!
     const graphTable = $("gitGraphTable");
     if (graphTable) {
       graphTable.querySelectorAll(".git-col-resizer").forEach((handle) => {
-        handle.onmousedown = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const key = handle.dataset.resizeCol;
-          const colEl = graphTable.querySelector(`col[data-gcol="${key}"]`);
-          if (!colEl) return;
-          handle.classList.add("dragging");
-          document.body.classList.add("is-resizing-col");
-          const startX = e.clientX;
-          const startW = state.gitColWidths[key] || 120;
-          const onMove = (ev) => {
+        let startX = 0;
+        let startW = 120;
+        const key = handle.dataset.resizeCol;
+        const colEl = graphTable.querySelector(`col[data-gcol="${key}"]`);
+        if (!colEl) return;
+        bindPointerSash(handle, {
+          getAxis: () => "col",
+          onStart: (e) => {
+            e.stopPropagation();
+            startX = e.clientX;
+            startW = state.gitColWidths[key] || 120;
+          },
+          onDrag: (ev) => {
             const nextW = Math.max(52, Math.min(1200, startW + (ev.clientX - startX)));
             state.gitColWidths[key] = Math.round(nextW);
             colEl.style.width = state.gitColWidths[key] + "px";
             localStorage.setItem("gleam_ide_git_cols", JSON.stringify(state.gitColWidths));
-          };
-          const onUp = () => {
-            handle.classList.remove("dragging");
-            document.body.classList.remove("is-resizing-col");
-            window.removeEventListener("mousemove", onMove);
-            window.removeEventListener("mouseup", onUp);
-          };
-          window.addEventListener("mousemove", onMove);
-          window.addEventListener("mouseup", onUp);
-        };
-        handle.ondblclick = (e) => {
-          e.stopPropagation();
-          state.gitColWidths = { graph: 96, desc: 430, stat: 125, author: 145, date: 185, hash: 96 };
-          localStorage.removeItem("gleam_ide_git_cols");
-          renderGitCenterView();
-        };
+          },
+          onDoubleClick: (e) => {
+            e.stopPropagation();
+            state.gitColWidths = { graph: 96, desc: 430, stat: 125, author: 145, date: 185, hash: 96 };
+            localStorage.removeItem("gleam_ide_git_cols");
+            renderGitCenterView();
+          },
+        });
       });
     }
 
@@ -5312,33 +6428,28 @@
     const metaSash = $("gitMetaFilesResizer");
     const metaScrollBox = $("gitMetaScrollBox");
     if (metaSash && metaScrollBox) {
-      metaSash.onmousedown = (e) => {
-        e.preventDefault();
-        metaSash.classList.add("dragging");
-        document.body.classList.add("is-resizing-row");
-        const startY = e.clientY;
-        const startH = metaScrollBox.getBoundingClientRect().height;
-        const maxH = Math.max(120, sidePane.getBoundingClientRect().height - 90);
-        const onMove = (ev) => {
+      let startY = 0;
+      let startH = 195;
+      let maxH = 400;
+      bindPointerSash(metaSash, {
+        getAxis: () => "row",
+        onStart: (e) => {
+          startY = e.clientY;
+          startH = metaScrollBox.getBoundingClientRect().height;
+          maxH = Math.max(120, sidePane.getBoundingClientRect().height - 90);
+        },
+        onDrag: (ev) => {
           const nextH = Math.max(60, Math.min(maxH, startH + (ev.clientY - startY)));
           state.gitMetaHeightPx = Math.round(nextH);
           metaScrollBox.style.height = state.gitMetaHeightPx + "px";
           localStorage.setItem("gleam_ide_git_meta_h", String(state.gitMetaHeightPx));
-        };
-        const onUp = () => {
-          metaSash.classList.remove("dragging");
-          document.body.classList.remove("is-resizing-row");
-          window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
-        };
-        window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
-      };
-      metaSash.ondblclick = () => {
-        state.gitMetaHeightPx = 195;
-        metaScrollBox.style.height = "195px";
-        localStorage.setItem("gleam_ide_git_meta_h", "195");
-      };
+        },
+        onDoubleClick: () => {
+          state.gitMetaHeightPx = 195;
+          metaScrollBox.style.height = "195px";
+          localStorage.setItem("gleam_ide_git_meta_h", "195");
+        },
+      });
     }
 
     // 5. Wire Changed Files Sidebar Collapse/Expand & Restore Graph buttons
@@ -5357,14 +6468,12 @@
 
     // 6. Wire Side-by-Side Diff "Before <-> After" Column Ratio Resizer!
     diffPane.querySelectorAll(".git-diff-col-resizer").forEach((handle) => {
-      handle.onmousedown = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const tbl = handle.closest("table");
-        if (!tbl) return;
-        handle.classList.add("dragging");
-        document.body.classList.add("is-resizing-col");
-        const onMove = (ev) => {
+      const tbl = handle.closest("table");
+      if (!tbl) return;
+      bindPointerSash(handle, {
+        getAxis: () => "col",
+        onStart: (e) => e.stopPropagation(),
+        onDrag: (ev) => {
           const rect = tbl.getBoundingClientRect();
           const codeWidth = Math.max(200, rect.width - 128);
           const relX = ev.clientX - (rect.left + 64);
@@ -5378,22 +6487,14 @@
             c.style.width = `calc((100% - 128px) * ${after / 100})`;
           });
           localStorage.setItem("gleam_ide_git_diff_split", String(state.gitDiffBeforePct));
-        };
-        const onUp = () => {
-          handle.classList.remove("dragging");
-          document.body.classList.remove("is-resizing-col");
-          window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
-        };
-        window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
-      };
-      handle.ondblclick = (e) => {
-        e.stopPropagation();
-        state.gitDiffBeforePct = 50;
-        localStorage.setItem("gleam_ide_git_diff_split", "50");
-        renderGitCommitInspectorOnly(g);
-      };
+        },
+        onDoubleClick: (e) => {
+          e.stopPropagation();
+          state.gitDiffBeforePct = 50;
+          localStorage.setItem("gleam_ide_git_diff_split", "50");
+          renderGitCommitInspectorOnly(g);
+        },
+      });
     });
 
     // Hunk jump navigation inside #gitDiffScrollPane
@@ -6232,7 +7333,7 @@
     });
   }
 
-  // ==================== SPLIT EDITOR ====================
+  // ==================== DUAL-PANE SIDE-BY-SIDE SPLIT EDITOR (LEFT = FILE B / RIGHT = FILE A) ====================
   function flattenTreeFiles(node, acc = []) {
     if (!node) return acc;
     if (!node.isDir && node.path) acc.push(node.path);
@@ -6240,8 +7341,151 @@
     return acc;
   }
 
+  function saveSecondaryTabScroll() {
+    const rTab = getRightActiveTab();
+    if (rTab && secTextarea && !$("secondaryCodePane")?.classList.contains("hidden")) {
+      rTab.scrollTop = secTextarea.scrollTop;
+      rTab.scrollLeft = secTextarea.scrollLeft;
+      rTab.selectionStart = secTextarea.selectionStart;
+    }
+  }
+
+  function syncSecondaryEditorScroll() {
+    if (!secTextarea || !secHighlightContent || !secGutterContent) return;
+    const maxTop = Math.max(0, secTextarea.scrollHeight - secTextarea.clientHeight);
+    if (secTextarea.scrollTop > maxTop) secTextarea.scrollTop = maxTop;
+    const st = secTextarea.scrollTop;
+    const sl = secTextarea.scrollLeft;
+    secHighlightContent.style.transform = `translate3d(${-sl}px, ${-st}px, 0)`;
+    secGutterContent.style.transform = `translate3d(0, ${-st}px, 0)`;
+    const rTab = getRightActiveTab();
+    if (rTab) {
+      rTab.scrollTop = st;
+      rTab.scrollLeft = sl;
+    }
+    if (
+      state.syncSplitScroll &&
+      state.splitOpen &&
+      state.secondaryMode === "file" &&
+      !syncScrollLock &&
+      hasActiveCodeEditor()
+    ) {
+      syncScrollLock = true;
+      const ratio = maxTop > 0 ? st / maxTop : 0;
+      const priMaxTop = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
+      textarea.scrollTop = Math.round(ratio * priMaxTop);
+      textarea.scrollLeft = sl;
+      syncEditorScroll();
+      syncScrollLock = false;
+    }
+    if (!secScrollRafPending) {
+      secScrollRafPending = true;
+      requestAnimationFrame(() => {
+        secScrollRafPending = false;
+        drawSecondaryMinimapViewport();
+      });
+    }
+  }
+
+  function getSecondaryCursorLineCol() {
+    const val = secTextarea ? secTextarea.value : "";
+    const pos = secTextarea ? (secTextarea.selectionStart || 0) : 0;
+    const lines = val.slice(0, pos).split("\n");
+    return {
+      line: lines.length,
+      col: lines[lines.length - 1].length + 1,
+    };
+  }
+
+  function renderSecondaryCodeLayer() {
+    if (!secTextarea || !secHighlightContent || !secGutterContent) return;
+    const target = state.secondaryPath;
+    if (!target || state.secondaryMode !== "file") return;
+
+    const src = secTextarea.value;
+    const lines = src.split("\n");
+    const ext = currentFileExt(target).toLowerCase();
+    const { line: curLine, col: curCol } = getSecondaryCursorLineCol();
+
+    const fileDiags = new Map();
+    for (const d of getAllDiagnostics()) {
+      if (d.file === target) {
+        const ln = d.span?.start?.line || 1;
+        if (!fileDiags.has(ln) || d.severity === "error") {
+          fileDiags.set(ln, d);
+        }
+      }
+    }
+    const bpSet = state.breakpoints[target] || new Set();
+
+    const codeParts = new Array(lines.length);
+    const gutterFrag = document.createDocumentFragment();
+    for (let i = 0; i < lines.length; i++) {
+      const ln = i + 1;
+      const diag = fileDiags.get(ln);
+      let cls = "code-line";
+      if (ln === curLine && state.focusedEditorGroup === "right") cls += " cur-line";
+      if (diag) cls += diag.severity === "error" ? " diag-err" : " diag-warn";
+      codeParts[i] = `<div class="${cls}">${highlightLine(lines[i], ext)}</div>`;
+
+      const gRow = document.createElement("div");
+      gRow.className = "gutter-line"
+        + (ln === curLine && state.focusedEditorGroup === "right" ? " active-line" : "")
+        + (bpSet.has(ln) ? " has-bp" : "");
+      if (diag) gRow.title = `[${diag.code}] ${diag.message}`;
+
+      const bpDot = document.createElement("span");
+      bpDot.className = "bp-dot";
+      const numSpan = document.createElement("span");
+      numSpan.textContent = String(ln);
+      gRow.append(bpDot, numSpan);
+      gRow.onclick = () => {
+        toggleBreakpoint(target, ln);
+        renderSecondaryCodeLayer();
+      };
+      gutterFrag.appendChild(gRow);
+    }
+
+    secHighlightContent.innerHTML = codeParts.join("");
+    secGutterContent.innerHTML = "";
+    secGutterContent.appendChild(gutterFrag);
+
+    if (state.settings.wordWrap) {
+      const hKids = secHighlightContent.children;
+      const gKids = secGutterContent.children;
+      const count = Math.min(hKids.length, gKids.length);
+      for (let i = 0; i < count; i++) {
+        const rowPx = hKids[i].offsetHeight;
+        if (rowPx > 0) gKids[i].style.height = rowPx + "px";
+      }
+    }
+
+    const bc = $("secondaryBreadcrumbs");
+    if (bc) {
+      const parts = [state.config.name, ...target.split("/")];
+      bc.innerHTML = parts.map((p) => `<span>${escapeHTML(p)}</span>`).join('<span style="opacity:0.45">›</span>');
+    }
+    const curInfo = $("secondaryCursorInfo");
+    if (curInfo) {
+      curInfo.textContent = `Ln ${curLine}, Col ${curCol}`;
+    }
+    cachedSecMinimap = { lines, fileDiags, bpSet };
+    secMinimapStaticDirty = true;
+    syncSecondaryEditorScroll();
+  }
+
+  bindVSCodeMinimapSlider(
+    secMinimap,
+    () => secTextarea,
+    () => cachedSecMinimap,
+    secondaryMinimapUI,
+    syncSecondaryEditorScroll,
+    drawSecondaryMinimapViewport
+  );
+
   function refreshSecondaryFileSelect() {
     const sel = $("secondaryFileSelect");
+    if (!sel) return;
     const files = flattenTreeFiles(state.tree);
     sel.innerHTML = "";
     if (state.secondaryMode === "diff") {
@@ -6264,28 +7508,395 @@
     }
   }
 
+  async function ensureRightTabLoaded(path) {
+    let rTab = state.rightTabs.find((t) => t.path === path);
+    const leftTab = state.tabs.find((t) => t.path === path);
+    if (!rTab) {
+      if (leftTab) {
+        rTab = {
+          kind: "file",
+          path: leftTab.path,
+          pinned: false,
+          fileKind: leftTab.fileKind || "text",
+          fileMeta: leftTab.fileMeta ? { ...leftTab.fileMeta } : {},
+          content: leftTab.content || "",
+          savedContent: leftTab.savedContent || "",
+          scrollTop: 0,
+          scrollLeft: 0,
+          selectionStart: 0,
+          csvSep: leftTab.csvSep || ",",
+          rawBust: Date.now(),
+        };
+      } else {
+        const res = await api(`/api/files/read?path=${encodeURIComponent(path)}`);
+        const contentStr = typeof res.content === "string" ? res.content : "";
+        rTab = {
+          kind: "file",
+          path: res.path,
+          pinned: false,
+          fileKind: res.kind || "text",
+          fileMeta: {
+            size: res.size || 0,
+            ext: res.ext || "",
+            mimeType: res.mimeType || "",
+            truncated: Boolean(res.truncated),
+            sha256: res.sha256 || "",
+            pdfPages: res.pdfPages || 0,
+            pe: res.pe || null,
+          },
+          content: contentStr,
+          savedContent: contentStr,
+          scrollTop: 0,
+          scrollLeft: 0,
+          selectionStart: 0,
+          csvSep: detectCSVSeparator(res.path, contentStr),
+          rawBust: Date.now(),
+        };
+      }
+      state.rightTabs.push(rTab);
+    } else if (leftTab) {
+      // Keep buffer content strictly synced with Left tab if open on both sides
+      rTab.content = leftTab.content;
+      rTab.savedContent = leftTab.savedContent;
+    }
+    return rTab;
+  }
+
+  // ==================== VS CODE EDITOR LAYOUT, ORIENTATION & MAXIMIZE ENGINE ====================
+  function applyEditorsSplitLayout() {
+    const splitBox = $("editorsSplit");
+    const leftGroup = $("leftEditorGroup");
+    const secondaryPane = $("secondaryEditorPane");
+    const splitResizer = $("splitEditorResizer");
+    if (!splitBox || !leftGroup || !secondaryPane) return;
+
+    const isVert = state.splitOrientation === "vertical";
+    splitBox.classList.toggle("split-vertical", isVert);
+    splitBox.classList.toggle("group-max-left", state.splitOpen && state.maximizedGroup === "left");
+    splitBox.classList.toggle("group-max-right", state.splitOpen && state.maximizedGroup === "right");
+
+    if (!state.splitOpen) {
+      state.maximizedGroup = "";
+      splitBox.classList.remove("group-max-left", "group-max-right");
+      leftGroup.style.flex = "1 1 auto";
+      secondaryPane.style.flex = "1 1 auto";
+      return;
+    }
+
+    const ratio = Math.max(0.15, Math.min(0.85, state.splitRatio || 0.5));
+    leftGroup.style.flex = `0 0 ${Math.round(ratio * 1000) / 10}%`;
+    secondaryPane.style.flex = "1 1 0";
+    if (splitResizer) {
+      splitResizer.title = isVert
+        ? "ドラッグして上下エディターの高さを調整 (ダブルクリックで 50:50 にリセット)"
+        : "ドラッグして左右エディターの幅を調整 (ダブルクリックで 50:50 にリセット)";
+    }
+  }
+
+  function setSplitOrientation(orient) {
+    const next = orient === "vertical" ? "vertical" : "horizontal";
+    state.splitOrientation = next;
+    localStorage.setItem("gleam_ide_split_orient", next);
+    applyEditorsSplitLayout();
+    renderTabs();
+    if (state.splitOpen) {
+      renderSecondaryTabs();
+      requestAnimationFrame(() => {
+        syncEditorScroll();
+        syncSecondaryEditorScroll();
+      });
+    }
+    toast(next === "vertical" ? "⊟ エディターを上下2画面レイアウトに切り替えました" : "◫ エディターを左右2画面レイアウトに切り替えました");
+  }
+
+  function toggleSplitOrientation() {
+    if (!state.splitOpen) {
+      splitEditorInDirection("down");
+      return;
+    }
+    setSplitOrientation(state.splitOrientation === "vertical" ? "horizontal" : "vertical");
+  }
+
+  function resetSplitRatio() {
+    state.splitRatio = 0.5;
+    state.maximizedGroup = "";
+    localStorage.setItem("gleam_ide_split_ratio", "0.5");
+    applyEditorsSplitLayout();
+    renderTabs();
+    toast("エディター分割比率を 50:50 にリセットしました");
+  }
+
+  function toggleSyncSplitScroll() {
+    state.syncSplitScroll = !state.syncSplitScroll;
+    renderTabs();
+    if (state.syncSplitScroll) {
+      syncEditorScroll();
+      toast("🔗 2画面間の同期スクロールを有効にしました");
+    } else {
+      toast("2画面間の同期スクロールを解除しました");
+    }
+  }
+
+  function toggleMaximizeEditorArea(targetGroup = null) {
+    const grp = targetGroup || state.focusedEditorGroup || "left";
+    if (state.splitOpen) {
+      if (state.maximizedGroup === grp) {
+        state.maximizedGroup = "";
+        toast("2画面分割の表示比率を復元しました");
+      } else {
+        state.maximizedGroup = grp;
+        setFocusedEditorGroup(grp);
+        toast(grp === "right" ? "サブ エディターグループを最大化しました (Ctrl+K Ctrl+M で復元)" : "プライマリ エディターグループを最大化しました (Ctrl+K Ctrl+M で復元)");
+      }
+      renderTabs();
+      return;
+    }
+
+    // Single-editor mode: toggle maximizing the entire center editor workspace (collapsing surrounding panels temporarily)
+    const left = $("leftSidebar");
+    const right = $("inspectorPane");
+    const bottom = $("bottomPanel");
+    if (!state.editorAreaMaximized) {
+      state.prevMaxEditorState = {
+        leftCollapsed: left.classList.contains("collapsed"),
+        rightHidden: right.classList.contains("hidden"),
+        bottomHidden: bottom.classList.contains("hidden"),
+      };
+      left.classList.add("collapsed");
+      document.querySelectorAll(".act-btn").forEach((b) => b.classList.remove("active"));
+      right.classList.add("hidden");
+      bottom.classList.add("hidden");
+      state.editorAreaMaximized = true;
+      toast("エディター表示領域を最大化しました (⤡ または Ctrl+K Ctrl+M で元のパネル配置に復元)");
+    } else {
+      const p = state.prevMaxEditorState || {};
+      if (!p.leftCollapsed) {
+        left.classList.remove("collapsed");
+        const activePanel = document.querySelector(".side-panel.active")?.id?.replace(/^panel-/, "") || "explorer";
+        document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === activePanel));
+      }
+      if (!p.rightHidden) right.classList.remove("hidden");
+      if (!p.bottomHidden) bottom.classList.remove("hidden");
+      state.editorAreaMaximized = false;
+    }
+    syncLayoutButtonsUI();
+    renderTabs();
+  }
+
+  async function splitEditorInDirection(direction = "right", explicitPath = "") {
+    const isVert = direction === "down" || direction === "up";
+    const nextOrient = isVert ? "vertical" : "horizontal";
+    state.splitOrientation = nextOrient;
+    state.maximizedGroup = "";
+    localStorage.setItem("gleam_ide_split_orient", nextOrient);
+
+    // Pick target file for the split pane
+    let pick = explicitPath;
+    if (!pick || pick.startsWith("pkg:") || pick.startsWith("git:")) {
+      const otherOpenFileTab = [...state.tabs]
+        .reverse()
+        .find((t) => t.kind !== "package" && t.kind !== "git" && t.path !== state.activePath);
+      const files = flattenTreeFiles(state.tree);
+      pick = otherOpenFileTab?.path
+        || files.find((f) => f !== state.activePath)
+        || getActiveOrLastFilePath();
+    }
+    if (!pick) return;
+
+    if (direction === "left" || direction === "up") {
+      // Dock requested file into Primary (Left / Top) and keep previous primary file in Secondary (Right / Bottom)!
+      const prevPrimary = getActiveOrLastFilePath();
+      const secondFile = prevPrimary && prevPrimary !== pick ? prevPrimary : (state.secondaryPath || pick);
+      await openFile(pick);
+      await openInSecondarySplit(secondFile);
+      setFocusedEditorGroup("left");
+    } else {
+      await openInSecondarySplit(pick);
+      setFocusedEditorGroup("right");
+    }
+    applyEditorsSplitLayout();
+  }
+
+  function openCustomizeLayoutMenu(anchorEl) {
+    const rect = anchorEl ? anchorEl.getBoundingClientRect() : { left: window.innerWidth - 280, bottom: 34 };
+    const leftOpen = !$("leftSidebar")?.classList.contains("collapsed");
+    const bottomOpen = !$("bottomPanel")?.classList.contains("hidden");
+    const rightOpen = !$("inspectorPane")?.classList.contains("hidden");
+    const isVert = state.splitOrientation === "vertical";
+
+    showVSCodeContextMenu(rect.left, rect.bottom + 4, [
+      {
+        label: `${leftOpen ? "✓ " : "   "}プライマリ サイド バー`,
+        kb: "Ctrl+B",
+        run: () => toggleLeftSidebar(),
+      },
+      {
+        label: `${bottomOpen ? "✓ " : "   "}ボトム パネル (出力 / ターミナル)`,
+        kb: "Ctrl+J",
+        run: () => toggleBottomPanel(),
+      },
+      {
+        label: `${rightOpen ? "✓ " : "   "}ターゲット出力インスペクタ`,
+        kb: "Ctrl+Alt+B",
+        run: () => toggleRightInspector(),
+      },
+      {
+        label: `${state.showActionToolbar ? "✓ " : "   "}アクション ツールバー`,
+        run: () => toggleActionToolbar(),
+      },
+      {
+        label: `${state.showStatusBar ? "✓ " : "   "}ステータス バー`,
+        run: () => toggleStatusBar(),
+      },
+      { sep: true },
+      {
+        label: `${!state.splitOpen ? "● " : "   "}単一エディター (1画面)`,
+        run: () => {
+          state.splitOpen = false;
+          state.maximizedGroup = "";
+          setFocusedEditorGroup("left");
+          renderTabs();
+          renderSecondarySplit();
+        },
+      },
+      {
+        label: `${state.splitOpen && !isVert ? "● " : "   "}◫ 左右 2画面分割 (Split Right)`,
+        kb: "Ctrl+\\",
+        run: () => splitEditorInDirection("right"),
+      },
+      {
+        label: `${state.splitOpen && isVert ? "● " : "   "}⊟ 上下 2画面分割 (Split Down)`,
+        run: () => splitEditorInDirection("down"),
+      },
+      {
+        label: "分割方向の切り替え (左右 ⇄ 上下)",
+        kb: "Alt+Shift+0",
+        disabled: !state.splitOpen,
+        run: () => toggleSplitOrientation(),
+      },
+      {
+        label: `${state.syncSplitScroll ? "✓ " : "   "}🔗 2画面の同期スクロール`,
+        disabled: !state.splitOpen,
+        run: () => toggleSyncSplitScroll(),
+      },
+      {
+        label: "すべてのパネル幅・分割比率を標準にリセット",
+        run: () => resetAllWorkbenchSizes(),
+      },
+      { sep: true },
+      {
+        label: "エディター領域を最大化 / 復元",
+        kb: "Ctrl+K Ctrl+M",
+        run: () => toggleMaximizeEditorArea(),
+      },
+      {
+        label: `${state.zenMode ? "✓ " : "   "}Zen Mode (集中モード)`,
+        kb: "Ctrl+K Z",
+        run: () => toggleZenMode(),
+      },
+    ]);
+  }
+
+  function resetAllWorkbenchSizes() {
+    const left = $("leftSidebar");
+    const right = $("inspectorPane");
+    const bottom = $("bottomPanel");
+    if (left) {
+      left.classList.remove("collapsed");
+      left.style.width = "272px";
+      localStorage.setItem("gleam_ide_left_w", "272");
+      const activePanel = document.querySelector(".side-panel.active")?.id?.replace(/^panel-/, "") || "explorer";
+      document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === activePanel));
+    }
+    if (right) {
+      right.style.width = "345px";
+      localStorage.setItem("gleam_ide_right_w", "345");
+    }
+    if (bottom) {
+      bottom.classList.remove("maximized");
+      bottom.style.height = "235px";
+      localStorage.setItem("gleam_ide_bottom_h", "235");
+    }
+    state.splitRatio = 0.5;
+    state.maximizedGroup = "";
+    state.editorAreaMaximized = false;
+    localStorage.setItem("gleam_ide_split_ratio", "0.5");
+    syncLayoutButtonsUI();
+    renderTabs();
+    toast("すべての表示領域サイズを標準レイアウトにリセットしました");
+  }
+
   async function openInSecondarySplit(path) {
+    if (!path || path.startsWith("pkg:") || path.startsWith("git:")) return;
+    saveSecondaryTabScroll();
     state.splitOpen = true;
+    state.maximizedGroup = "";
     state.secondaryMode = "file";
+    await ensureRightTabLoaded(path);
     state.secondaryPath = path;
+    renderTabs();
+    await renderSecondarySplit();
+  }
+
+  async function toggleSplitEditorView() {
+    if (state.splitOpen) {
+      state.splitOpen = false;
+      state.maximizedGroup = "";
+      setFocusedEditorGroup("left");
+      renderTabs();
+      await renderSecondarySplit();
+      return;
+    }
+    state.splitOpen = true;
+    state.maximizedGroup = "";
+    state.secondaryMode = "file";
+    if (state.rightTabs.length === 0) {
+      // Smart default: if File A and File B are open on the Left (say File B is active), put File A on the Right automatically!
+      const otherOpenFileTab = [...state.tabs]
+        .reverse()
+        .find((t) => t.kind !== "package" && t.kind !== "git" && t.path !== state.activePath);
+      const files = flattenTreeFiles(state.tree);
+      const pick = otherOpenFileTab?.path
+        || files.find((f) => f !== state.activePath)
+        || getActiveOrLastFilePath();
+      if (pick) {
+        await ensureRightTabLoaded(pick);
+        state.secondaryPath = pick;
+      }
+    } else if (!state.secondaryPath && state.rightTabs[0]) {
+      state.secondaryPath = state.rightTabs[0].path;
+    }
+    renderTabs();
     await renderSecondarySplit();
   }
 
   async function renderSecondarySplit() {
     const pane = $("secondaryEditorPane");
     const splitResizer = $("splitEditorResizer");
+    const leftGroup = $("leftEditorGroup");
+    const codePane = $("secondaryCodePane");
+    const specialPane = $("secondarySpecialView");
+    if (!pane || !splitResizer) return;
+
     pane.classList.toggle("hidden", !state.splitOpen);
     splitResizer.classList.toggle("hidden", !state.splitOpen);
+    renderTabs();
+
     if (!state.splitOpen) {
-      $("primaryEditorPane").style.flex = "1";
+      if (leftGroup) leftGroup.style.flex = "1";
       pane.style.flex = "1";
       return;
     }
 
     refreshSecondaryFileSelect();
-    const view = $("secondaryPreview");
+    renderSecondaryTabs();
+
     if (state.secondaryMode === "diff") {
-      view.innerHTML = state.secondaryDiffText
+      codePane?.classList.add("hidden");
+      specialPane?.classList.remove("hidden");
+      $("secondaryBreadcrumbs").textContent = state.secondaryDiffTitle || "Git Diff";
+      $("secondaryCursorInfo").textContent = "Diff View";
+      const html = state.secondaryDiffText
         .split("\n")
         .map((line) => {
           if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) {
@@ -6296,17 +7907,22 @@
           return escapeHTML(line);
         })
         .join("\n");
+      specialPane.innerHTML = `<pre class="secondary-code-view">${html}</pre>`;
       return;
     }
 
     if (state.secondaryMode === "json_tree") {
       const cur = getActiveTab();
       if (cur && cur.fileKind === "json") {
+        codePane?.classList.add("hidden");
+        specialPane?.classList.remove("hidden");
+        $("secondaryBreadcrumbs").textContent = `JSON 構造ツリー — ${cur.path}`;
+        $("secondaryCursorInfo").textContent = "JSON Tree";
         const st = cur.jsonStatus || validateJSONStrict(cur.content);
         if (st.valid) {
-          view.innerHTML = `<div class="json-tree-root">${buildJSONTreeHTML(st.value, "root", 0)}</div>`;
+          specialPane.innerHTML = `<div class="secondary-code-view"><div class="json-tree-root">${buildJSONTreeHTML(st.value, "root", 0)}</div></div>`;
         } else {
-          view.innerHTML = `<div style="color:var(--err-red);white-space:normal;padding:8px">✕ JSON 記法エラーがあるためツリーを構築できません:<br/><strong>行 ${st.line}, 列 ${st.col}:</strong> ${escapeHTML(st.message)}</div>`;
+          specialPane.innerHTML = `<div style="color:var(--err-red);white-space:normal;padding:12px">✕ JSON 記法エラーがあるためツリーを構築できません:<br/><strong>行 ${st.line}, 列 ${st.col}:</strong> ${escapeHTML(st.message)}</div>`;
         }
         return;
       }
@@ -6314,38 +7930,62 @@
     }
 
     const files = flattenTreeFiles(state.tree);
-    const target = state.secondaryPath || files.find((f) => f !== state.activePath) || state.activePath;
-    state.secondaryPath = target;
+    let target = state.secondaryPath;
+    if (!target) {
+      const otherTab = state.tabs.find((t) => t.kind !== "package" && t.kind !== "git" && t.path !== state.activePath);
+      target = otherTab?.path || files.find((f) => f !== state.activePath) || getActiveOrLastFilePath();
+    }
     if (!target) return;
 
-    // Prefer live editor buffer if open in tabs so post-format / post-edit src state is always displayed!
-    const openTab = state.tabs.find((t) => t.path === target);
-    let fileKind = "text";
-    let content = "";
-    let meta = null;
-    if (openTab) {
-      fileKind = openTab.fileKind || "text";
-      content = openTab.content || "";
-      meta = openTab.fileMeta || null;
-    } else {
-      const res = await api(`/api/files/read?path=${encodeURIComponent(target)}`);
-      fileKind = res.kind || "text";
-      content = typeof res.content === "string" ? res.content : "";
-      meta = res;
-    }
+    const rTab = await ensureRightTabLoaded(target);
+    state.secondaryPath = rTab.path;
+    renderSecondaryTabs();
+    refreshSecondaryFileSelect();
 
-    if (fileKind === "binary" || fileKind === "pdf" || fileKind === "image") {
-      const peLine = meta?.pe?.isPe
-        ? `\nPE Header : ${meta.pe.architecture} | ${meta.pe.subsystem}\nEntryPoint: ${meta.pe.entryPoint || "—"}`
+    const fk = rTab.fileKind || "text";
+    if (fk === "pdf") {
+      codePane?.classList.add("hidden");
+      specialPane?.classList.remove("hidden");
+      $("secondaryBreadcrumbs").textContent = rTab.path;
+      $("secondaryCursorInfo").textContent = `PDF (${formatBytes(rTab.fileMeta?.size || 0)})`;
+      const rawURL = `/api/files/raw?path=${encodeURIComponent(rTab.path)}&t=${rTab.rawBust || Date.now()}`;
+      specialPane.innerHTML = `<embed class="pdf-embed-frame" src="${rawURL}" type="application/pdf" style="width:100%;height:100%;border:none" />`;
+      return;
+    }
+    if (fk === "image") {
+      codePane?.classList.add("hidden");
+      specialPane?.classList.remove("hidden");
+      $("secondaryBreadcrumbs").textContent = rTab.path;
+      $("secondaryCursorInfo").textContent = formatBytes(rTab.fileMeta?.size || 0);
+      const rawURL = `/api/files/raw?path=${encodeURIComponent(rTab.path)}&t=${rTab.rawBust || Date.now()}`;
+      specialPane.innerHTML = `<div class="sfv-image-stage"><img src="${rawURL}" alt="${escapeHTML(rTab.path)}" style="max-width:95%;max-height:90%;object-fit:contain" /></div>`;
+      return;
+    }
+    if (fk === "binary") {
+      codePane?.classList.add("hidden");
+      specialPane?.classList.remove("hidden");
+      $("secondaryBreadcrumbs").textContent = rTab.path;
+      $("secondaryCursorInfo").textContent = `Binary (${formatBytes(rTab.fileMeta?.size || 0)})`;
+      const peLine = rTab.fileMeta?.pe?.isPe
+        ? `\nPE Header : ${rTab.fileMeta.pe.architecture} | ${rTab.fileMeta.pe.subsystem}\nEntryPoint: ${rTab.fileMeta.pe.entryPoint || "—"}`
         : "";
-      view.innerHTML = `<div style="white-space:pre-wrap;color:var(--text-muted)">[${escapeHTML(fileKind.toUpperCase())} SAFE PREVIEW]\nFile : ${escapeHTML(target)}\nSize : ${formatBytes(meta?.size || 0)} (${meta?.size || 0} bytes)${escapeHTML(peLine)}\n\n※ 左側メインタブで開くと専用ビューア / Hex エディタで参照・編集できます。</div>`;
-      refreshSecondaryFileSelect();
+      specialPane.innerHTML = `<pre class="secondary-code-view" style="white-space:pre-wrap;color:var(--text-muted)">[BINARY SAFE PREVIEW]\nFile : ${escapeHTML(rTab.path)}\nSize : ${formatBytes(rTab.fileMeta?.size || 0)} (${rTab.fileMeta?.size || 0} bytes)${escapeHTML(peLine)}\n\n※ バイト単位の Hex 編集を行う場合は左側エディターで開いてください。</pre>`;
       return;
     }
 
-    const ext = currentFileExt(target).toLowerCase();
-    view.innerHTML = content.split("\n").map((l) => highlightLine(l, ext)).join("\n");
-    refreshSecondaryFileSelect();
+    // Interactive Editable Code Surface on the Right Side!
+    specialPane?.classList.add("hidden");
+    codePane?.classList.remove("hidden");
+    if (secTextarea) {
+      if (secTextarea.value !== rTab.content) {
+        secTextarea.value = rTab.content || "";
+      }
+      renderSecondaryCodeLayer();
+      secTextarea.scrollTop = rTab.scrollTop || 0;
+      secTextarea.scrollLeft = rTab.scrollLeft || 0;
+      syncSecondaryEditorScroll();
+      requestAnimationFrame(syncSecondaryEditorScroll);
+    }
   }
 
   $("secondaryFileSelect").addEventListener("change", (e) => {
@@ -6353,6 +7993,434 @@
       openInSecondarySplit(e.target.value);
     }
   });
+
+  if (secTextarea) {
+    secTextarea.addEventListener("focus", () => {
+      setFocusedEditorGroup("right");
+      renderSecondaryCodeLayer();
+    });
+    secTextarea.addEventListener("scroll", syncSecondaryEditorScroll);
+    secTextarea.addEventListener("click", () => {
+      setFocusedEditorGroup("right");
+      renderSecondaryCodeLayer();
+    });
+    secTextarea.addEventListener("keyup", (e) => {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+        renderSecondaryCodeLayer();
+      }
+    });
+    secTextarea.addEventListener("input", () => {
+      const rTab = getRightActiveTab();
+      if (!rTab) return;
+      const wasDirty = Boolean(rTab._uiDirty);
+      rTab.content = secTextarea.value;
+      syncBufferAcrossGroups(rTab.path, secTextarea.value, false);
+      if (state.activePath === rTab.path && isTabUsingCodeEditor(getActiveTab()) && document.activeElement !== textarea) {
+        textarea.value = secTextarea.value;
+        renderEditorLayer();
+      }
+      const nowDirty = isTabDirty(rTab);
+      rTab._uiDirty = nowDirty;
+      if (wasDirty !== nowDirty) {
+        renderTabs();
+        renderSecondaryTabs();
+      }
+      renderSecondaryCodeLayer();
+      if (rTab.path.endsWith(".gleam") || rTab.path === "gleam.toml") {
+        triggerLiveAnalyze();
+      }
+      if (state.settings.autoSave) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = setTimeout(() => saveSpecificTab(rTab), 900);
+      }
+    });
+    secTextarea.addEventListener("keydown", (e) => {
+      // VS Code Viewport Line Scroll without moving caret
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+        e.preventDefault();
+        const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+        secTextarea.scrollTop += e.key === "ArrowUp" ? -lineH : lineH;
+        syncSecondaryEditorScroll();
+        return;
+      }
+      // Ctrl+/ -> toggle // line comment in secondary editor
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+        e.preventDefault();
+        const val = secTextarea.value;
+        const start = secTextarea.selectionStart;
+        const end = secTextarea.selectionEnd;
+        const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+        let lineEnd = val.indexOf("\n", end);
+        if (lineEnd < 0) lineEnd = val.length;
+        const lines = val.slice(lineStart, lineEnd).split("\n");
+        const allCommented = lines.every((l) => l.trim().startsWith("//"));
+        const next = lines
+          .map((l) => (allCommented ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.replace(/^(\s*)/, "$1// ")))
+          .join("\n");
+        secTextarea.value = val.slice(0, lineStart) + next + val.slice(lineEnd);
+        secTextarea.setSelectionRange(lineStart, lineStart + next.length);
+        secTextarea.dispatchEvent(new Event("input"));
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const s = secTextarea.selectionStart;
+        const end = secTextarea.selectionEnd;
+        const val = secTextarea.value;
+        if (s === end && !e.shiftKey) {
+          secTextarea.value = val.slice(0, s) + "  " + val.slice(end);
+          secTextarea.setSelectionRange(s + 2, s + 2);
+        } else {
+          const lineStart = val.lastIndexOf("\n", s - 1) + 1;
+          const edited = val.slice(lineStart, end)
+            .split("\n")
+            .map((l) => (e.shiftKey ? l.replace(/^  /, "") : "  " + l))
+            .join("\n");
+          secTextarea.value = val.slice(0, lineStart) + edited + val.slice(end);
+          secTextarea.setSelectionRange(lineStart, lineStart + edited.length);
+        }
+        secTextarea.dispatchEvent(new Event("input"));
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const pos = secTextarea.selectionStart;
+        const val = secTextarea.value;
+        const lineStart = val.lastIndexOf("\n", pos - 1) + 1;
+        const curLineText = val.slice(lineStart, pos);
+        const indentMatch = curLineText.match(/^\s*/);
+        let indent = indentMatch ? indentMatch[0] : "";
+        const trimmed = curLineText.trimEnd();
+        const nextChar = val[pos];
+        if (trimmed.endsWith("{") || trimmed.endsWith("(") || trimmed.endsWith("[") || trimmed.endsWith("->")) {
+          if ((nextChar === "}" || nextChar === ")" || nextChar === "]") && !trimmed.endsWith("->")) {
+            const insert = "\n" + indent + "  \n" + indent;
+            secTextarea.value = val.slice(0, pos) + insert + val.slice(pos);
+            const caret = pos + 1 + indent.length + 2;
+            secTextarea.setSelectionRange(caret, caret);
+            secTextarea.dispatchEvent(new Event("input"));
+            return;
+          }
+          indent += "  ";
+        }
+        const insert = "\n" + indent;
+        secTextarea.value = val.slice(0, pos) + insert + val.slice(pos);
+        secTextarea.setSelectionRange(pos + insert.length, pos + insert.length);
+        secTextarea.dispatchEvent(new Event("input"));
+        return;
+      }
+      const pairs = { "{": "}", "(": ")", "[": "]", '"': '"' };
+      if (pairs[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const start = secTextarea.selectionStart;
+        const end = secTextarea.selectionEnd;
+        const val = secTextarea.value;
+        if (e.key === '"' && val[start] === '"') {
+          e.preventDefault();
+          secTextarea.setSelectionRange(start + 1, start + 1);
+          return;
+        }
+        if (start !== end) {
+          e.preventDefault();
+          const sel = val.slice(start, end);
+          secTextarea.value = val.slice(0, start) + e.key + sel + pairs[e.key] + val.slice(end);
+          secTextarea.setSelectionRange(start + 1, end + 1);
+          secTextarea.dispatchEvent(new Event("input"));
+        } else if (!/[a-zA-Z0-9_"]/.test(val[start] || "")) {
+          e.preventDefault();
+          secTextarea.value = val.slice(0, start) + e.key + pairs[e.key] + val.slice(end);
+          secTextarea.setSelectionRange(start + 1, start + 1);
+          secTextarea.dispatchEvent(new Event("input"));
+        }
+      }
+    });
+    secTextarea.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      setFocusedEditorGroup("right");
+      const rTab = getRightActiveTab();
+      const canRunRight = Boolean(rTab && isRunnableFilePath(rTab.path));
+      const isGleamRight = Boolean(rTab && rTab.path.toLowerCase().endsWith(".gleam"));
+      showVSCodeContextMenu(e.clientX, e.clientY, [
+        {
+          label: "▶ このファイルを実行 (Run)",
+          disabled: !canRunRight,
+          run: () => rTab && runFile(rTab.path),
+        },
+        ...(isGleamRight
+          ? [{ label: "🐞 このファイルをデバッグ実行", run: () => rTab && startDebugging(rTab.path) }]
+          : []),
+        { sep: true },
+        {
+          label: "左側のエディターと入れ替える (左 ⇄ 右)",
+          run: () => swapLeftAndRightEditors(),
+        },
+        {
+          label: "左側のエディターへ移動",
+          disabled: !rTab,
+          run: () => rTab && moveTabToOtherSide(rTab.path, "right"),
+        },
+        { sep: true },
+        {
+          label: "保存",
+          kb: "Ctrl+S",
+          disabled: !rTab || !isTabDirty(rTab),
+          run: () => rTab && saveSpecificTab(rTab),
+        },
+        {
+          label: "コピー",
+          kb: "Ctrl+C",
+          run: () => {
+            const sel = secTextarea.value.slice(secTextarea.selectionStart, secTextarea.selectionEnd);
+            if (sel) navigator.clipboard?.writeText(sel);
+          },
+        },
+        {
+          label: "貼り付け",
+          kb: "Ctrl+V",
+          run: async () => {
+            try {
+              const clip = await navigator.clipboard.readText();
+              if (clip) {
+                const s = secTextarea.selectionStart;
+                const end = secTextarea.selectionEnd;
+                secTextarea.value = secTextarea.value.slice(0, s) + clip + secTextarea.value.slice(end);
+                secTextarea.setSelectionRange(s + clip.length, s + clip.length);
+                secTextarea.dispatchEvent(new Event("input"));
+              }
+            } catch (_) {}
+          },
+        },
+        { sep: true },
+        {
+          label: "パスのコピー",
+          disabled: !rTab,
+          run: () => rTab && copySpecificFilePath(rTab.path, false),
+        },
+        {
+          label: "エクスプローラーで表示",
+          disabled: !rTab,
+          run: () => rTab && revealInExplorer(rTab.path),
+        },
+      ]);
+    });
+  }
+
+  function forwardWheelToSecondaryEditor(e) {
+    if (!secTextarea) return;
+    e.preventDefault();
+    const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+    let dy = e.deltaY;
+    let dx = e.deltaX;
+    if (e.deltaMode === 1) { dy *= lineH; dx *= lineH; }
+    else if (e.deltaMode === 2) { dy *= secTextarea.clientHeight * 0.85; }
+    if (e.shiftKey && dx === 0) {
+      dx = dy;
+      dy = 0;
+    }
+    secTextarea.scrollTop += dy;
+    secTextarea.scrollLeft += dx;
+    syncSecondaryEditorScroll();
+  }
+
+  if (secGutterEl && secTextarea) {
+    secGutterEl.addEventListener("wheel", forwardWheelToSecondaryEditor, { passive: false });
+  }
+  if (secMinimap && secTextarea) {
+    secMinimap.addEventListener("wheel", forwardWheelToSecondaryEditor, { passive: false });
+  }
+
+  const DROP_ZONE_CLASSES = ["zone-left", "zone-right", "zone-top", "zone-bottom", "zone-center", "half-left", "half-right"];
+
+  function hideSplitDropOverlays() {
+    for (const id of ["leftSplitDropOverlay", "rightSplitDropOverlay"]) {
+      const ov = $(id);
+      if (ov) {
+        ov.classList.add("hidden");
+        ov.classList.remove(...DROP_ZONE_CLASSES);
+      }
+    }
+  }
+
+  // Authentic VS Code 5-Zone Compass Drop Target Calculation (Left / Right / Top / Bottom / Center)
+  function computeCompassDropZone(groupEl, clientX, clientY) {
+    const rect = groupEl.getBoundingClientRect();
+    const topBarH = 36;
+    const bodyTop = rect.top + topBarH;
+    const bodyH = Math.max(1, rect.height - topBarH);
+    const rx = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const ry = Math.max(0, Math.min(1, (clientY - bodyTop) / bodyH));
+
+    // Distance to each edge; outer ~22% margin triggers directional split docking just like VS Code!
+    const edgeMarginX = 0.22;
+    const edgeMarginY = 0.23;
+    const candidates = [];
+    if (rx < edgeMarginX) candidates.push({ zone: "left", dist: rx / edgeMarginX });
+    if (rx > 1 - edgeMarginX) candidates.push({ zone: "right", dist: (1 - rx) / edgeMarginX });
+    if (ry < edgeMarginY) candidates.push({ zone: "top", dist: ry / edgeMarginY });
+    if (ry > 1 - edgeMarginY) candidates.push({ zone: "bottom", dist: (1 - ry) / edgeMarginY });
+    if (candidates.length === 0) return "center";
+    candidates.sort((a, b) => a.dist - b.dist);
+    return candidates[0].zone;
+  }
+
+  function updateCompassOverlayUI(overlayId, labelId, zone, groupSide, fileName) {
+    const overlay = $(overlayId);
+    const label = $(labelId);
+    if (!overlay || !label) return;
+    overlay.classList.remove("hidden", ...DROP_ZONE_CLASSES);
+    overlay.classList.add(`zone-${zone}`);
+    const labels = {
+      left: `⬅ 左側に左右分割で配置: ${fileName}`,
+      right: `➡ 右側に左右分割で配置: ${fileName}`,
+      top: `⬆ 上側に上下分割で配置: ${fileName}`,
+      bottom: `⬇ 下側に上下分割で配置: ${fileName}`,
+      center: groupSide === "right"
+        ? `⬚ このエディターグループで開く: ${fileName}`
+        : `⬚ プライマリ エディターで開く: ${fileName}`,
+    };
+    label.textContent = labels[zone] || fileName;
+  }
+
+  async function executeCompassDrop(payload, hostGroup, zone) {
+    const srcPath = payload?.path;
+    if (!srcPath || srcPath.startsWith("pkg:") || srcPath.startsWith("git:")) return;
+
+    if (zone === "center") {
+      if (payload.source !== hostGroup) {
+        await handleDropOnTabBar(payload, hostGroup, "", true);
+      } else if (hostGroup === "right") {
+        await openInSecondarySplit(srcPath);
+      } else {
+        await openFile(srcPath);
+      }
+      return;
+    }
+
+    if (zone === "right") {
+      await splitEditorInDirection("right", srcPath);
+      if (payload.source === "left" && state.tabs.length > 1) {
+        await closeTab(srcPath, true);
+      }
+      return;
+    }
+
+    if (zone === "bottom") {
+      await splitEditorInDirection("down", srcPath);
+      if (payload.source === "left" && state.tabs.length > 1) {
+        await closeTab(srcPath, true);
+      }
+      return;
+    }
+
+    if (zone === "left") {
+      await splitEditorInDirection("left", srcPath);
+      if (payload.source === "right" && state.rightTabs.length > 1 && state.secondaryPath !== srcPath) {
+        await closeRightTab(srcPath, true);
+      }
+      return;
+    }
+
+    if (zone === "top") {
+      await splitEditorInDirection("up", srcPath);
+      if (payload.source === "right" && state.rightTabs.length > 1 && state.secondaryPath !== srcPath) {
+        await closeRightTab(srcPath, true);
+      }
+    }
+  }
+
+  function bindTabBarWheelHorizontalScroll(barEl) {
+    if (!barEl) return;
+    barEl.addEventListener("wheel", (e) => {
+      if (barEl.scrollWidth <= barEl.clientWidth) return;
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (delta === 0) return;
+      e.preventDefault();
+      let px = delta;
+      if (e.deltaMode === 1) px *= 28;
+      else if (e.deltaMode === 2) px *= 180;
+      barEl.scrollLeft += px;
+    }, { passive: false });
+  }
+
+  function initSplitEditorDragAndDrop() {
+    const leftGroup = $("leftEditorGroup");
+    const rightGroup = $("secondaryEditorPane");
+    const leftBar = $("tabsBar");
+    const rightBar = $("secondaryTabsBar");
+
+    if (leftBar) {
+      bindTabBarWheelHorizontalScroll(leftBar);
+      leftBar.addEventListener("contextmenu", (e) => showTabBarEmptyContextMenu(e, "left"));
+      leftBar.addEventListener("dragover", (e) => {
+        if (!state.dragTabPayload) return;
+        e.preventDefault();
+      });
+      leftBar.addEventListener("drop", async (e) => {
+        if (e.target.closest(".tab-item") || !state.dragTabPayload) return;
+        e.preventDefault();
+        const payload = state.dragTabPayload;
+        hideSplitDropOverlays();
+        await handleDropOnTabBar(payload, "left", "", true);
+      });
+    }
+
+    if (rightBar) {
+      bindTabBarWheelHorizontalScroll(rightBar);
+      rightBar.addEventListener("contextmenu", (e) => showTabBarEmptyContextMenu(e, "right"));
+      rightBar.addEventListener("dragover", (e) => {
+        if (!state.dragTabPayload) return;
+        e.preventDefault();
+      });
+      rightBar.addEventListener("drop", async (e) => {
+        if (e.target.closest(".tab-item") || !state.dragTabPayload) return;
+        e.preventDefault();
+        const payload = state.dragTabPayload;
+        hideSplitDropOverlays();
+        await handleDropOnTabBar(payload, "right", "", true);
+      });
+    }
+
+    const wireCompassEditorGroup = (groupEl, groupName, overlayId, labelId, otherOverlayId) => {
+      if (!groupEl) return;
+      groupEl.addEventListener("mousedown", () => setFocusedEditorGroup(groupName));
+      groupEl.addEventListener("dragover", (e) => {
+        if (!state.dragTabPayload || e.target.closest(".tabs-header")) {
+          $(overlayId)?.classList.add("hidden");
+          return;
+        }
+        e.preventDefault();
+        $(otherOverlayId)?.classList.add("hidden");
+        const zone = computeCompassDropZone(groupEl, e.clientX, e.clientY);
+        // Suppress no-op center overlay if dragging a tab onto the center of its own already-active pane
+        if (
+          zone === "center" &&
+          state.dragTabPayload.source === groupName &&
+          ((groupName === "left" && state.activePath === state.dragTabPayload.path) ||
+           (groupName === "right" && state.secondaryPath === state.dragTabPayload.path))
+        ) {
+          $(overlayId)?.classList.add("hidden");
+          return;
+        }
+        const leaf = state.dragTabPayload.path.split("/").pop();
+        updateCompassOverlayUI(overlayId, labelId, zone, groupName, leaf);
+      });
+      groupEl.addEventListener("dragleave", (e) => {
+        if (!e.relatedTarget || !groupEl.contains(e.relatedTarget)) {
+          $(overlayId)?.classList.add("hidden");
+        }
+      });
+      groupEl.addEventListener("drop", async (e) => {
+        if (!state.dragTabPayload || e.target.closest(".tabs-header")) return;
+        e.preventDefault();
+        const payload = state.dragTabPayload;
+        const zone = computeCompassDropZone(groupEl, e.clientX, e.clientY);
+        hideSplitDropOverlays();
+        await executeCompassDrop(payload, groupName, zone);
+      });
+    };
+
+    wireCompassEditorGroup(leftGroup, "left", "leftSplitDropOverlay", "leftSplitDropLabel", "rightSplitDropOverlay");
+    wireCompassEditorGroup(rightGroup, "right", "rightSplitDropOverlay", "rightSplitDropLabel", "leftSplitDropOverlay");
+  }
 
   // ==================== MULTI-FORMAT SPECIALIZED VIEWERS & EDITORS ====================
   // 1) PDF Viewer, 2) Image Viewer, 3) PE & Binary Hex Editor, 4) Rainbow CSV Editor, 5) Strict JSON Validator
@@ -8638,13 +10706,17 @@
   }
 
   function closeActiveTab() {
+    if (state.splitOpen && state.focusedEditorGroup === "right" && state.secondaryPath) {
+      closeRightTab(state.secondaryPath);
+      return;
+    }
     if (state.activePath) closeTab(state.activePath);
   }
 
   async function closeAllTabs() {
-    const paths = state.tabs.map((t) => t.path);
-    for (const p of paths) {
-      await closeTab(p);
+    await closeAllTabsInGroup("left");
+    if (state.rightTabs.length > 0) {
+      await closeAllTabsInGroup("right");
     }
   }
 
@@ -8727,22 +10799,23 @@
 
   function toggleLeftSidebar() {
     const sidebar = $("leftSidebar");
-    const resizer = $("leftSidebarResizer");
     const collapsed = sidebar.classList.toggle("collapsed");
-    resizer.classList.toggle("hidden", collapsed);
     if (collapsed) {
       document.querySelectorAll(".act-btn").forEach((b) => b.classList.remove("active"));
     } else {
+      state.editorAreaMaximized = false;
       const activePanel = document.querySelector(".side-panel.active")?.id?.replace(/^panel-/, "") || "explorer";
       document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === activePanel));
     }
     syncLayoutButtonsUI();
+    renderTabs();
   }
 
   function toggleBottomPanel() {
     const hidden = $("bottomPanel").classList.toggle("hidden");
-    $("bottomPanelResizer").classList.toggle("hidden", hidden);
+    if (!hidden) state.editorAreaMaximized = false;
     syncLayoutButtonsUI();
+    renderTabs();
   }
 
   function toggleActionToolbar() {
@@ -9027,7 +11100,11 @@
     try {
       const data = await api("/api/workspace/open", { body: { path: targetPath } });
       state.tabs = [];
+      state.rightTabs = [];
+      state.closedTabsHistory = [];
       state.activePath = "";
+      state.secondaryPath = "";
+      state.splitOpen = false;
       state.clientDiagnostics = {};
       state.gitLogCommits = null;
       state.gitSelectedHash = "";
@@ -9176,7 +11253,9 @@
     { id: "file.autoSave", label: "File: 自動保存 (Auto Save) の切り替え", run: () => toggleAutoSaveSetting() },
     { id: "file.revert", label: "File: ファイルをディスクから再読み込み", run: () => revertActiveFileFromDisk() },
     { id: "file.close", label: "File: エディターを閉じる", kb: "Ctrl+W", run: () => closeActiveTab() },
+    { id: "file.closeSaved", label: "File: 保存したものを閉じる (Close Saved)", kb: "Ctrl+K U", run: () => closeSavedTabs() },
     { id: "file.closeAll", label: "File: すべてのエディターを閉じる", kb: "Ctrl+K Ctrl+W", run: () => closeAllTabs() },
+    { id: "file.reopenClosed", label: "View: 閉じたタブを再度開く", kb: "Ctrl+Shift+T", run: () => reopenLastClosedTab() },
     { id: "desktop.reveal", label: "File: Windows エクスプローラーで表示", kb: "Shift+Alt+R", run: () => revealInExplorer(getActiveOrLastFilePath()) },
     { id: "file.copyPath", label: "File: アクティブファイルのフルパスをコピー", kb: "Shift+Alt+C", run: () => copyActiveFilePath(false) },
     { id: "file.copyRelPath", label: "File: 相対パスをコピー", run: () => copyActiveFilePath(true) },
@@ -9216,7 +11295,13 @@
     { id: "view.zoomIn", label: "View: ズームイン (文字サイズ拡大)", kb: "Ctrl+=", run: () => adjustEditorZoom(1) },
     { id: "view.zoomOut", label: "View: ズームアウト (文字サイズ縮小)", kb: "Ctrl+-", run: () => adjustEditorZoom(-1) },
     { id: "view.zoomReset", label: "View: ズームのリセット", kb: "Ctrl+0", run: () => adjustEditorZoom(0) },
-    { id: "view.split", label: "View: エディターを右に分割 / 切替", kb: "Ctrl+\\", run: () => { state.splitOpen = !state.splitOpen; state.secondaryMode = "file"; renderSecondarySplit(); } },
+    { id: "view.split", label: "View: エディターを右に分割 (左右2画面表示切替)", kb: "Ctrl+\\", run: () => toggleSplitEditorView() },
+    { id: "view.splitDown", label: "View: エディターを下に分割 (上下2画面表示)", run: () => splitEditorInDirection("down") },
+    { id: "view.splitOrient", label: "View: エディター分割方向の切り替え (左右 ⇄ 上下)", kb: "Alt+Shift+0", run: () => toggleSplitOrientation() },
+    { id: "view.swapSplit", label: "View: 分割エディターのファイルを入れ替える (左⇄右 / 上⇄下)", run: () => swapLeftAndRightEditors() },
+    { id: "view.syncScroll", label: "View: 2画面エディターの同期スクロール切り替え", run: () => toggleSyncSplitScroll() },
+    { id: "view.maxEditor", label: "View: エディター表示領域の最大化 / 復元", kb: "Ctrl+K Ctrl+M", run: () => toggleMaximizeEditorArea() },
+    { id: "view.resetLayout", label: "View: すべての表示領域・パネル幅を標準にリセット", run: () => resetAllWorkbenchSizes() },
     { id: "view.explorer", label: "View: エクスプローラーを表示", kb: "Ctrl+Shift+E", run: () => activateSidebar("explorer") },
     { id: "view.debug", label: "View: 実行とデバッグを表示", kb: "Ctrl+Shift+D", run: () => activateSidebar("debug") },
     { id: "view.testing", label: "View: テスト ランナーを表示", run: () => activateSidebar("testing") },
@@ -9241,7 +11326,18 @@
     { id: "go.nextProblem", label: "Go: 次の問題 (エラー/警告) へ移動", kb: "F8", run: () => jumpToDiagnostic(1) },
     { id: "go.prevProblem", label: "Go: 前の問題 (エラー/警告) へ移動", kb: "Shift+F8", run: () => jumpToDiagnostic(-1) },
     { id: "debug.start", label: "Run: デバッグの開始", kb: "F9", run: () => startDebugging() },
-    { id: "run.project", label: "Run: デバッグなしで実行", kb: "F5", run: () => runProject() },
+    { id: "run.project", label: "Run: デバッグなしで実行 (プロジェクト)", kb: "F5", run: () => runProject() },
+    {
+      id: "run.activeFile",
+      label: "Run: 現在開いているファイルを実行",
+      run: () => {
+        const p = state.focusedEditorGroup === "right" && state.splitOpen
+          ? state.secondaryPath
+          : getActiveOrLastFilePath();
+        if (p) runFile(p);
+        else runProject();
+      },
+    },
     { id: "debug.stop", label: "Run: デバッグの停止", kb: "Shift+F5", run: () => { if (state.debugSession) debugStep("stop"); } },
     { id: "debug.toggleBp", label: "Run: ブレークポイントの切り替え (現在行)", run: () => toggleCurrentLineBreakpoint() },
     { id: "debug.clearBp", label: "Run: すべてのブレークポイントを削除", run: () => clearAllBreakpoints() },
@@ -9390,7 +11486,9 @@
           { label: "相対パスをコピー", disabled: () => !getActiveOrLastFilePath(), run: () => copyActiveFilePath(true) },
           { sep: true },
           { label: "エディターを閉じる", kb: "Ctrl+W", disabled: () => !hasTab(), run: () => closeActiveTab() },
-          { label: "すべてのエディターを閉じる", kb: "Ctrl+K Ctrl+W", disabled: () => state.tabs.length === 0, run: () => closeAllTabs() },
+          { label: "保存したものを閉じる", kb: "Ctrl+K U", disabled: () => !state.tabs.some((t) => !t.pinned && !isTabDirty(t)), run: () => closeSavedTabs("left") },
+          { label: "すべてのエディターを閉じる", kb: "Ctrl+K Ctrl+W", disabled: () => state.tabs.length === 0 && state.rightTabs.length === 0, run: () => closeAllTabs() },
+          { label: "閉じたタブを再度開く", kb: "Ctrl+Shift+T", disabled: () => state.closedTabsHistory.length === 0, run: () => reopenLastClosedTab() },
           { sep: true },
           { label: "終了", kb: "Alt+F4", run: () => api("/api/desktop/window", { body: { action: "quit" } }) },
         ],
@@ -9459,9 +11557,16 @@
             { label: "ズームのリセット", kb: "Ctrl+0", run: () => adjustEditorZoom(0) },
           ] },
           { label: "エディターのレイアウト", submenu: [
-            { label: "右に分割表示", kb: "Ctrl+\\", checked: () => state.splitOpen, run: () => { state.splitOpen = !state.splitOpen; state.secondaryMode = "file"; renderSecondarySplit(); } },
-            { label: "単一列レイアウトに戻す", disabled: () => !state.splitOpen, run: () => { state.splitOpen = false; renderSecondarySplit(); } },
-            { label: "分割比率を 50:50 にリセット", disabled: () => !state.splitOpen, run: () => { $("primaryEditorPane").style.flex = "1"; $("secondaryEditorPane").style.flex = "1"; } },
+            { label: "右に分割表示 (左右2画面)", kb: "Ctrl+\\", checked: () => state.splitOpen && state.splitOrientation !== "vertical", run: () => splitEditorInDirection("right") },
+            { label: "下に分割表示 (上下2画面)", checked: () => state.splitOpen && state.splitOrientation === "vertical", run: () => splitEditorInDirection("down") },
+            { label: "分割方向の切り替え (左右 ⇄ 上下)", kb: "Alt+Shift+0", disabled: () => !state.splitOpen, run: () => toggleSplitOrientation() },
+            { label: "エディターグループを入れ替える (左⇄右 / 上⇄下)", disabled: () => !state.splitOpen, run: () => swapLeftAndRightEditors() },
+            { label: "2画面間の同期スクロール", checked: () => Boolean(state.syncSplitScroll), disabled: () => !state.splitOpen, run: () => toggleSyncSplitScroll() },
+            { sep: true },
+            { label: "アクティブなエディター領域を最大化 / 復元", kb: "Ctrl+K Ctrl+M", checked: () => Boolean(state.maximizedGroup || state.editorAreaMaximized), run: () => toggleMaximizeEditorArea() },
+            { label: "単一エディター (1画面) に戻す", disabled: () => !state.splitOpen, run: () => { state.splitOpen = false; state.maximizedGroup = ""; renderTabs(); renderSecondarySplit(); } },
+            { label: "分割比率を 50:50 にリセット", disabled: () => !state.splitOpen, run: () => resetSplitRatio() },
+            { label: "すべてのパネル幅・高さを標準にリセット", run: () => resetAllWorkbenchSizes() },
           ] },
           { sep: true },
           { label: "エクスプローラー", kb: "Ctrl+Shift+E", run: () => activateSidebar("explorer") },
@@ -9507,7 +11612,22 @@
         title: "実行",
         items: [
           { label: "デバッグの開始", kb: "F9", run: () => startDebugging() },
-          { label: "デバッグなしで実行", kb: "F5", run: () => runProject() },
+          { label: "デバッグなしで実行 (プロジェクト)", kb: "F5", run: () => runProject() },
+          {
+            label: "▶ アクティブファイルを実行",
+            disabled: () => {
+              const p = state.focusedEditorGroup === "right" && state.splitOpen
+                ? state.secondaryPath
+                : getActiveOrLastFilePath();
+              return !isRunnableFilePath(p);
+            },
+            run: () => {
+              const p = state.focusedEditorGroup === "right" && state.splitOpen
+                ? state.secondaryPath
+                : getActiveOrLastFilePath();
+              if (p) runFile(p);
+            },
+          },
           { label: "デバッグの停止", kb: "Shift+F5", disabled: () => !state.debugSession, run: () => debugStep("stop") },
           { sep: true },
           { label: "続行 (Continue)", kb: "F5", disabled: () => !hasDbg(), run: () => debugStep("continue") },
@@ -10028,31 +12148,115 @@
 
   function activateSidebar(panelName, allowToggleCollapse = false) {
     const sidebar = $("leftSidebar");
-    const resizer = $("leftSidebarResizer");
     const curBtn = document.querySelector(`.act-btn[data-panel="${panelName}"]`);
     const alreadyActive = curBtn && curBtn.classList.contains("active") && !sidebar.classList.contains("collapsed");
 
     if (allowToggleCollapse && alreadyActive) {
       sidebar.classList.add("collapsed");
-      resizer.classList.add("hidden");
       curBtn.classList.remove("active");
       syncLayoutButtonsUI();
+      renderTabs();
       return;
     }
 
+    state.editorAreaMaximized = false;
     sidebar.classList.remove("collapsed");
-    resizer.classList.remove("hidden");
     document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === panelName));
     document.querySelectorAll(".side-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${panelName}`));
     syncLayoutButtonsUI();
+    renderTabs();
   }
 
   function toggleRightInspector() {
     const pane = $("inspectorPane");
-    const resizer = $("rightInspectorResizer");
     const hidden = pane.classList.toggle("hidden");
-    resizer.classList.toggle("hidden", hidden);
+    if (!hidden) state.editorAreaMaximized = false;
     syncLayoutButtonsUI();
+    renderTabs();
+  }
+
+  // ==================== AUTHENTIC VS CODE POINTER-CAPTURE SASH & RESIZER ENGINE ====================
+  function bindPointerSash(sashEl, { getAxis = () => "col", onStart, onDrag, onEnd, onDoubleClick }) {
+    if (!sashEl) return;
+    let activePointerId = null;
+
+    sashEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      activePointerId = e.pointerId;
+      try {
+        sashEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+      const axis = getAxis();
+      sashEl.classList.add("dragging");
+      document.body.classList.add(axis === "row" ? "is-resizing-row" : "is-resizing-col");
+      if (onStart) onStart(e);
+    });
+
+    sashEl.addEventListener("pointermove", (e) => {
+      if (activePointerId === null || e.pointerId !== activePointerId) return;
+      if (onDrag) onDrag(e);
+    });
+
+    const finishDrag = (e) => {
+      if (activePointerId === null) return;
+      if (e && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      try {
+        sashEl.releasePointerCapture(activePointerId);
+      } catch (_) {}
+      activePointerId = null;
+      sashEl.classList.remove("dragging");
+      document.body.classList.remove("is-resizing-col", "is-resizing-row");
+      if (onEnd) onEnd(e);
+    };
+
+    sashEl.addEventListener("pointerup", finishDrag);
+    sashEl.addEventListener("pointercancel", finishDrag);
+    if (onDoubleClick) {
+      sashEl.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        onDoubleClick(e);
+      });
+    }
+  }
+
+  function clampPanelsToViewport() {
+    const leftSidebar = $("leftSidebar");
+    const rightInspector = $("inspectorPane");
+    const bottomPanel = $("bottomPanel");
+    const winW = Math.max(480, window.innerWidth || 1200);
+    const winH = Math.max(360, window.innerHeight || 800);
+    const activityBarW = 46;
+    const minEditorW = 240;
+
+    const leftOpen = leftSidebar && !leftSidebar.classList.contains("collapsed");
+    const rightOpen = rightInspector && !rightInspector.classList.contains("hidden");
+    let leftW = leftOpen ? leftSidebar.getBoundingClientRect().width : 0;
+    let rightW = rightOpen ? rightInspector.getBoundingClientRect().width : 0;
+
+    const availableSideBudget = Math.max(220, winW - activityBarW - minEditorW);
+    if (leftOpen && rightOpen && leftW + rightW > availableSideBudget) {
+      const scale = availableSideBudget / Math.max(1, leftW + rightW);
+      leftW = Math.max(140, Math.floor(leftW * scale));
+      rightW = Math.max(180, Math.floor(availableSideBudget - leftW));
+      leftSidebar.style.width = leftW + "px";
+      rightInspector.style.width = rightW + "px";
+    } else {
+      if (leftOpen && leftW > winW * 0.72) {
+        leftSidebar.style.width = Math.max(140, Math.floor(winW * 0.72)) + "px";
+      }
+      if (rightOpen && rightW > winW * 0.68) {
+        rightInspector.style.width = Math.max(180, Math.floor(winW * 0.68)) + "px";
+      }
+    }
+
+    if (bottomPanel && !bottomPanel.classList.contains("hidden") && !bottomPanel.classList.contains("maximized")) {
+      const curH = bottomPanel.getBoundingClientRect().height;
+      const maxH = Math.max(110, Math.floor(winH * 0.74));
+      if (curH > maxH) {
+        bottomPanel.style.height = maxH + "px";
+      }
+    }
   }
 
   function initPanelResizers() {
@@ -10066,166 +12270,197 @@
 
     // Restore persisted dimensions
     const savedLeft = parseInt(localStorage.getItem("gleam_ide_left_w") || "", 10);
-    if (savedLeft >= 140 && savedLeft <= window.innerWidth * 0.7) {
+    if (savedLeft >= 140 && savedLeft <= window.innerWidth * 0.72) {
       leftSidebar.style.width = savedLeft + "px";
     }
     const savedRight = parseInt(localStorage.getItem("gleam_ide_right_w") || "", 10);
-    if (savedRight >= 180 && savedRight <= window.innerWidth * 0.65) {
+    if (savedRight >= 180 && savedRight <= window.innerWidth * 0.68) {
       rightInspector.style.width = savedRight + "px";
     }
     const savedBottom = parseInt(localStorage.getItem("gleam_ide_bottom_h") || "", 10);
     if (savedBottom >= 90 && savedBottom <= window.innerHeight * 0.75) {
       bottomPanel.style.height = savedBottom + "px";
     }
+    clampPanelsToViewport();
+    window.addEventListener("resize", clampPanelsToViewport);
 
-    // 1. Left Sidebar Resizer
-    leftResizer.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      leftResizer.classList.add("dragging");
-      document.body.classList.add("is-resizing-col");
-      const startX = e.clientX;
-      const startWidth = leftSidebar.getBoundingClientRect().width;
-
-      const onMove = (ev) => {
-        const nextW = startWidth + (ev.clientX - startX);
-        if (nextW < 75) {
-          leftSidebar.classList.add("collapsed");
+    // 1. Left Primary Sidebar Sash (supports live snap-collapse < 80px AND drag-from-collapsed-edge to reopen!)
+    let leftStartX = 0;
+    let leftStartW = 0;
+    bindPointerSash(leftResizer, {
+      getAxis: () => "col",
+      onStart: (e) => {
+        leftStartX = e.clientX;
+        leftStartW = leftSidebar.classList.contains("collapsed") ? 0 : leftSidebar.getBoundingClientRect().width;
+      },
+      onDrag: (ev) => {
+        const rawW = leftStartW + (ev.clientX - leftStartX);
+        if (rawW < 80) {
+          if (!leftSidebar.classList.contains("collapsed")) {
+            leftSidebar.classList.add("collapsed");
+            document.querySelectorAll(".act-btn").forEach((b) => b.classList.remove("active"));
+            syncLayoutButtonsUI();
+          }
           return;
         }
-        leftSidebar.classList.remove("collapsed");
-        const clamped = Math.max(140, Math.min(Math.floor(window.innerWidth * 0.72), nextW));
-        leftSidebar.style.width = clamped + "px";
-        localStorage.setItem("gleam_ide_left_w", String(Math.round(clamped)));
-      };
-      const onUp = () => {
-        leftResizer.classList.remove("dragging");
-        document.body.classList.remove("is-resizing-col");
         if (leftSidebar.classList.contains("collapsed")) {
-          leftResizer.classList.add("hidden");
-          document.querySelectorAll(".act-btn").forEach((b) => b.classList.remove("active"));
+          leftSidebar.classList.remove("collapsed");
+          state.editorAreaMaximized = false;
+          const activePanel = document.querySelector(".side-panel.active")?.id?.replace(/^panel-/, "") || "explorer";
+          document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === activePanel));
+          syncLayoutButtonsUI();
         }
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+        const rightW = !rightInspector.classList.contains("hidden") ? rightInspector.getBoundingClientRect().width : 0;
+        const maxW = Math.max(160, Math.min(Math.floor(window.innerWidth * 0.72), window.innerWidth - 46 - rightW - 220));
+        const clamped = Math.max(140, Math.min(maxW, rawW));
+        leftSidebar.style.width = Math.round(clamped) + "px";
+        localStorage.setItem("gleam_ide_left_w", String(Math.round(clamped)));
+      },
+      onEnd: () => syncLayoutButtonsUI(),
+      onDoubleClick: () => {
+        leftSidebar.classList.remove("collapsed");
+        state.editorAreaMaximized = false;
+        leftSidebar.style.width = "272px";
+        localStorage.setItem("gleam_ide_left_w", "272");
+        const activePanel = document.querySelector(".side-panel.active")?.id?.replace(/^panel-/, "") || "explorer";
+        document.querySelectorAll(".act-btn").forEach((b) => b.classList.toggle("active", b.dataset.panel === activePanel));
+        syncLayoutButtonsUI();
+      },
     });
 
-    leftResizer.addEventListener("dblclick", () => {
-      leftSidebar.classList.remove("collapsed");
-      leftSidebar.style.width = "272px";
-      localStorage.setItem("gleam_ide_left_w", "272");
-    });
-
-    // 2. Right Target Inspector Resizer
-    rightResizer.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      rightResizer.classList.add("dragging");
-      document.body.classList.add("is-resizing-col");
-      const startX = e.clientX;
-      const startWidth = rightInspector.getBoundingClientRect().width;
-
-      const onMove = (ev) => {
-        const nextW = startWidth - (ev.clientX - startX);
-        const clamped = Math.max(180, Math.min(Math.floor(window.innerWidth * 0.68), nextW));
-        rightInspector.style.width = clamped + "px";
+    // 2. Right Target Inspector Sash (supports live snap-collapse < 95px AND drag-from-right-edge to reopen!)
+    let rightStartX = 0;
+    let rightStartW = 0;
+    bindPointerSash(rightResizer, {
+      getAxis: () => "col",
+      onStart: (e) => {
+        rightStartX = e.clientX;
+        rightStartW = rightInspector.classList.contains("hidden") ? 0 : rightInspector.getBoundingClientRect().width;
+      },
+      onDrag: (ev) => {
+        const rawW = rightStartW - (ev.clientX - rightStartX);
+        if (rawW < 95) {
+          if (!rightInspector.classList.contains("hidden")) {
+            rightInspector.classList.add("hidden");
+            syncLayoutButtonsUI();
+          }
+          return;
+        }
+        if (rightInspector.classList.contains("hidden")) {
+          rightInspector.classList.remove("hidden");
+          state.editorAreaMaximized = false;
+          syncLayoutButtonsUI();
+        }
+        const leftW = !leftSidebar.classList.contains("collapsed") ? leftSidebar.getBoundingClientRect().width : 0;
+        const maxW = Math.max(190, Math.min(Math.floor(window.innerWidth * 0.68), window.innerWidth - 46 - leftW - 220));
+        const clamped = Math.max(180, Math.min(maxW, rawW));
+        rightInspector.style.width = Math.round(clamped) + "px";
         localStorage.setItem("gleam_ide_right_w", String(Math.round(clamped)));
-      };
-      const onUp = () => {
-        rightResizer.classList.remove("dragging");
-        document.body.classList.remove("is-resizing-col");
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      },
+      onEnd: () => syncLayoutButtonsUI(),
+      onDoubleClick: () => {
+        rightInspector.classList.remove("hidden");
+        state.editorAreaMaximized = false;
+        rightInspector.style.width = "345px";
+        localStorage.setItem("gleam_ide_right_w", "345");
+        syncLayoutButtonsUI();
+      },
     });
 
-    rightResizer.addEventListener("dblclick", () => {
-      rightInspector.style.width = "345px";
-      localStorage.setItem("gleam_ide_right_w", "345");
-    });
-
-    // 3. Bottom Panel Resizer
-    bottomResizer.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      bottomPanel.classList.remove("maximized");
-      bottomResizer.classList.add("dragging");
-      document.body.classList.add("is-resizing-row");
-      const startY = e.clientY;
-      const startHeight = bottomPanel.getBoundingClientRect().height;
-
-      const onMove = (ev) => {
-        const nextH = startHeight - (ev.clientY - startY);
-        const clamped = Math.max(90, Math.min(Math.floor(window.innerHeight * 0.78), nextH));
-        bottomPanel.style.height = clamped + "px";
+    // 3. Bottom Panel Sash (supports live snap-collapse < 56px AND drag-from-bottom-edge to reopen!)
+    let botStartY = 0;
+    let botStartH = 0;
+    bindPointerSash(bottomResizer, {
+      getAxis: () => "row",
+      onStart: (e) => {
+        bottomPanel.classList.remove("maximized");
+        botStartY = e.clientY;
+        botStartH = bottomPanel.classList.contains("hidden") ? 0 : bottomPanel.getBoundingClientRect().height;
+      },
+      onDrag: (ev) => {
+        const rawH = botStartH - (ev.clientY - botStartY);
+        if (rawH < 56) {
+          if (!bottomPanel.classList.contains("hidden")) {
+            bottomPanel.classList.add("hidden");
+            syncLayoutButtonsUI();
+          }
+          return;
+        }
+        if (bottomPanel.classList.contains("hidden")) {
+          bottomPanel.classList.remove("hidden");
+          state.editorAreaMaximized = false;
+          syncLayoutButtonsUI();
+        }
+        const maxH = Math.max(120, Math.min(Math.floor(window.innerHeight * 0.78), window.innerHeight - 170));
+        const clamped = Math.max(90, Math.min(maxH, rawH));
+        bottomPanel.style.height = Math.round(clamped) + "px";
         localStorage.setItem("gleam_ide_bottom_h", String(Math.round(clamped)));
-      };
-      const onUp = () => {
-        bottomResizer.classList.remove("dragging");
-        document.body.classList.remove("is-resizing-row");
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      },
+      onEnd: () => syncLayoutButtonsUI(),
+      onDoubleClick: () => {
+        bottomPanel.classList.remove("hidden", "maximized");
+        state.editorAreaMaximized = false;
+        bottomPanel.style.height = "235px";
+        localStorage.setItem("gleam_ide_bottom_h", "235");
+        syncLayoutButtonsUI();
+      },
     });
 
-    bottomResizer.addEventListener("dblclick", () => {
-      bottomPanel.classList.remove("maximized");
-      bottomPanel.style.height = "235px";
-      localStorage.setItem("gleam_ide_bottom_h", "235");
-    });
-
-    // 4. Split Editor Resizer
-    splitResizer.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      splitResizer.classList.add("dragging");
-      document.body.classList.add("is-resizing-col");
-      const splitBox = $("editorsSplit");
-      const primaryPane = $("primaryEditorPane");
-      const secondaryPane = $("secondaryEditorPane");
-
-      const onMove = (ev) => {
+    // 4. Split Editor Group Sash (automatically handles Left/Right horizontal AND Top/Bottom vertical split!)
+    bindPointerSash(splitResizer, {
+      getAxis: () => (state.splitOrientation === "vertical" ? "row" : "col"),
+      onStart: () => {
+        state.maximizedGroup = "";
+      },
+      onDrag: (ev) => {
+        const splitBox = $("editorsSplit");
+        if (!splitBox) return;
         const rect = splitBox.getBoundingClientRect();
-        const ratio = Math.max(0.18, Math.min(0.82, (ev.clientX - rect.left) / Math.max(1, rect.width)));
-        primaryPane.style.flex = `0 0 ${Math.round(ratio * 1000) / 10}%`;
-        secondaryPane.style.flex = "1 1 0";
-      };
-      const onUp = () => {
-        splitResizer.classList.remove("dragging");
-        document.body.classList.remove("is-resizing-col");
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+        const rawRatio = state.splitOrientation === "vertical"
+          ? (ev.clientY - rect.top) / Math.max(1, rect.height)
+          : (ev.clientX - rect.left) / Math.max(1, rect.width);
+        const clampedRatio = Math.max(0.15, Math.min(0.85, rawRatio));
+        state.splitRatio = Math.round(clampedRatio * 1000) / 1000;
+        localStorage.setItem("gleam_ide_split_ratio", String(state.splitRatio));
+        applyEditorsSplitLayout();
+      },
+      onDoubleClick: () => resetSplitRatio(),
     });
 
-    splitResizer.addEventListener("dblclick", () => {
-      $("primaryEditorPane").style.flex = "1";
-      $("secondaryEditorPane").style.flex = "1";
-    });
-
-    // Keep Minimap Canvas pixel height synced when panels resize
+    // Keep Primary & Secondary Minimap Canvas pixel heights synced whenever panels resize
     if (typeof ResizeObserver !== "undefined") {
-      const ro = new ResizeObserver(() => {
-        const h = $("primaryEditorPane").clientHeight;
+      const roPrimary = new ResizeObserver(() => {
+        const h = $("primaryEditorPane")?.clientHeight || 0;
         if (h > 40 && minimap.height !== h) {
           minimap.height = h;
+          minimapStaticDirty = true;
           syncEditorScroll();
         }
       });
-      ro.observe($("primaryEditorPane"));
+      if ($("primaryEditorPane")) roPrimary.observe($("primaryEditorPane"));
+
+      if (secMinimap && $("secondaryCodePane")) {
+        const roSecondary = new ResizeObserver(() => {
+          const h = $("secondaryCodePane")?.clientHeight || 0;
+          if (h > 40 && secMinimap.height !== h) {
+            secMinimap.height = h;
+            secMinimapStaticDirty = true;
+            syncSecondaryEditorScroll();
+          }
+        });
+        roSecondary.observe($("secondaryCodePane"));
+      }
     }
   }
 
   function activateBottomTab(tabName) {
+    const norm = tabName === "debug-console" ? "debugconsole" : tabName;
+    state.editorAreaMaximized = false;
     $("bottomPanel").classList.remove("hidden");
-    $("bottomPanelResizer").classList.remove("hidden");
-    document.querySelectorAll(".bot-tab").forEach((b) => b.classList.toggle("active", b.dataset.btab === tabName));
-    document.querySelectorAll(".bot-pane").forEach((p) => p.classList.toggle("active", p.id === `bpane-${tabName}`));
+    document.querySelectorAll(".bot-tab").forEach((b) => b.classList.toggle("active", b.dataset.btab === norm));
+    document.querySelectorAll(".bot-pane").forEach((p) => p.classList.toggle("active", p.id === `bpane-${norm}`));
     syncLayoutButtonsUI();
+    renderTabs();
   }
 
   // ==================== WIRE UI EVENTS & GLOBAL KEYBINDINGS ====================
@@ -10252,6 +12487,10 @@
     $("btnLayoutLeft").onclick = () => toggleLeftSidebar();
     $("btnLayoutBottom").onclick = () => toggleBottomPanel();
     $("btnLayoutRight").onclick = () => toggleRightInspector();
+    const btnCustomizeLayout = $("btnCustomizeLayout");
+    if (btnCustomizeLayout) {
+      btnCustomizeLayout.onclick = () => openCustomizeLayoutMenu(btnCustomizeLayout);
+    }
     $("btnWorkspaceFolderPill").onclick = () => promptOpenWorkspace();
     $("btnBrowseIdeFolders").onclick = () => promptOpenWorkspace({ useInIdeBrowser: true });
 
@@ -10291,16 +12530,42 @@
       toast(state.settings.includeBuild ? "build/ 生成物を表示しています" : "build/ ディレクトリを非表示にしました");
     };
 
-    // Split & Inspector
-    $("btnSplitEditor").onclick = () => {
-      state.splitOpen = !state.splitOpen;
-      state.secondaryMode = "file";
-      renderSecondarySplit();
-    };
+    // Split, Orientation, Maximize & Inspector
+    $("btnSplitEditor").onclick = () => toggleSplitEditorView();
+    $("btnSplitEditor").addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const r = $("btnSplitEditor").getBoundingClientRect();
+      showVSCodeContextMenu(r.left, r.bottom + 4, [
+        { label: "◫ 右側に分割 (左右2画面)", kb: "Ctrl+\\", run: () => splitEditorInDirection("right") },
+        { label: "⊟ 下側に分割 (上下2画面)", run: () => splitEditorInDirection("down") },
+        { sep: true },
+        { label: "分割方向を切り替え (左右 ⇄ 上下)", kb: "Alt+Shift+0", disabled: !state.splitOpen, run: () => toggleSplitOrientation() },
+        { label: "分割比率を 50:50 にリセット", disabled: !state.splitOpen, run: () => resetSplitRatio() },
+      ]);
+    });
+    const btnSplitOrientation = $("btnSplitOrientation");
+    if (btnSplitOrientation) btnSplitOrientation.onclick = () => toggleSplitOrientation();
+    const btnSecSplitOrientation = $("btnSecSplitOrientation");
+    if (btnSecSplitOrientation) btnSecSplitOrientation.onclick = () => toggleSplitOrientation();
+    const btnMaximizeEditor = $("btnMaximizeEditor");
+    if (btnMaximizeEditor) btnMaximizeEditor.onclick = () => toggleMaximizeEditorArea("left");
+    const btnMaximizeSecondaryGroup = $("btnMaximizeSecondaryGroup");
+    if (btnMaximizeSecondaryGroup) btnMaximizeSecondaryGroup.onclick = () => toggleMaximizeEditorArea("right");
+    const btnSyncScrollToggle = $("btnSyncScrollToggle");
+    if (btnSyncScrollToggle) btnSyncScrollToggle.onclick = () => toggleSyncSplitScroll();
+    const btnSwapLR = $("btnSwapLeftRight");
+    if (btnSwapLR) btnSwapLR.onclick = () => swapLeftAndRightEditors();
+    const btnSwapSplitPanes = $("btnSwapSplitPanes");
+    if (btnSwapSplitPanes) btnSwapSplitPanes.onclick = () => swapLeftAndRightEditors();
     $("btnCloseSplit").onclick = () => {
       state.splitOpen = false;
+      state.maximizedGroup = "";
+      setFocusedEditorGroup("left");
+      renderTabs();
       renderSecondarySplit();
     };
+    initSplitEditorDragAndDrop();
     $("btnToggleInspector").onclick = () => toggleRightInspector();
     $("btnPeekOtherTarget").onclick = () => {
       state.peekOtherTarget = !state.peekOtherTarget;
@@ -10651,9 +12916,24 @@
           closeAllTabs();
           return;
         }
+        if (e.key === "u" || e.key === "U") {
+          e.preventDefault();
+          closeSavedTabs();
+          return;
+        }
+        if ((e.key === "c" || e.key === "C") && ctrl && e.shiftKey) {
+          e.preventDefault();
+          copyActiveFilePath(true);
+          return;
+        }
         if (e.key === "z" || e.key === "Z") {
           e.preventDefault();
           toggleZenMode();
+          return;
+        }
+        if ((e.key === "m" || e.key === "M") && ctrl) {
+          e.preventDefault();
+          toggleMaximizeEditorArea();
           return;
         }
         if (e.key === "F12") {
@@ -10722,6 +13002,9 @@
       } else if (!ctrl && e.altKey && !e.shiftKey && (e.key === "z" || e.key === "Z")) {
         e.preventDefault();
         toggleWordWrapSetting();
+      } else if (!ctrl && e.altKey && e.shiftKey && (e.code === "Digit0" || e.key === "0")) {
+        e.preventDefault();
+        toggleSplitOrientation();
       } else if (ctrl && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         adjustEditorZoom(1);
@@ -10815,11 +13098,12 @@
       } else if (ctrl && (e.key === "j" || e.key === "J")) {
         e.preventDefault();
         toggleBottomPanel();
+      } else if (ctrl && e.shiftKey && !e.altKey && (e.key === "T" || e.key === "t")) {
+        e.preventDefault();
+        reopenLastClosedTab();
       } else if (ctrl && e.key === "\\") {
         e.preventDefault();
-        state.splitOpen = !state.splitOpen;
-        state.secondaryMode = "file";
-        renderSecondarySplit();
+        toggleSplitEditorView();
       } else if (ctrl && e.key === ",") {
         e.preventDefault();
         openSettingsModal();

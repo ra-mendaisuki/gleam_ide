@@ -87,10 +87,10 @@ html[data-theme="lucy-dark"] {
   --syn-lbl: #9cdcfe;
 }
 
-/* Custom Sleek Scrollbars for Effortless Mouse-Wheel & Thumb Scrolling */
+/* Custom VS Code Overlay Scrollbars for Effortless Mouse-Wheel & Thumb Grabbing */
 ::-webkit-scrollbar {
-  width: 11px;
-  height: 11px;
+  width: 12px;
+  height: 12px;
 }
 
 ::-webkit-scrollbar-track {
@@ -98,14 +98,20 @@ html[data-theme="lucy-dark"] {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(121, 121, 121, 0.34);
+  background: rgba(121, 121, 121, 0.38);
   border-radius: 6px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(150, 150, 150, 0.55);
+  background: rgba(160, 160, 160, 0.62);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: rgba(0, 120, 212, 0.78);
   border: 2px solid transparent;
   background-clip: padding-box;
 }
@@ -114,41 +120,102 @@ html[data-theme="lucy-dark"] {
   background: transparent;
 }
 
-/* Draggable Splitters / Resizers */
+/* Editor Code Surface: Authentic VS Code Wide Flat Scrollbar Thumb (14px) */
+.code-input::-webkit-scrollbar {
+  width: 14px;
+  height: 14px;
+}
+
+.code-input::-webkit-scrollbar-track {
+  background: rgba(128, 128, 128, 0.04);
+}
+
+.code-input::-webkit-scrollbar-thumb {
+  background: rgba(121, 121, 121, 0.42);
+  border-radius: 0;
+  border: none;
+}
+
+.code-input::-webkit-scrollbar-thumb:hover {
+  background: rgba(155, 155, 155, 0.64);
+}
+
+.code-input::-webkit-scrollbar-thumb:active {
+  background: var(--accent);
+}
+
+/* Authentic VS Code Zero-Shift Overlay Sashes (0px layout footprint, 10px grab zone, 4px accent highlight) */
 .splitter-v {
-  width: 5px;
-  min-width: 5px;
+  width: 0;
+  min-width: 0;
   cursor: col-resize;
   background: transparent;
   position: relative;
-  z-index: 30;
+  z-index: 38;
   flex-shrink: 0;
-  transition: background 0.12s ease;
+  touch-action: none;
 }
 
+/* Wide invisible grab target (10px) so grabbing any sash is effortless */
 .splitter-v::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -3px;
-  right: -3px;
+  left: -5px;
+  width: 10px;
 }
 
-.splitter-v:hover,
-.splitter-v.dragging {
+/* Crisp 4px centered VS Code blue sash highlight */
+.splitter-v::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -2px;
+  width: 4px;
   background: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease 0.06s;
+}
+
+.splitter-v:hover::before,
+.splitter-v.dragging::before {
+  opacity: 1;
+}
+
+.splitter-v.dragging::before {
+  transition-delay: 0s;
+}
+
+/* Keep collapsed edge sashes grabbable inward without blocking adjacent buttons */
+#leftSidebarResizer.edge-collapsed::after {
+  left: 0;
+  width: 7px;
+}
+#leftSidebarResizer.edge-collapsed::before {
+  left: 0;
+  width: 3px;
+}
+#rightInspectorResizer.edge-collapsed::after {
+  left: -7px;
+  width: 7px;
+}
+#rightInspectorResizer.edge-collapsed::before {
+  left: -3px;
+  width: 3px;
 }
 
 .splitter-h {
-  height: 5px;
-  min-height: 5px;
+  height: 0;
+  min-height: 0;
   cursor: row-resize;
   background: transparent;
   position: relative;
-  z-index: 30;
+  z-index: 38;
   flex-shrink: 0;
-  transition: background 0.12s ease;
+  touch-action: none;
 }
 
 .splitter-h::after {
@@ -156,13 +223,39 @@ html[data-theme="lucy-dark"] {
   position: absolute;
   left: 0;
   right: 0;
-  top: -3px;
-  bottom: -3px;
+  top: -5px;
+  height: 10px;
 }
 
-.splitter-h:hover,
-.splitter-h.dragging {
+.splitter-h::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -2px;
+  height: 4px;
   background: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease 0.06s;
+}
+
+.splitter-h:hover::before,
+.splitter-h.dragging::before {
+  opacity: 1;
+}
+
+.splitter-h.dragging::before {
+  transition-delay: 0s;
+}
+
+#bottomPanelResizer.edge-collapsed::after {
+  top: -7px;
+  height: 7px;
+}
+#bottomPanelResizer.edge-collapsed::before {
+  top: -3px;
+  height: 3px;
 }
 
 body.is-resizing-col,
@@ -175,6 +268,16 @@ body.is-resizing-row,
 body.is-resizing-row * {
   cursor: row-resize !important;
   user-select: none !important;
+}
+
+/* Prevent embedded PDFs / iframes from swallowing pointer events during sash or minimap drag */
+body.is-resizing-col iframe,
+body.is-resizing-col embed,
+body.is-resizing-row iframe,
+body.is-resizing-row embed,
+body.is-minimap-dragging iframe,
+body.is-minimap-dragging embed {
+  pointer-events: none !important;
 }
 
 html[data-theme="one-dark"] {
@@ -1201,16 +1304,32 @@ button, select, input, textarea {
   align-items: stretch;
   height: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
   flex: 1;
+  scroll-behavior: auto;
 }
 
-.tabs-bar::-webkit-scrollbar { height: 2px; }
+.tabs-bar::-webkit-scrollbar {
+  height: 3px;
+}
+
+.tabs-bar::-webkit-scrollbar-thumb {
+  background: rgba(121, 121, 121, 0.45);
+  border-radius: 0;
+  border: none;
+}
+
+.mini-btn.active {
+  background: var(--bg-active);
+  color: var(--text-main);
+  border-color: var(--accent);
+}
 
 .tab-item {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 0 12px;
+  padding: 0 11px;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
   color: var(--text-muted);
@@ -1218,6 +1337,9 @@ button, select, input, textarea {
   font-size: 12.5px;
   white-space: nowrap;
   border-top: 2px solid transparent;
+  position: relative;
+  flex-shrink: 0;
+  transition: background 0.1s, color 0.1s;
 }
 
 .tab-item:hover {
@@ -1228,30 +1350,76 @@ button, select, input, textarea {
 .tab-item.active {
   background: var(--bg-editor);
   color: var(--text-main);
+  border-top-color: var(--border-strong);
+}
+
+.editor-group.focused-group .tab-item.active {
   border-top-color: var(--accent);
 }
 
+.tab-item.pinned {
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.tab-pin-icon {
+  font-size: 10.5px;
+  color: var(--info-blue);
+  opacity: 0.92;
+}
+
+.tab-item.dragging {
+  opacity: 0.45;
+}
+
+.tab-item.drop-before::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  background: var(--accent);
+}
+
+.tab-item.drop-after::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  background: var(--accent);
+}
+
 .tab-dirty {
-  color: var(--text-muted);
+  color: var(--warn-amber, var(--text-muted));
   font-size: 10px;
 }
 
 .tab-close {
-  opacity: 0.55;
+  opacity: 0.52;
   border-radius: 3px;
-  padding: 0 3px;
-  font-size: 12px;
+  padding: 1px 4px;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+.tab-item:hover .tab-close,
+.tab-item.active .tab-close {
+  opacity: 0.82;
 }
 
 .tab-close:hover {
-  opacity: 1;
+  opacity: 1 !important;
   background: var(--bg-active);
 }
 
 .tabs-tools {
   display: flex;
+  align-items: center;
   gap: 4px;
   padding: 0 8px;
+  flex-shrink: 0;
 }
 
 .breadcrumbs-bar {
@@ -1321,12 +1489,81 @@ button, select, input, textarea {
   text-align: center;
 }
 
-/* LAYERED HIGH-PRECISION CODE EDITOR */
+/* LAYERED HIGH-PRECISION CODE EDITOR & DUAL HORIZONTAL/VERTICAL EDITOR GROUPS */
 .editors-split {
   flex: 1;
   display: flex;
+  flex-direction: row;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
+  position: relative;
+}
+
+.editors-split.split-vertical {
+  flex-direction: column;
+}
+
+.editor-group {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 150px;
+  min-height: 95px;
+  position: relative;
+  background: var(--bg-editor);
+  overflow: hidden;
+}
+
+.editors-split.split-vertical > .editor-group {
+  min-width: 0;
+  min-height: 105px;
+}
+
+/* Automatic Row-Resizer morph when Editor Split is in Top/Bottom (Vertical) mode */
+.editors-split.split-vertical > #splitEditorResizer {
+  width: 100%;
+  height: 0;
+  min-height: 0;
+  cursor: row-resize;
+}
+
+.editors-split.split-vertical > #splitEditorResizer::after {
+  left: 0;
+  right: 0;
+  top: -5px;
+  bottom: auto;
+  width: auto;
+  height: 10px;
+}
+
+.editors-split.split-vertical > #splitEditorResizer::before {
+  left: 0;
+  right: 0;
+  top: -2px;
+  bottom: auto;
+  width: auto;
+  height: 4px;
+}
+
+/* Maximized Single Editor Group Mode inside Split View */
+.editors-split.group-max-left > #secondaryEditorPane,
+.editors-split.group-max-left > #splitEditorResizer {
+  display: none !important;
+}
+
+.editors-split.group-max-left > #leftEditorGroup {
+  flex: 1 1 auto !important;
+}
+
+.editors-split.group-max-right > #leftEditorGroup,
+.editors-split.group-max-right > #splitEditorResizer {
+  display: none !important;
+}
+
+.editors-split.group-max-right > #secondaryEditorPane {
+  flex: 1 1 auto !important;
+  border: none !important;
 }
 
 .editor-pane {
@@ -1339,19 +1576,93 @@ button, select, input, textarea {
 }
 
 .secondary-pane {
-  flex-direction: column;
   border-left: 1px solid var(--border-strong);
 }
 
-.secondary-header {
-  height: 30px;
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border);
+.editors-split.split-vertical > .secondary-pane {
+  border-left: none;
+  border-top: 1px solid var(--border-strong);
+}
+
+.compact-file-select {
+  width: auto;
+  max-width: 155px;
+  padding: 2px 6px;
+  height: 23px;
+  font-size: 11.5px;
+  border-radius: 4px;
+}
+
+.secondary-cursor-info {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Authentic VS Code 5-Zone Compass Docking Overlay (Left / Right / Top / Bottom / Center) */
+.split-drop-overlay {
+  position: absolute;
+  top: 36px;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 48;
+  background: rgba(0, 120, 212, 0.18);
+  border: 2px solid var(--accent);
+  pointer-events: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 8px;
-  gap: 6px;
+  justify-content: center;
+  transition: top 0.08s ease, right 0.08s ease, bottom 0.08s ease, left 0.08s ease;
+}
+
+.split-drop-overlay.zone-right,
+.split-drop-overlay.half-right {
+  left: 50%;
+  right: 0;
+  top: 36px;
+  bottom: 0;
+}
+
+.split-drop-overlay.zone-left,
+.split-drop-overlay.half-left {
+  left: 0;
+  right: 50%;
+  top: 36px;
+  bottom: 0;
+}
+
+.split-drop-overlay.zone-top {
+  left: 0;
+  right: 0;
+  top: 36px;
+  bottom: calc((100% - 36px) * 0.5);
+}
+
+.split-drop-overlay.zone-bottom {
+  left: 0;
+  right: 0;
+  top: calc(36px + (100% - 36px) * 0.5);
+  bottom: 0;
+}
+
+.split-drop-overlay.zone-center {
+  left: 0;
+  right: 0;
+  top: 36px;
+  bottom: 0;
+}
+
+.split-drop-overlay span {
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  color: var(--text-main);
+  padding: 7px 14px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 
 .secondary-code-view {
@@ -1550,6 +1861,14 @@ button, select, input, textarea {
   background: var(--bg-panel);
   border-left: 1px solid var(--border);
   cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+#secondaryMinimapCanvas {
+  width: 72px;
+  min-width: 72px;
 }
 
 /* Autocomplete & Hover Card */
@@ -2177,28 +2496,74 @@ button, select, input, textarea {
 
 .context-menu {
   position: fixed;
-  z-index: 250;
-  min-width: 190px;
+  z-index: 260;
+  min-width: 235px;
+  max-width: 340px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: 7px;
-  padding: 4px;
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  border-radius: 6px;
+  padding: 4px 0;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
 }
 
-.context-menu button {
+.context-menu button,
+.context-menu .ctx-item {
   width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
   text-align: left;
   background: transparent;
   border: none;
-  padding: 6px 10px;
-  border-radius: 4px;
-  font-size: 12px;
+  padding: 5px 12px;
+  margin: 0;
+  border-radius: 0;
+  font-size: 12.5px;
+  color: var(--text-main);
   cursor: pointer;
+  line-height: 1.4;
 }
 
-.context-menu button:hover {
-  background: var(--bg-active);
+.context-menu button:hover:not(.disabled),
+.context-menu .ctx-item:hover:not(.disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.context-menu .ctx-item:hover:not(.disabled) .ctx-kb {
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.context-menu .ctx-item.disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.context-menu .ctx-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-menu .ctx-kb {
+  font-family: var(--ui-font);
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.context-menu .ctx-sep {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 4px 0;
 }
 
 .toast-container {

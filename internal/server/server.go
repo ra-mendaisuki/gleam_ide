@@ -1220,20 +1220,48 @@ func (s *IDEServer) handleBuild(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *IDEServer) ensureExtraGleamFileInMapLocked(unsaved map[string]string, filePath string) map[string]string {
+	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(filePath), "./"))
+	if rel == "" || !strings.HasSuffix(strings.ToLower(rel), ".gleam") {
+		return unsaved
+	}
+	if strings.HasPrefix(rel, "src/") || strings.HasPrefix(rel, "test/") {
+		return unsaved
+	}
+	if unsaved != nil {
+		if _, exists := unsaved[rel]; exists {
+			return unsaved
+		}
+	}
+	raw, err := s.ws.ReadFile(rel)
+	if err != nil {
+		return unsaved
+	}
+	merged := make(map[string]string, len(unsaved)+1)
+	for k, v := range unsaved {
+		merged[k] = v
+	}
+	merged[rel] = raw
+	return merged
+}
+
 func (s *IDEServer) handleRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Target      string            `json:"target"`
+		FilePath    string            `json:"filePath"`
 		EntryModule string            `json:"entryModule"`
+		EntryFn     string            `json:"entryFn"`
 		Unsaved     map[string]string `json:"unsaved"`
 	}
 	_ = decodeJSON(r, &req)
 
 	s.mu.Lock()
-	pa, cfg := s.analyzeLocked(req.Unsaved, req.Target)
+	mergedUnsaved := s.ensureExtraGleamFileInMapLocked(req.Unsaved, req.FilePath)
+	pa, cfg := s.analyzeLocked(mergedUnsaved, req.Target)
 	rootDir := s.ws.RootDir
 	s.mu.Unlock()
 
-	res := s.tc.Run(rootDir, cfg, pa, pa.Target, req.EntryModule)
+	res := s.tc.RunFile(rootDir, cfg, pa, pa.Target, req.FilePath, req.EntryModule, req.EntryFn, mergedUnsaved)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1274,6 +1302,7 @@ func (s *IDEServer) handleTest(w http.ResponseWriter, r *http.Request) {
 func (s *IDEServer) handleDebugStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Target      string            `json:"target"`
+		FilePath    string            `json:"filePath"`
 		EntryModule string            `json:"entryModule"`
 		EntryFn     string            `json:"entryFn"`
 		Breakpoints map[string][]int  `json:"breakpoints"`
@@ -1286,14 +1315,24 @@ func (s *IDEServer) handleDebugStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	pa, cfg := s.analyzeLocked(req.Unsaved, req.Target)
+	mergedUnsaved := s.ensureExtraGleamFileInMapLocked(req.Unsaved, req.FilePath)
+	pa, cfg := s.analyzeLocked(mergedUnsaved, req.Target)
 	s.mu.Unlock()
 
 	entryMod := req.EntryModule
+	entryFn := req.EntryFn
+	if req.FilePath != "" && entryMod == "" && entryFn == "" {
+		resMod, resFn, _, _ := toolchain.ResolveFileEntry(pa, cfg, req.FilePath)
+		if resMod != "" {
+			entryMod = resMod
+		}
+		if resFn != "" {
+			entryFn = resFn
+		}
+	}
 	if entryMod == "" {
 		entryMod = cfg.Name
 	}
-	entryFn := req.EntryFn
 	if entryFn == "" {
 		entryFn = "main"
 	}

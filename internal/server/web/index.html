@@ -43,6 +43,7 @@
           <button class="vsc-layout-btn active" id="btnLayoutLeft" title="プライマリ サイド バーの表示切替 (Ctrl+B)">◧</button>
           <button class="vsc-layout-btn active" id="btnLayoutBottom" title="ボトム パネルの表示切替 (Ctrl+J)">⬓</button>
           <button class="vsc-layout-btn active" id="btnLayoutRight" title="ターゲット出力インスペクタの表示切替 (Ctrl+Alt+B)">◨</button>
+          <button class="vsc-layout-btn" id="btnCustomizeLayout" title="レイアウトのカスタマイズ (分割方向・パネル表示・画面最大化)">⊞</button>
           <span class="vsc-divider"></span>
           <button class="icon-btn" id="btnPalette" title="コマンド パレット... (Ctrl+Shift+P)">⌘</button>
           <button class="icon-btn" id="btnSettings" title="設定... (Ctrl+,)">⚙</button>
@@ -287,92 +288,142 @@
         </div>
       </aside>
 
-      <!-- ==================== CENTER CODE EDITOR WORKSPACE ==================== -->
+      <!-- ==================== CENTER CODE EDITOR WORKSPACE (DUAL LEFT/RIGHT EDITOR GROUPS) ==================== -->
       <div class="splitter-v" id="leftSidebarResizer" title="ドラッグして左サイドバーの幅を調整 (ダブルクリックで標準幅にリセット)"></div>
       <main class="editor-workspace">
-        <!-- TABS & EDITOR ACTIONS -->
-        <div class="tabs-header">
-          <div id="tabsBar" class="tabs-bar"></div>
-          <div class="tabs-tools">
-            <button class="mini-btn" id="btnSplitEditor" title="分割エディタ表示切替 (Ctrl+\)">◫ 分割</button>
-            <button class="mini-btn" id="btnToggleInspector" title="右側のターゲット変換コード / BEAM インスペクタ表示切替">⇄ 変換コード</button>
-          </div>
-        </div>
-
-        <!-- BREADCRUMBS & QUICK FIX BAR -->
-        <div class="breadcrumbs-bar">
-          <div id="breadcrumbs" class="breadcrumbs"></div>
-          <div id="quickFixBar" class="quickfix-bar hidden"></div>
-        </div>
-
-        <!-- CONTEXTUAL FORMAT & VALIDATION BAR (JSON VALIDATOR / RAINBOW CSV CONTROLS / LARGE FILE GUARD) -->
-        <div id="fileModeBar" class="file-mode-bar hidden"></div>
-
-        <!-- FLOATING IN-FILE FIND & REPLACE WIDGET -->
-        <div id="findWidget" class="find-widget hidden">
-          <input type="text" id="findInput" class="ide-input small" placeholder="検索 (Enterで次へ)" />
-          <span id="findCount" class="find-count">0/0</span>
-          <button class="mini-btn" id="btnFindPrev" title="前へ">↑</button>
-          <button class="mini-btn" id="btnFindNext" title="次へ">↓</button>
-          <input type="text" id="replaceInput" class="ide-input small" placeholder="置換..." />
-          <button class="mini-btn" id="btnReplaceOne">置換</button>
-          <button class="mini-btn" id="btnReplaceFileAll">全置換</button>
-          <button class="mini-btn" id="btnCloseFind">✕</button>
-        </div>
-
-        <!-- EDITORS SPLIT CONTAINER -->
+        <!-- EDITORS SPLIT CONTAINER (LEFT GROUP: FILE B  |  RIGHT GROUP: FILE A) -->
         <div class="editors-split" id="editorsSplit">
-          <!-- PRIMARY EDITOR PANE -->
-          <div class="editor-pane" id="primaryEditorPane">
-            <div class="gutter" id="primaryGutter">
-              <div class="gutter-content" id="primaryGutterContent"></div>
-            </div>
-            <div class="code-stage" id="primaryStage">
-              <div class="highlight-layer" id="primaryHighlight" aria-hidden="true">
-                <div class="highlight-content" id="primaryHighlightContent"></div>
+          <!-- ==================== LEFT EDITOR GROUP ==================== -->
+          <div class="editor-group focused-group" id="leftEditorGroup">
+            <!-- LEFT TABS & EDITOR ACTIONS -->
+            <div class="tabs-header">
+              <div id="tabsBar" class="tabs-bar"></div>
+              <div class="tabs-tools">
+                <button class="mini-btn hidden" id="btnSplitOrientation" title="エディター分割方向の切り替え: 左右分割 ⇄ 上下分割 (Alt+Shift+0)">⊟ 上下分割</button>
+                <button class="mini-btn hidden" id="btnSwapLeftRight" title="2つのエディターグループのファイルを入れ替える">⇄ 入替</button>
+                <button class="mini-btn" id="btnSplitEditor" title="エディターを2画面に分割して並べて表示 (Ctrl+\ / 右クリックで分割方向選択)">◫ 2画面分割</button>
+                <button class="mini-btn" id="btnMaximizeEditor" title="エディター表示領域を最大化 / 標準に戻す (Ctrl+K Ctrl+M)">⤢</button>
+                <button class="mini-btn" id="btnToggleInspector" title="右側のターゲット変換コード / BEAM インスペクタ表示切替 (Ctrl+Alt+B)">⇄ 変換コード</button>
               </div>
-              <textarea
-                id="primaryTextarea"
-                class="code-input"
-                wrap="off"
-                spellcheck="false"
-                autocapitalize="off"
-                autocomplete="off"
-                autocorrect="off"
-              ></textarea>
-
-              <!-- INTELLISENSE AUTOCOMPLETE POPUP -->
-              <div id="autocompletePopup" class="autocomplete-popup hidden">
-                <div id="acList" class="ac-list"></div>
-                <div id="acDoc" class="ac-doc"></div>
-              </div>
-
-              <!-- HOVER TOOLTIP CARD -->
-              <div id="hoverCard" class="hover-card hidden"></div>
             </div>
-            <canvas id="minimapCanvas" class="minimap-canvas" width="84" height="600" title="コードミニマップ (ホイール・クリック・ドラッグでスクロール)"></canvas>
+
+            <!-- LEFT BREADCRUMBS & QUICK FIX BAR -->
+            <div class="breadcrumbs-bar">
+              <div id="breadcrumbs" class="breadcrumbs"></div>
+              <div id="quickFixBar" class="quickfix-bar hidden"></div>
+            </div>
+
+            <!-- CONTEXTUAL FORMAT & VALIDATION BAR (JSON VALIDATOR / RAINBOW CSV CONTROLS / LARGE FILE GUARD) -->
+            <div id="fileModeBar" class="file-mode-bar hidden"></div>
+
+            <!-- FLOATING IN-FILE FIND & REPLACE WIDGET -->
+            <div id="findWidget" class="find-widget hidden">
+              <input type="text" id="findInput" class="ide-input small" placeholder="検索 (Enterで次へ)" />
+              <span id="findCount" class="find-count">0/0</span>
+              <button class="mini-btn" id="btnFindPrev" title="前へ">↑</button>
+              <button class="mini-btn" id="btnFindNext" title="次へ">↓</button>
+              <input type="text" id="replaceInput" class="ide-input small" placeholder="置換..." />
+              <button class="mini-btn" id="btnReplaceOne">置換</button>
+              <button class="mini-btn" id="btnReplaceFileAll">全置換</button>
+              <button class="mini-btn" id="btnCloseFind">✕</button>
+            </div>
+
+            <!-- PRIMARY (LEFT) CODE EDITOR PANE -->
+            <div class="editor-pane" id="primaryEditorPane">
+              <div class="gutter" id="primaryGutter">
+                <div class="gutter-content" id="primaryGutterContent"></div>
+              </div>
+              <div class="code-stage" id="primaryStage">
+                <div class="highlight-layer" id="primaryHighlight" aria-hidden="true">
+                  <div class="highlight-content" id="primaryHighlightContent"></div>
+                </div>
+                <textarea
+                  id="primaryTextarea"
+                  class="code-input"
+                  wrap="off"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  autocomplete="off"
+                  autocorrect="off"
+                ></textarea>
+
+                <!-- INTELLISENSE AUTOCOMPLETE POPUP -->
+                <div id="autocompletePopup" class="autocomplete-popup hidden">
+                  <div id="acList" class="ac-list"></div>
+                  <div id="acDoc" class="ac-doc"></div>
+                </div>
+
+                <!-- HOVER TOOLTIP CARD -->
+                <div id="hoverCard" class="hover-card hidden"></div>
+              </div>
+              <canvas id="minimapCanvas" class="minimap-canvas" width="84" height="600" title="コードミニマップ (ホイール・クリック・ドラッグでスクロール)"></canvas>
+            </div>
+
+            <!-- VS CODE-STYLE HEX PACKAGE / EXTENSION DETAIL VIEW -->
+            <div id="packageDetailView" class="package-detail-view hidden"></div>
+
+            <!-- MULTI-FORMAT SPECIALIZED VIEWERS & EDITORS (PDF / RAINBOW CSV TABLE / PE & BINARY HEX EDITOR / IMAGE) -->
+            <div id="specialFileView" class="special-file-view hidden"></div>
+
+            <!-- COMPREHENSIVE GIT STUDIO CENTER (COMMIT HISTORY, SIDE-BY-SIDE CODE DIFFS, BRANCHES, REMOTES, PUSH/PULL, REPO) -->
+            <div id="gitCenterView" class="git-center-view hidden"></div>
+
+            <!-- DRAG & DROP SPLIT TARGET OVERLAY ON LEFT GROUP -->
+            <div id="leftSplitDropOverlay" class="split-drop-overlay hidden">
+              <span id="leftSplitDropLabel">⬅ 左側のエディターで開く</span>
+            </div>
           </div>
 
-          <div class="splitter-v hidden" id="splitEditorResizer" title="ドラッグして分割エディタの幅を調整"></div>
+          <div class="splitter-v hidden" id="splitEditorResizer" title="ドラッグして左右エディタの幅を調整 (ダブルクリックで 50:50 にリセット)"></div>
 
-          <!-- SECONDARY SPLIT EDITOR / DIFF PANE -->
-          <div class="editor-pane secondary-pane hidden" id="secondaryEditorPane">
-            <div class="secondary-header">
-              <select id="secondaryFileSelect" class="ide-select"></select>
-              <button class="mini-btn" id="btnCloseSplit" title="分割を閉じる">✕</button>
+          <!-- ==================== RIGHT / BOTTOM (SECONDARY) EDITOR GROUP ==================== -->
+          <div class="editor-group secondary-pane hidden" id="secondaryEditorPane">
+            <div class="tabs-header secondary-tabs-header">
+              <div id="secondaryTabsBar" class="tabs-bar"></div>
+              <div class="tabs-tools">
+                <select id="secondaryFileSelect" class="ide-select compact-file-select" title="サブ画面に表示するファイルを選択・追加"></select>
+                <button class="mini-btn" id="btnSyncScrollToggle" title="2画面間のスクロール位置を同期する (同時スクロール ON/OFF)">🔗 同期</button>
+                <button class="mini-btn" id="btnSecSplitOrientation" title="分割方向を切り替え: 左右分割 ⇄ 上下分割 (Alt+Shift+0)">⊟</button>
+                <button class="mini-btn" id="btnSwapSplitPanes" title="2つのエディターのファイルを入れ替える">⇄ 入替</button>
+                <button class="mini-btn" id="btnMaximizeSecondaryGroup" title="このエディターグループを最大化 / 50:50 に戻す">⤢</button>
+                <button class="mini-btn" id="btnCloseSplit" title="このエディターグループを閉じて1画面表示に戻す">✕</button>
+              </div>
             </div>
-            <pre id="secondaryPreview" class="secondary-code-view"></pre>
+
+            <div class="breadcrumbs-bar secondary-breadcrumbs-bar">
+              <div id="secondaryBreadcrumbs" class="breadcrumbs"></div>
+              <div id="secondaryCursorInfo" class="secondary-cursor-info"></div>
+            </div>
+
+            <div class="editor-pane" id="secondaryCodePane">
+              <div class="gutter" id="secondaryGutter">
+                <div class="gutter-content" id="secondaryGutterContent"></div>
+              </div>
+              <div class="code-stage" id="secondaryStage">
+                <div class="highlight-layer" id="secondaryHighlight" aria-hidden="true">
+                  <div class="highlight-content" id="secondaryHighlightContent"></div>
+                </div>
+                <textarea
+                  id="secondaryTextarea"
+                  class="code-input"
+                  wrap="off"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  autocomplete="off"
+                  autocorrect="off"
+                ></textarea>
+              </div>
+              <canvas id="secondaryMinimapCanvas" class="minimap-canvas" width="76" height="600" title="コードミニマップ (ホイール・クリック・ドラッグでスクロール)"></canvas>
+            </div>
+
+            <div id="secondarySpecialView" class="special-file-view hidden"></div>
+
+            <!-- DRAG & DROP SPLIT TARGET OVERLAY ON RIGHT GROUP -->
+            <div id="rightSplitDropOverlay" class="split-drop-overlay hidden">
+              <span id="rightSplitDropLabel">➡ 右側のエディターで開く</span>
+            </div>
           </div>
         </div>
-
-        <!-- VS CODE-STYLE HEX PACKAGE / EXTENSION DETAIL VIEW -->
-        <div id="packageDetailView" class="package-detail-view hidden"></div>
-
-        <!-- MULTI-FORMAT SPECIALIZED VIEWERS & EDITORS (PDF / RAINBOW CSV TABLE / PE & BINARY HEX EDITOR / IMAGE) -->
-        <div id="specialFileView" class="special-file-view hidden"></div>
-
-        <!-- COMPREHENSIVE GIT STUDIO CENTER (COMMIT HISTORY, SIDE-BY-SIDE CODE DIFFS, BRANCHES, REMOTES, PUSH/PULL, REPO) -->
-        <div id="gitCenterView" class="git-center-view hidden"></div>
 
         <div class="splitter-h" id="bottomPanelResizer" title="ドラッグしてボトムパネルの高さを調整 (ダブルクリックで標準高さにリセット)"></div>
 

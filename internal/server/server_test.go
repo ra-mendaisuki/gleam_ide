@@ -1002,3 +1002,215 @@ pub fn render_app() -> Bool {
 		t.Fatalf("expected virtual global cache read of island.gleam to succeed, got: %+v", virtRead)
 	}
 }
+
+func TestTabContextMenuAndDualPaneSplitEditorEmbeddedUI(t *testing.T) {
+	ide, err := NewIDEServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fetchAsset := func(path string) string {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		ide.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	indexHTML := fetchAsset("/")
+	for _, elemID := range []string{
+		`id="leftEditorGroup"`,
+		`id="secondaryEditorPane"`,
+		`id="secondaryTabsBar"`,
+		`id="secondaryTextarea"`,
+		`id="secondaryGutter"`,
+		`id="btnSwapLeftRight"`,
+		`id="btnSwapSplitPanes"`,
+		`id="leftSplitDropOverlay"`,
+		`id="rightSplitDropOverlay"`,
+	} {
+		if !strings.Contains(indexHTML, elemID) {
+			t.Fatalf("expected embedded index.html to contain dual-pane split element %s", elemID)
+		}
+	}
+
+	appJS := fetchAsset("/app.js")
+	for _, menuLabel := range []string{
+		`"▶ このファイルを実行 (Run)"`,
+		`"閉じる"`,
+		`"他を閉じる"`,
+		`"右のタブを閉じる"`,
+		`"左のタブを閉じる"`,
+		`"保存したものを閉じる"`,
+		`"すべて閉じる"`,
+		`"閉じたタブを再度開く"`,
+		`"右側に分割して開く (左右2画面)"`,
+		`"下側に分割して開く (上下2画面)"`,
+		`"右側のエディターへ移動"`,
+		`"左右のエディターを入れ替える (左 ⇄ 右)"`,
+	} {
+		if !strings.Contains(appJS, menuLabel) {
+			t.Fatalf("expected embedded app.js to contain VS Code tab context menu item %s", menuLabel)
+		}
+	}
+}
+
+func TestRunSpecificFileViaRightClickWorkflow(t *testing.T) {
+	ide, err := NewIDEServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Secondary Gleam module with its own `pub fn main()` — right-click Run must execute THIS file, not project main!
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path": "src/sub/worker_task.gleam",
+		"content": `import gleam/io
+
+pub fn main() {
+  io.println("RAN_SPECIFIC_WORKER_TASK")
+}
+`,
+	})
+
+	runBeam := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+		"target":   "erlang",
+		"filePath": "src/sub/worker_task.gleam",
+	})
+	if runBeam["success"] != true || !strings.Contains(runBeam["stdout"].(string), "RAN_SPECIFIC_WORKER_TASK") {
+		t.Fatalf("expected BEAM file run of src/sub/worker_task.gleam to output RAN_SPECIFIC_WORKER_TASK, got: %+v", runBeam)
+	}
+
+	runJS := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+		"target":   "javascript",
+		"filePath": "src/sub/worker_task.gleam",
+	})
+	if runJS["success"] != true || !strings.Contains(runJS["stdout"].(string), "RAN_SPECIFIC_WORKER_TASK") {
+		t.Fatalf("expected JS file run of src/sub/worker_task.gleam to output RAN_SPECIFIC_WORKER_TASK, got: %+v", runJS)
+	}
+
+	// 2. Newly created Gleam file with zero-arg `pub fn hello()` (no `main()`) — right-click Run resolves & runs `hello()`!
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path": "src/new_module.gleam",
+		"content": `import gleam/io
+
+pub fn hello() -> String {
+  io.println("HELLO_ZERO_ARG_FN")
+  "done"
+}
+`,
+	})
+	runHello := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+		"target":   "erlang",
+		"filePath": "src/new_module.gleam",
+	})
+	if runHello["success"] != true || !strings.Contains(runHello["stdout"].(string), "HELLO_ZERO_ARG_FN") {
+		t.Fatalf("expected file run of zero-arg pub fn hello() to succeed, got: %+v", runHello)
+	}
+
+	// 3. Gleam test file `test/custom_unit_test.gleam` — right-click Run executes the tests inside that file!
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path": "test/custom_unit_test.gleam",
+		"content": `import gleeunit/should
+
+pub fn quick_math_test() {
+  should.equal(20 + 22, 42)
+}
+`,
+	})
+	runTestFile := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+		"target":   "erlang",
+		"filePath": "test/custom_unit_test.gleam",
+	})
+	if runTestFile["success"] != true || !strings.Contains(runTestFile["stdout"].(string), "quick_math_test") {
+		t.Fatalf("expected file run on test/custom_unit_test.gleam to execute its tests, got: %+v", runTestFile)
+	}
+
+	// 4. Direct .mjs script file run (when node is installed)
+	if _, lookErr := exec.LookPath("node"); lookErr == nil {
+		doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+			"path":    "src/quick_script.mjs",
+			"content": "console.log('DIRECT_MJS_OK');\n",
+		})
+		runMJS := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+			"filePath": "src/quick_script.mjs",
+		})
+		if runMJS["success"] != true || !strings.Contains(runMJS["stdout"].(string), "DIRECT_MJS_OK") {
+			t.Fatalf("expected direct .mjs file run to output DIRECT_MJS_OK, got: %+v", runMJS)
+		}
+	}
+}
+
+func TestVSCodeDisplayAreaEditingAndViewportMovementEmbeddedUI(t *testing.T) {
+	ide, err := NewIDEServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetchAsset := func(path string) string {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		ide.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: HTTP %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	indexHTML := fetchAsset("/")
+	for _, elemID := range []string{
+		`id="btnCustomizeLayout"`,
+		`id="btnSplitOrientation"`,
+		`id="btnMaximizeEditor"`,
+		`id="btnSyncScrollToggle"`,
+		`id="btnSecSplitOrientation"`,
+		`id="btnMaximizeSecondaryGroup"`,
+		`id="secondaryMinimapCanvas"`,
+		`id="rightSplitDropLabel"`,
+	} {
+		if !strings.Contains(indexHTML, elemID) {
+			t.Fatalf("expected embedded index.html to contain VS Code layout/viewport control %s", elemID)
+		}
+	}
+
+	stylesCSS := fetchAsset("/styles.css")
+	for _, cssToken := range []string{
+		`.code-input::-webkit-scrollbar`,
+		`#leftSidebarResizer.edge-collapsed`,
+		`#rightInspectorResizer.edge-collapsed`,
+		`#bottomPanelResizer.edge-collapsed`,
+		`.editors-split.split-vertical`,
+		`.editors-split.group-max-left`,
+		`.editors-split.group-max-right`,
+		`.split-drop-overlay.zone-left`,
+		`.split-drop-overlay.zone-right`,
+		`.split-drop-overlay.zone-top`,
+		`.split-drop-overlay.zone-bottom`,
+		`.split-drop-overlay.zone-center`,
+	} {
+		if !strings.Contains(stylesCSS, cssToken) {
+			t.Fatalf("expected embedded styles.css to contain VS Code sash/layout selector %s", cssToken)
+		}
+	}
+
+	appJS := fetchAsset("/app.js")
+	for _, jsToken := range []string{
+		`function bindPointerSash(`,
+		`setPointerCapture(`,
+		`function computeMinimapMetrics(`,
+		`function bindVSCodeMinimapSlider(`,
+		`function computeCompassDropZone(`,
+		`function executeCompassDrop(`,
+		`function splitEditorInDirection(`,
+		`function toggleSplitOrientation(`,
+		`function toggleMaximizeEditorArea(`,
+		`function toggleSyncSplitScroll(`,
+		`function openCustomizeLayoutMenu(`,
+		`function bindTabBarWheelHorizontalScroll(`,
+		`function clampPanelsToViewport(`,
+	} {
+		if !strings.Contains(appJS, jsToken) {
+			t.Fatalf("expected embedded app.js to contain VS Code viewport/layout engine %s", jsToken)
+		}
+	}
+}
