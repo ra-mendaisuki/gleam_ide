@@ -140,7 +140,7 @@ func (s *IDEServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *IDEServer) loadConfigLocked() toolchain.GleamConfig {
-	raw, err := s.ws.ReadFile("gleam.toml")
+	raw, err := s.ws.ReadGleamTomlCached()
 	if err != nil {
 		return toolchain.GleamConfig{
 			Name:                   filepath.Base(s.ws.RootDir),
@@ -947,22 +947,43 @@ func (s *IDEServer) handleFileDelete(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func filterProjectSymbols(pa *gleam.ProjectAnalysis) map[string][]gleam.SymbolInfo {
+	if pa == nil {
+		return nil
+	}
+	filtered := make(map[string][]gleam.SymbolInfo, len(pa.Modules))
+	for modName, syms := range pa.SymbolsByMod {
+		if mod := pa.Modules[modName]; mod != nil && strings.HasPrefix(mod.File, "build/packages/") {
+			continue
+		}
+		filtered[modName] = syms
+	}
+	return filtered
+}
+
 func (s *IDEServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ActiveFile string            `json:"activeFile"`
-		Target     string            `json:"target"`
-		Unsaved    map[string]string `json:"unsaved"`
+		ActiveFile     string            `json:"activeFile"`
+		Target         string            `json:"target"`
+		IncludePreview *bool             `json:"includePreview"`
+		Unsaved        map[string]string `json:"unsaved"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 
+	wantPreview := req.IncludePreview == nil || *req.IncludePreview
+
 	s.mu.Lock()
 	pa, cfg := s.analyzeLocked(req.Unsaved, req.Target)
-	preview := s.buildPreview(pa, cfg, req.ActiveFile)
+	var preview *CompiledPreview
+	if wantPreview {
+		preview = s.buildPreview(pa, cfg, req.ActiveFile)
+	}
 	modName := gleam.ModuleNameFromPath(req.ActiveFile)
 	outline := pa.SymbolsByMod[modName]
+	projSymbols := filterProjectSymbols(pa)
 	tests := gleam.DiscoverTests(pa)
 	s.mu.Unlock()
 
@@ -971,7 +992,7 @@ func (s *IDEServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		"diagnostics":     pa.AllDiags,
 		"fileDiagnostics": pa.Diagnostics[filepath.ToSlash(req.ActiveFile)],
 		"outline":         outline,
-		"symbolsByModule": pa.SymbolsByMod,
+		"symbolsByModule": projSymbols,
 		"targetSummary":   pa.TargetSummary,
 		"tests":           tests,
 		"preview":         preview,
@@ -980,9 +1001,10 @@ func (s *IDEServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 
 func (s *IDEServer) handleLangAnalyze(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Path    string            `json:"path"`
-		Content string            `json:"content"`
-		Unsaved map[string]string `json:"unsaved"`
+		Path     string            `json:"path"`
+		Content  string            `json:"content"`
+		FastLive bool              `json:"fastLive"`
+		Unsaved  map[string]string `json:"unsaved"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -995,8 +1017,12 @@ func (s *IDEServer) handleLangAnalyze(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	ws := s.ws
 	pa, _ := s.analyzeLocked(req.Unsaved, "")
-	nodeBin := s.tc.ResolveNode()
-	erlcBin := s.tc.ResolveErlc()
+	nodeBin := ""
+	erlcBin := ""
+	if !req.FastLive {
+		nodeBin = s.tc.ResolveNode()
+		erlcBin = s.tc.ResolveErlc()
+	}
 	s.mu.Unlock()
 
 	src := req.Content

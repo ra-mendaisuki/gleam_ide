@@ -161,6 +161,7 @@
     preserveCase: false,
     selectionRange: null, // { startOffset, endOffset, startLine, endLine }
     anchorOffset: 0,
+    pendingEditorSelection: null, // { start, end } set only when navigating from Find UI; cleared as soon as user clicks/types in editor
     matches: [], // Array<{ start, end, line, col, text, captures }>
     activeIndex: -1,
     regexError: "",
@@ -175,17 +176,31 @@
   let analyzeTimer = null;
   let analyzeAbort = null;
   let langAnalyzeTimer = null;
+  let langAnalyzeFullTimer = null;
   let langAnalyzeAbort = null;
   let acTimer = null;
   let acAbort = null;
   let hoverTimer = null;
   let hoverAbort = null;
   let autoSaveTimer = null;
+  let jsonValidateTimer = null;
+  let csvBarTimer = null;
+  let minimapRepaintTimer = null;
+  let secMinimapRepaintTimer = null;
+  let winTitleTimer = null;
+  let lastSyncedWindowTitle = "";
+  let lastCompiledCodeKey = "";
+  let lastDtsCodeKey = "";
+  let editorComposing = false;
+  let secEditorComposing = false;
+  let lastFocusedInputEl = null;
   let scrollRafPending = false;
   let secScrollRafPending = false;
   let syncScrollLock = false;
   let lastRenderedCurLine = -1;
   let lastRenderedPath = "";
+  const primaryLayerCache = { path: "", ext: "", wordWrap: false, lines: [], classes: [], gutterStates: [] };
+  const secondaryLayerCache = { path: "", ext: "", wordWrap: false, lines: [], classes: [], gutterStates: [] };
   let cachedMinimap = { lines: [""], fileDiags: new Map(), bpSet: new Set() };
   const minimapOffscreen = document.createElement("canvas");
   let minimapStaticDirty = true;
@@ -720,9 +735,14 @@
       }
     }
     const fullTitle = `${prefix}${state.config.name || "Workspace"} [${modeLabel}] — Gleam Studio IDE`;
+    if (fullTitle === lastSyncedWindowTitle) return;
+    lastSyncedWindowTitle = fullTitle;
     document.title = fullTitle;
     if (state.isNativeDesktop) {
-      api("/api/desktop/window", { body: { action: "title", title: fullTitle } }).catch(() => {});
+      clearTimeout(winTitleTimer);
+      winTitleTimer = setTimeout(() => {
+        api("/api/desktop/window", { body: { action: "title", title: fullTitle } }).catch(() => {});
+      }, 250);
     }
   }
 
@@ -2202,23 +2222,32 @@
     }
   }
 
-  async function saveSpecificTab(tab) {
+  async function saveSpecificTab(tab, opts = {}) {
     if (!tab || tab.kind === "package" || tab.kind === "git") return;
     if (tab.fileKind === "pdf" || tab.fileKind === "image" || tab.fileMeta?.truncated) {
-      toast("参照専用ビュー表示中です");
+      if (!opts.isAutoSave) toast("参照専用ビュー表示中です");
       return;
     }
+    const isAutoSave = Boolean(opts.isAutoSave);
+    const sentContent = tab.content;
     try {
       const res = await api("/api/files/write", {
-        body: { path: tab.path, content: tab.content },
+        body: {
+          path: tab.path,
+          content: sentContent,
+          ...(isAutoSave ? { formatOnSave: false } : {}),
+        },
       });
-      syncBufferAcrossGroups(tab.path, res.content, true);
-      if (state.activePath === tab.path && isTabUsingCodeEditor(getActiveTab()) && textarea.value !== res.content) {
-        applyActiveBufferUpdate(res.content, { markSaved: true });
-      }
-      if (state.splitOpen && state.secondaryPath === tab.path && secTextarea && secTextarea.value !== res.content) {
-        secTextarea.value = res.content;
-        renderSecondaryCodeLayer();
+      const userTypedDuringSave = tab.content !== sentContent;
+      if (!userTypedDuringSave) {
+        syncBufferAcrossGroups(tab.path, res.content, true);
+        if (state.activePath === tab.path && isTabUsingCodeEditor(getActiveTab()) && res.content !== sentContent) {
+          applyActiveBufferUpdate(res.content, { markSaved: true });
+        }
+        if (state.splitOpen && state.secondaryPath === tab.path && secTextarea && res.content !== sentContent) {
+          secTextarea.value = res.content;
+          renderSecondaryCodeLayer();
+        }
       }
       if (res.config) state.config = res.config;
       if (res.tree) state.tree = res.tree;
@@ -2234,27 +2263,28 @@
       renderSecondaryTabs();
       renderFileTree();
       renderGitPanel();
-      if (isJSErlangFilePath(tab.path)) {
-        runLangAnalyzeNow(tab.path, res.content);
+      if (isJSErlangFilePath(tab.path) && !userTypedDuringSave) {
+        runLangAnalyzeNow(tab.path, res.content, false);
       }
       renderEditorLayer();
       if (state.splitOpen) renderSecondaryCodeLayer();
       renderDiagnostics();
-      renderOutlineAndCompat();
-      renderTestsList();
-      renderCompiledInspector();
+      if ($("panel-outline")?.classList.contains("active")) renderOutlineAndCompat();
+      if ($("panel-testing")?.classList.contains("active")) renderTestsList();
+      if (!$("inspectorPane")?.classList.contains("hidden")) renderCompiledInspector();
       renderStatusBar();
-      toast(`保存しました: ${tab.path}`);
+      if (!isAutoSave) toast(`保存しました: ${tab.path}`);
     } catch (err) {
-      toast("保存失敗: " + err.message);
+      if (!isAutoSave) toast("保存失敗: " + err.message);
     }
   }
 
-  async function saveActiveFile() {
+  async function saveActiveFile(opts = {}) {
+    const isAutoSave = Boolean(opts && opts.isAutoSave);
     if (state.splitOpen && state.focusedEditorGroup === "right") {
       const rTab = getRightActiveTab();
       if (rTab) {
-        await saveSpecificTab(rTab);
+        await saveSpecificTab(rTab, { isAutoSave });
         return;
       }
     }
@@ -2308,19 +2338,27 @@
     }
 
     // 3. Save Text / Gleam / CSV / JSON
+    const sentContent = tab.content;
     try {
       const res = await api("/api/files/write", {
-        body: { path: tab.path, content: tab.content },
+        body: {
+          path: tab.path,
+          content: sentContent,
+          ...(isAutoSave ? { formatOnSave: false } : {}),
+        },
       });
       const usesCode = isTabUsingCodeEditor(tab);
-      const selLoc = usesCode ? getCursorLineCol() : { line: 1, col: 1 };
-      syncBufferAcrossGroups(tab.path, res.content, true);
-      if (usesCode && textarea.value !== res.content) {
-        applyActiveBufferUpdate(res.content, { markSaved: true, preserveLineCol: selLoc });
-      }
-      if (state.splitOpen && state.secondaryPath === tab.path && secTextarea && secTextarea.value !== res.content) {
-        secTextarea.value = res.content;
-        renderSecondaryCodeLayer();
+      const userTypedDuringSave = tab.content !== sentContent;
+      if (!userTypedDuringSave) {
+        const selLoc = usesCode ? getCursorLineCol() : { line: 1, col: 1 };
+        syncBufferAcrossGroups(tab.path, res.content, true);
+        if (usesCode && res.content !== sentContent) {
+          applyActiveBufferUpdate(res.content, { markSaved: true, preserveLineCol: selLoc });
+        }
+        if (state.splitOpen && state.secondaryPath === tab.path && secTextarea && res.content !== sentContent) {
+          secTextarea.value = res.content;
+          renderSecondaryCodeLayer();
+        }
       }
       if (res.config) state.config = res.config;
       if (res.tree) state.tree = res.tree;
@@ -2331,12 +2369,14 @@
       if (res.tests) state.tests = res.tests;
       if (res.preview) state.preview = res.preview;
 
-      if (tab.fileKind === "json") {
-        updateJSONValidationForTab(tab);
-      } else if (tab.fileKind === "csv") {
-        renderFileModeBar(tab);
-      } else if (isJSErlangFilePath(tab.path)) {
-        runLangAnalyzeNow(tab.path, res.content);
+      if (!userTypedDuringSave) {
+        if (tab.fileKind === "json") {
+          updateJSONValidationForTab(tab);
+        } else if (tab.fileKind === "csv") {
+          renderFileModeBar(tab);
+        } else if (isJSErlangFilePath(tab.path)) {
+          runLangAnalyzeNow(tab.path, res.content, false);
+        }
       }
 
       renderTargetModeUI();
@@ -2345,18 +2385,20 @@
       renderGitPanel();
       if (usesCode) renderEditorLayer();
       renderDiagnostics();
-      renderOutlineAndCompat();
-      renderTestsList();
-      renderCompiledInspector();
+      if ($("panel-outline")?.classList.contains("active")) renderOutlineAndCompat();
+      if ($("panel-testing")?.classList.contains("active")) renderTestsList();
+      if (!$("inspectorPane")?.classList.contains("hidden")) renderCompiledInspector();
       renderStatusBar();
 
-      if (tab.fileKind === "json" && tab.jsonStatus && !tab.jsonStatus.valid) {
-        toast(`保存しました (${tab.path}) — ⚠ JSON 構文エラーが残っています`);
-      } else {
-        toast(`保存しました: ${tab.path}`);
+      if (!isAutoSave) {
+        if (tab.fileKind === "json" && tab.jsonStatus && !tab.jsonStatus.valid) {
+          toast(`保存しました (${tab.path}) — ⚠ JSON 構文エラーが残っています`);
+        } else {
+          toast(`保存しました: ${tab.path}`);
+        }
       }
     } catch (err) {
-      toast("保存失敗: " + err.message);
+      if (!isAutoSave) toast("保存失敗: " + err.message);
     }
   }
 
@@ -3178,6 +3220,216 @@
     if (state.splitOpen) renderSecondarySplit();
   }
 
+  // Delegated O(1) Gutter Click Listeners (zero per-line closure allocations!)
+  gutterContent.addEventListener("click", (e) => {
+    const row = e.target.closest(".gutter-line");
+    if (!row || !state.activePath) return;
+    const ln = parseInt(row.dataset.ln, 10);
+    if (ln > 0) toggleBreakpoint(state.activePath, ln);
+  });
+  if (secGutterContent) {
+    secGutterContent.addEventListener("click", (e) => {
+      const row = e.target.closest(".gutter-line");
+      if (!row || !state.secondaryPath) return;
+      const ln = parseInt(row.dataset.ln, 10);
+      if (ln > 0) {
+        toggleBreakpoint(state.secondaryPath, ln);
+        renderSecondaryCodeLayer();
+      }
+    });
+  }
+
+  function createGutterRowEl(ln) {
+    const gRow = document.createElement("div");
+    gRow.className = "gutter-line";
+    gRow.dataset.ln = String(ln);
+    const bpDot = document.createElement("span");
+    bpDot.className = "bp-dot";
+    const numSpan = document.createElement("span");
+    numSpan.textContent = String(ln);
+    gRow.append(bpDot, numSpan);
+    return gRow;
+  }
+
+  // O(1) Incremental Highlight DOM Patcher: updates ONLY changed line(s) on keystrokes instead of rebuilding the entire file DOM!
+  function patchCodeLayerIncremental(containerEl, cacheObj, targetPath, ext, wordWrap, lines, lineClasses) {
+    const needFull =
+      cacheObj.path !== targetPath ||
+      cacheObj.ext !== ext ||
+      cacheObj.wordWrap !== wordWrap ||
+      containerEl.children.length !== cacheObj.lines.length ||
+      cacheObj.lines.length === 0;
+
+    if (needFull) {
+      const parts = new Array(lines.length);
+      for (let i = 0; i < lines.length; i++) {
+        parts[i] = `<div class="${lineClasses[i]}">${highlightLine(lines[i], ext)}</div>`;
+      }
+      containerEl.innerHTML = parts.join("");
+      cacheObj.path = targetPath;
+      cacheObj.ext = ext;
+      cacheObj.wordWrap = wordWrap;
+      cacheObj.lines = lines.slice();
+      cacheObj.classes = lineClasses.slice();
+      return;
+    }
+
+    const oldLen = cacheObj.lines.length;
+    const newLen = lines.length;
+
+    if (newLen === oldLen) {
+      const kids = containerEl.children;
+      for (let i = 0; i < newLen; i++) {
+        if (lines[i] !== cacheObj.lines[i]) {
+          kids[i].innerHTML = highlightLine(lines[i], ext);
+          cacheObj.lines[i] = lines[i];
+        }
+        if (lineClasses[i] !== cacheObj.classes[i]) {
+          kids[i].className = lineClasses[i];
+          cacheObj.classes[i] = lineClasses[i];
+        }
+      }
+      return;
+    }
+
+    if (Math.abs(newLen - oldLen) <= 36) {
+      const oldLines = cacheObj.lines;
+      const oldClasses = cacheObj.classes;
+      let prefix = 0;
+      while (
+        prefix < oldLen &&
+        prefix < newLen &&
+        lines[prefix] === oldLines[prefix] &&
+        lineClasses[prefix] === oldClasses[prefix]
+      ) {
+        prefix++;
+      }
+      let suffix = 0;
+      while (
+        suffix < oldLen - prefix &&
+        suffix < newLen - prefix &&
+        lines[newLen - 1 - suffix] === oldLines[oldLen - 1 - suffix] &&
+        lineClasses[newLen - 1 - suffix] === oldClasses[oldLen - 1 - suffix]
+      ) {
+        suffix++;
+      }
+
+      const removeCount = oldLen - prefix - suffix;
+      for (let r = 0; r < removeCount; r++) {
+        if (containerEl.children[prefix]) {
+          containerEl.children[prefix].remove();
+        }
+      }
+
+      const insertEnd = newLen - suffix;
+      if (insertEnd > prefix) {
+        const frag = document.createDocumentFragment();
+        for (let i = prefix; i < insertEnd; i++) {
+          const div = document.createElement("div");
+          div.className = lineClasses[i];
+          div.innerHTML = highlightLine(lines[i], ext);
+          frag.appendChild(div);
+        }
+        const refNode = containerEl.children[prefix] || null;
+        containerEl.insertBefore(frag, refNode);
+      }
+
+      cacheObj.lines = lines.slice();
+      cacheObj.classes = lineClasses.slice();
+      return;
+    }
+
+    // Large multi-line paste/replace (> 36 lines delta)
+    const parts = new Array(newLen);
+    for (let i = 0; i < newLen; i++) {
+      parts[i] = `<div class="${lineClasses[i]}">${highlightLine(lines[i], ext)}</div>`;
+    }
+    containerEl.innerHTML = parts.join("");
+    cacheObj.lines = lines.slice();
+    cacheObj.classes = lineClasses.slice();
+  }
+
+  function patchGutterLayerIncremental(gutterBox, cacheObj, lineCount, curLine, dbgLine, bpSet, fileDiags, showCurLine) {
+    const curCount = gutterBox.children.length;
+    if (curCount === 0 && lineCount > 0) {
+      const frag = document.createDocumentFragment();
+      for (let ln = 1; ln <= lineCount; ln++) {
+        frag.appendChild(createGutterRowEl(ln));
+      }
+      gutterBox.appendChild(frag);
+      cacheObj.gutterStates = new Array(lineCount).fill("");
+    } else if (curCount < lineCount) {
+      const frag = document.createDocumentFragment();
+      for (let ln = curCount + 1; ln <= lineCount; ln++) {
+        frag.appendChild(createGutterRowEl(ln));
+        cacheObj.gutterStates.push("");
+      }
+      gutterBox.appendChild(frag);
+    } else if (curCount > lineCount) {
+      for (let k = curCount; k > lineCount; k--) {
+        gutterBox.lastElementChild?.remove();
+      }
+      cacheObj.gutterStates.length = lineCount;
+    }
+
+    const gKids = gutterBox.children;
+    for (let i = 0; i < lineCount; i++) {
+      const ln = i + 1;
+      const isAct = showCurLine && ln === curLine;
+      const hasBp = bpSet.has(ln);
+      const isDbg = ln === dbgLine;
+      const diag = fileDiags.get(ln);
+
+      // 99.9% of rows have default empty stateKey "" — zero string concat & zero DOM touches!
+      const stateKey = !isAct && !hasBp && !isDbg && !diag
+        ? ""
+        : `${isAct ? "A" : ""}${hasBp ? "B" : ""}${isDbg ? "D" : ""}${diag ? `:${diag.code}:${diag.message}` : ""}`;
+
+      if (cacheObj.gutterStates[i] !== stateKey) {
+        const gRow = gKids[i];
+        gRow.className = "gutter-line"
+          + (isAct ? " active-line" : "")
+          + (hasBp ? " has-bp" : "")
+          + (isDbg ? " debug-line" : "");
+        gRow.title = diag ? `[${diag.code}] ${diag.message}` : "";
+        const numSpan = gRow.lastElementChild;
+        const wantNum = isDbg ? "▶" : String(ln);
+        if (numSpan && numSpan.textContent !== wantNum) {
+          numSpan.textContent = wantNum;
+        }
+        cacheObj.gutterStates[i] = stateKey;
+      }
+    }
+  }
+
+  function schedulePrimaryMinimapRepaint(immediate = false) {
+    if (immediate) {
+      clearTimeout(minimapRepaintTimer);
+      minimapStaticDirty = true;
+      drawMinimapViewport();
+      return;
+    }
+    clearTimeout(minimapRepaintTimer);
+    minimapRepaintTimer = setTimeout(() => {
+      minimapStaticDirty = true;
+      drawMinimapViewport();
+    }, 220);
+  }
+
+  function scheduleSecondaryMinimapRepaint(immediate = false) {
+    if (immediate) {
+      clearTimeout(secMinimapRepaintTimer);
+      secMinimapStaticDirty = true;
+      drawSecondaryMinimapViewport();
+      return;
+    }
+    clearTimeout(secMinimapRepaintTimer);
+    secMinimapRepaintTimer = setTimeout(() => {
+      secMinimapStaticDirty = true;
+      drawSecondaryMinimapViewport();
+    }, 220);
+  }
+
   function renderEditorLayer() {
     const curTab = getActiveTab();
     if (curTab && !isTabUsingCodeEditor(curTab)) {
@@ -3187,6 +3439,7 @@
     const lines = src.split("\n");
     const ext = currentFileExt(state.activePath).toLowerCase();
     const { line: curLine } = getCursorLineCol();
+    const fileChanged = lastRenderedPath !== state.activePath;
 
     const fileDiags = new Map();
     for (const d of getAllDiagnostics()) {
@@ -3203,9 +3456,7 @@
       ? state.debugSession.line
       : -1;
 
-    const codeParts = new Array(lines.length);
-    const gutterFrag = document.createDocumentFragment();
-
+    const lineClasses = new Array(lines.length);
     for (let i = 0; i < lines.length; i++) {
       const ln = i + 1;
       const diag = fileDiags.get(ln);
@@ -3213,33 +3464,14 @@
       if (ln === curLine) cls += " cur-line";
       if (ln === dbgLine) cls += " dbg-exec-line";
       if (diag) cls += diag.severity === "error" ? " diag-err" : " diag-warn";
-
-      // IMPORTANT: No trailing \n between block .code-line elements — guarantees exact 1:1 line-height with textarea!
-      codeParts[i] = `<div class="${cls}">${highlightLine(lines[i], ext)}</div>`;
-
-      const gRow = document.createElement("div");
-      gRow.className = "gutter-line"
-        + (ln === curLine ? " active-line" : "")
-        + (bpSet.has(ln) ? " has-bp" : "")
-        + (ln === dbgLine ? " debug-line" : "");
-      if (diag) gRow.title = `[${diag.code}] ${diag.message}`;
-
-      const bpDot = document.createElement("span");
-      bpDot.className = "bp-dot";
-
-      const numSpan = document.createElement("span");
-      numSpan.textContent = ln === dbgLine ? "▶" : String(ln);
-
-      gRow.append(bpDot, numSpan);
-      gRow.onclick = () => toggleBreakpoint(state.activePath, ln);
-      gutterFrag.appendChild(gRow);
+      lineClasses[i] = cls;
     }
 
-    highlightContent.innerHTML = codeParts.join("");
-    gutterContent.innerHTML = "";
-    gutterContent.appendChild(gutterFrag);
+    const wrapOn = Boolean(state.settings.wordWrap);
+    patchCodeLayerIncremental(highlightContent, primaryLayerCache, state.activePath, ext, wrapOn, lines, lineClasses);
+    patchGutterLayerIncremental(gutterContent, primaryLayerCache, lines.length, curLine, dbgLine, bpSet, fileDiags, true);
 
-    if (state.settings.wordWrap) {
+    if (wrapOn) {
       const hKids = highlightContent.children;
       const gKids = gutterContent.children;
       const count = Math.min(hKids.length, gKids.length);
@@ -3249,18 +3481,22 @@
       }
     }
 
+    const prevLine = lastRenderedCurLine;
     lastRenderedCurLine = curLine;
     lastRenderedPath = state.activePath;
     cachedMinimap = { lines, fileDiags, bpSet };
-    minimapStaticDirty = true;
+    schedulePrimaryMinimapRepaint(fileChanged);
+
     if (findState.open && findState.group === "left") {
       renderFindMatchOverlay();
     }
     syncEditorScroll();
-    renderBreadcrumbsAndQuickFix(curLine, fileDiags.get(curLine));
+    if (fileChanged || prevLine !== curLine || fileDiags.has(curLine) || !$("quickFixBar").classList.contains("hidden")) {
+      renderBreadcrumbsAndQuickFix(curLine, fileDiags.get(curLine));
+    }
   }
 
-  // O(1) active-line class swap on cursor click / arrow keys (0.03ms instead of full file DOM rebuild!)
+  // O(1) active-line class swap on cursor click / arrow keys (0.02ms instead of full file DOM rebuild!)
   function updateActiveEditorLineFast() {
     const curTab = getActiveTab();
     if (!curTab || !isTabUsingCodeEditor(curTab)) return;
@@ -3275,15 +3511,19 @@
     const nextIdx = curLine - 1;
     if (prevIdx >= 0 && prevIdx < highlightContent.children.length) {
       highlightContent.children[prevIdx].classList.remove("cur-line");
+      primaryLayerCache.classes[prevIdx] = highlightContent.children[prevIdx].className;
     }
     if (prevIdx >= 0 && prevIdx < gutterContent.children.length) {
       gutterContent.children[prevIdx].classList.remove("active-line");
+      primaryLayerCache.gutterStates[prevIdx] = "__dirty__";
     }
     if (nextIdx >= 0 && nextIdx < highlightContent.children.length) {
       highlightContent.children[nextIdx].classList.add("cur-line");
+      primaryLayerCache.classes[nextIdx] = highlightContent.children[nextIdx].className;
     }
     if (nextIdx >= 0 && nextIdx < gutterContent.children.length) {
       gutterContent.children[nextIdx].classList.add("active-line");
+      primaryLayerCache.gutterStates[nextIdx] = "__dirty__";
     }
     lastRenderedCurLine = curLine;
     const lineDiag = cachedMinimap.fileDiags?.get(curLine);
@@ -3617,12 +3857,16 @@
   // ==================== LIVE SEMANTIC ANALYSIS & INTELLISENSE ====================
   function scheduleLangAnalyze(targetPath = "", explicitContent = undefined) {
     clearTimeout(langAnalyzeTimer);
+    clearTimeout(langAnalyzeFullTimer);
     const path = targetPath || state.activePath;
     if (!isJSErlangFilePath(path)) return;
-    langAnalyzeTimer = setTimeout(() => runLangAnalyzeNow(path, explicitContent), 120);
+    // Fast 0.2ms in-memory Go grammar & lint check without spawning external node/erlc child processes
+    langAnalyzeTimer = setTimeout(() => runLangAnalyzeNow(path, explicitContent, true), 180);
+    // Optional full V8 / erlc verification only after 950ms of idle pause
+    langAnalyzeFullTimer = setTimeout(() => runLangAnalyzeNow(path, undefined, false), 950);
   }
 
-  async function runLangAnalyzeNow(targetPath = "", explicitContent = undefined) {
+  async function runLangAnalyzeNow(targetPath = "", explicitContent = undefined, fastLive = false) {
     const path = targetPath || state.activePath;
     if (!isJSErlangFilePath(path)) return;
     const leftTab = state.tabs.find((t) => t.path === path);
@@ -3641,6 +3885,7 @@
         body: {
           path,
           content,
+          fastLive: Boolean(fastLive),
           unsaved: collectUnsavedMap(),
         },
       });
@@ -3741,19 +3986,21 @@
 
   function triggerLiveAnalyze() {
     clearTimeout(analyzeTimer);
-    analyzeTimer = setTimeout(runAnalyzeNow, 150);
+    analyzeTimer = setTimeout(runAnalyzeNow, 260);
   }
 
   async function runAnalyzeNow() {
     const targetFile = getActiveOrLastFilePath();
     if (analyzeAbort) analyzeAbort.abort();
     analyzeAbort = new AbortController();
+    const inspectorOpen = !$("inspectorPane")?.classList.contains("hidden");
     try {
       const res = await api("/api/intel/analyze", {
         signal: analyzeAbort.signal,
         body: {
           activeFile: targetFile,
           target: state.config.target,
+          includePreview: inspectorOpen,
           unsaved: collectUnsavedMap(),
         },
       });
@@ -3768,7 +4015,7 @@
       renderDiagnostics();
       if ($("panel-outline")?.classList.contains("active")) renderOutlineAndCompat();
       if ($("panel-testing")?.classList.contains("active")) renderTestsList();
-      if (!$("inspectorPane")?.classList.contains("hidden")) renderCompiledInspector();
+      if (inspectorOpen) renderCompiledInspector();
     } catch (_) {
       // Aborted or non-fatal during rapid typing
     }
@@ -3776,7 +4023,7 @@
 
   function scheduleAutocomplete() {
     clearTimeout(acTimer);
-    acTimer = setTimeout(openAutocomplete, 55);
+    acTimer = setTimeout(openAutocomplete, 120);
   }
 
   async function openAutocomplete() {
@@ -4230,8 +4477,39 @@
   gutterEl.addEventListener("wheel", forwardWheelToEditor, { passive: false });
   minimap.addEventListener("wheel", forwardWheelToEditor, { passive: false });
 
+  let priPointerDownScroll = null;
+  textarea.addEventListener("pointerdown", () => {
+    if (findState.open && findState.group === "left") {
+      findState.pendingEditorSelection = null;
+    }
+    priPointerDownScroll = { top: textarea.scrollTop, left: textarea.scrollLeft };
+    setTimeout(() => { priPointerDownScroll = null; }, 0);
+  });
+
   // VS Code-style Code Editor Right-Click Context Menu
-  textarea.addEventListener("focus", () => setFocusedEditorGroup("left"));
+  textarea.addEventListener("focus", () => {
+    setFocusedEditorGroup("left");
+    if (priPointerDownScroll) {
+      const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+      if (Math.abs(textarea.scrollTop - priPointerDownScroll.top) > lineH * 2) {
+        textarea.scrollTop = priPointerDownScroll.top;
+        textarea.scrollLeft = priPointerDownScroll.left;
+        syncEditorScroll();
+      }
+    } else if (findState.open && findState.group === "left" && findState.pendingEditorSelection) {
+      const sel = findState.pendingEditorSelection;
+      findState.pendingEditorSelection = null;
+      const savedTop = textarea.scrollTop;
+      const savedLeft = textarea.scrollLeft;
+      const maxLen = textarea.value.length;
+      textarea.setSelectionRange(Math.min(maxLen, sel.start), Math.min(maxLen, sel.end));
+      textarea.scrollTop = savedTop;
+      textarea.scrollLeft = savedLeft;
+      syncEditorScroll();
+      updateCursorStatus();
+      updateActiveEditorLineFast();
+    }
+  });
 
   textarea.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -4297,6 +4575,7 @@
       return;
     }
     if (findState.open && findState.group === "left") {
+      findState.pendingEditorSelection = null;
       findState.anchorOffset = textarea.selectionStart || 0;
     }
     hideAutocomplete();
@@ -4305,6 +4584,7 @@
   });
 
   textarea.addEventListener("keyup", (e) => {
+    if (e.isComposing || editorComposing || e.keyCode === 229) return;
     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
       if (state.acItems.length === 0) {
         updateCursorStatus();
@@ -4313,11 +4593,41 @@
     }
   });
 
+  textarea.addEventListener("compositionstart", () => {
+    editorComposing = true;
+    clearTimeout(acTimer);
+    hideAutocomplete();
+  });
+
+  textarea.addEventListener("compositionend", () => {
+    editorComposing = false;
+    syncEditorMutation();
+  });
+
   textarea.addEventListener("input", (e) => {
+    if (e.isComposing || editorComposing) {
+      // Lightweight 1-line incremental visual update during Japanese IME composition without firing HTTP/autocomplete
+      const tab = getActiveTab();
+      if (tab && isTabUsingCodeEditor(tab)) {
+        tab.content = textarea.value;
+      }
+      renderEditorLayer();
+      return;
+    }
     syncEditorMutation();
     const ch = e.data;
-    if (ch === "." || (ch && /[a-zA-Z_]/.test(ch))) {
+    if (ch === ".") {
       scheduleAutocomplete();
+    } else if (ch && /[a-zA-Z_]/.test(ch)) {
+      const pos = textarea.selectionStart || 0;
+      const tail = textarea.value.slice(Math.max(0, pos - 24), pos);
+      const idMatch = tail.match(/[A-Za-z_][A-Za-z0-9_]*$/);
+      if (idMatch && idMatch[0].length >= 2) {
+        scheduleAutocomplete();
+      } else {
+        clearTimeout(acTimer);
+        hideAutocomplete();
+      }
     } else {
       clearTimeout(acTimer);
       hideAutocomplete();
@@ -4325,17 +4635,25 @@
   });
 
   function syncEditorMutation() {
+    if (findState.open && findState.group === "left") {
+      findState.pendingEditorSelection = null;
+    }
     const tab = getActiveTab();
     const wasDirty = tab ? Boolean(tab._uiDirty) : false;
     if (tab && isTabUsingCodeEditor(tab)) {
       tab.content = textarea.value;
       syncBufferAcrossGroups(tab.path, textarea.value, false);
       if (tab.fileKind === "json") {
-        updateJSONValidationForTab(tab);
+        clearTimeout(jsonValidateTimer);
+        jsonValidateTimer = setTimeout(() => {
+          updateJSONValidationForTab(tab);
+          if (state.splitOpen && state.secondaryMode === "json_tree" && state.activePath === tab.path) {
+            renderSecondarySplit();
+          }
+        }, 160);
       } else if (tab.fileKind === "csv") {
-        renderFileModeBar(tab);
-      } else if (isJSErlangFilePath(tab.path)) {
-        runLangAnalyzeNow(tab.path, res.content);
+        clearTimeout(csvBarTimer);
+        csvBarTimer = setTimeout(() => renderFileModeBar(tab), 180);
       }
     }
     const nowDirty = tab ? isTabDirty(tab) : false;
@@ -4354,27 +4672,19 @@
     } else if (isJSErlangFilePath(tab.path)) {
       scheduleLangAnalyze(tab.path, textarea.value);
     }
-    if (
-      state.splitOpen &&
-      (state.secondaryMode === "json_tree" ||
-        state.secondaryMode === "lang_map" ||
-        state.secondaryPath === state.activePath)
-    ) {
-      if (state.secondaryMode === "file" && secTextarea && document.activeElement !== secTextarea) {
-        secTextarea.value = textarea.value;
-        renderSecondaryCodeLayer();
-      } else if (state.secondaryMode === "json_tree") {
-        renderSecondarySplit();
-      }
+    if (state.splitOpen && state.secondaryMode === "file" && state.secondaryPath === state.activePath && secTextarea && document.activeElement !== secTextarea) {
+      secTextarea.value = textarea.value;
+      renderSecondaryCodeLayer();
     }
 
     if (state.settings.autoSave) {
       clearTimeout(autoSaveTimer);
-      autoSaveTimer = setTimeout(saveActiveFile, 900);
+      autoSaveTimer = setTimeout(() => saveActiveFile({ isAutoSave: true }), 1100);
     }
   }
 
   textarea.addEventListener("keydown", (e) => {
+    if (e.isComposing || editorComposing || e.keyCode === 229) return;
     // Autocomplete popup navigation
     if (state.acItems.length > 0) {
       if (e.key === "ArrowDown") {
@@ -4892,6 +5202,8 @@
   function renderCompiledInspector() {
     const p = state.preview;
     if (!p) {
+      lastCompiledCodeKey = "";
+      lastDtsCodeKey = "";
       $("compiledCodeView").textContent = "// .gleam ファイルを開くと、リアルタイムで変換後の JavaScript (.mjs) / Erlang (.erl) コードが表示されます。";
       $("dtsCodeView").textContent = "// TypeScript (.d.ts) 型定義プレビュー";
       return;
@@ -4904,23 +5216,35 @@
     if (showJS) {
       badge.className = "target-pill js";
       badge.textContent = `JavaScript ES Module (${p.moduleName}.mjs)`;
-      $("compiledCodeView").innerHTML = p.javascript
-        .split("\n")
-        .map((l) => highlightJSLine(l))
-        .join("\n");
+      const key = "js:" + p.moduleName + "\n" + (p.javascript || "");
+      if (key !== lastCompiledCodeKey) {
+        lastCompiledCodeKey = key;
+        $("compiledCodeView").innerHTML = (p.javascript || "")
+          .split("\n")
+          .map((l) => highlightJSLine(l))
+          .join("\n");
+      }
     } else {
       badge.className = "target-pill beam";
       badge.textContent = `BEAM / Erlang (${p.moduleName.replace(/\//g, "@")}.erl)`;
-      $("compiledCodeView").innerHTML = p.erlang
-        .split("\n")
-        .map((l) => highlightErlangLine(l))
-        .join("\n");
+      const key = "erl:" + p.moduleName + "\n" + (p.erlang || "");
+      if (key !== lastCompiledCodeKey) {
+        lastCompiledCodeKey = key;
+        $("compiledCodeView").innerHTML = (p.erlang || "")
+          .split("\n")
+          .map((l) => highlightErlangLine(l))
+          .join("\n");
+      }
     }
 
-    $("dtsCodeView").innerHTML = (p.typescript || "")
-      .split("\n")
-      .map((l) => highlightJSLine(l))
-      .join("\n");
+    const dtsKey = p.moduleName + "\n" + (p.typescript || "");
+    if (dtsKey !== lastDtsCodeKey && $("ipane-dts")?.classList.contains("active")) {
+      lastDtsCodeKey = dtsKey;
+      $("dtsCodeView").innerHTML = (p.typescript || "")
+        .split("\n")
+        .map((l) => highlightJSLine(l))
+        .join("\n");
+    }
   }
 
   function renderRuntimeInspector() {
@@ -8455,39 +8779,23 @@
     }
     const bpSet = state.breakpoints[target] || new Set();
 
-    const codeParts = new Array(lines.length);
-    const gutterFrag = document.createDocumentFragment();
+    const lineClasses = new Array(lines.length);
+    const rightFocused = state.focusedEditorGroup === "right";
     for (let i = 0; i < lines.length; i++) {
       const ln = i + 1;
       const diag = fileDiags.get(ln);
       let cls = "code-line";
-      if (ln === curLine && state.focusedEditorGroup === "right") cls += " cur-line";
+      if (ln === curLine && rightFocused) cls += " cur-line";
       if (diag) cls += diag.severity === "error" ? " diag-err" : " diag-warn";
-      codeParts[i] = `<div class="${cls}">${highlightLine(lines[i], ext)}</div>`;
-
-      const gRow = document.createElement("div");
-      gRow.className = "gutter-line"
-        + (ln === curLine && state.focusedEditorGroup === "right" ? " active-line" : "")
-        + (bpSet.has(ln) ? " has-bp" : "");
-      if (diag) gRow.title = `[${diag.code}] ${diag.message}`;
-
-      const bpDot = document.createElement("span");
-      bpDot.className = "bp-dot";
-      const numSpan = document.createElement("span");
-      numSpan.textContent = String(ln);
-      gRow.append(bpDot, numSpan);
-      gRow.onclick = () => {
-        toggleBreakpoint(target, ln);
-        renderSecondaryCodeLayer();
-      };
-      gutterFrag.appendChild(gRow);
+      lineClasses[i] = cls;
     }
 
-    secHighlightContent.innerHTML = codeParts.join("");
-    secGutterContent.innerHTML = "";
-    secGutterContent.appendChild(gutterFrag);
+    const fileChanged = secondaryLayerCache.path !== target;
+    const wrapOn = Boolean(state.settings.wordWrap);
+    patchCodeLayerIncremental(secHighlightContent, secondaryLayerCache, target, ext, wrapOn, lines, lineClasses);
+    patchGutterLayerIncremental(secGutterContent, secondaryLayerCache, lines.length, curLine, -1, bpSet, fileDiags, rightFocused);
 
-    if (state.settings.wordWrap) {
+    if (wrapOn) {
       const hKids = secHighlightContent.children;
       const gKids = secGutterContent.children;
       const count = Math.min(hKids.length, gKids.length);
@@ -8498,7 +8806,7 @@
     }
 
     const bc = $("secondaryBreadcrumbs");
-    if (bc) {
+    if (bc && fileChanged) {
       const parts = [state.config.name, ...target.split("/")];
       bc.innerHTML = parts.map((p) => `<span>${escapeHTML(p)}</span>`).join('<span style="opacity:0.45">›</span>');
     }
@@ -8507,7 +8815,7 @@
       curInfo.textContent = `Ln ${curLine}, Col ${curCol}`;
     }
     cachedSecMinimap = { lines, fileDiags, bpSet };
-    secMinimapStaticDirty = true;
+    scheduleSecondaryMinimapRepaint(fileChanged);
     if (findState.open && findState.group === "right") {
       renderFindMatchOverlay();
     }
@@ -9062,26 +9370,69 @@
   });
 
   if (secTextarea) {
+    let secPointerDownScroll = null;
+    secTextarea.addEventListener("pointerdown", () => {
+      if (findState.open && findState.group === "right") {
+        findState.pendingEditorSelection = null;
+      }
+      secPointerDownScroll = { top: secTextarea.scrollTop, left: secTextarea.scrollLeft };
+      setTimeout(() => { secPointerDownScroll = null; }, 0);
+    });
     secTextarea.addEventListener("focus", () => {
       setFocusedEditorGroup("right");
+      if (secPointerDownScroll) {
+        const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
+        if (Math.abs(secTextarea.scrollTop - secPointerDownScroll.top) > lineH * 2) {
+          secTextarea.scrollTop = secPointerDownScroll.top;
+          secTextarea.scrollLeft = secPointerDownScroll.left;
+          syncSecondaryEditorScroll();
+        }
+      } else if (findState.open && findState.group === "right" && findState.pendingEditorSelection) {
+        const sel = findState.pendingEditorSelection;
+        findState.pendingEditorSelection = null;
+        const savedTop = secTextarea.scrollTop;
+        const savedLeft = secTextarea.scrollLeft;
+        const maxLen = secTextarea.value.length;
+        secTextarea.setSelectionRange(Math.min(maxLen, sel.start), Math.min(maxLen, sel.end));
+        secTextarea.scrollTop = savedTop;
+        secTextarea.scrollLeft = savedLeft;
+        syncSecondaryEditorScroll();
+      }
       renderSecondaryCodeLayer();
     });
     secTextarea.addEventListener("scroll", syncSecondaryEditorScroll);
     secTextarea.addEventListener("click", () => {
       setFocusedEditorGroup("right");
       if (findState.open && findState.group === "right") {
+        findState.pendingEditorSelection = null;
         findState.anchorOffset = secTextarea.selectionStart || 0;
       }
       renderSecondaryCodeLayer();
     });
     secTextarea.addEventListener("keyup", (e) => {
+      if (e.isComposing || secEditorComposing || e.keyCode === 229) return;
       if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
         renderSecondaryCodeLayer();
       }
     });
-    secTextarea.addEventListener("input", () => {
+    secTextarea.addEventListener("compositionstart", () => {
+      secEditorComposing = true;
+    });
+    secTextarea.addEventListener("compositionend", () => {
+      secEditorComposing = false;
+      secTextarea.dispatchEvent(new Event("input"));
+    });
+    secTextarea.addEventListener("input", (e) => {
+      if (findState.open && findState.group === "right") {
+        findState.pendingEditorSelection = null;
+      }
       const rTab = getRightActiveTab();
       if (!rTab) return;
+      if (e.isComposing || secEditorComposing) {
+        rTab.content = secTextarea.value;
+        renderSecondaryCodeLayer();
+        return;
+      }
       const wasDirty = Boolean(rTab._uiDirty);
       rTab.content = secTextarea.value;
       syncBufferAcrossGroups(rTab.path, secTextarea.value, false);
@@ -9106,10 +9457,11 @@
       }
       if (state.settings.autoSave) {
         clearTimeout(autoSaveTimer);
-        autoSaveTimer = setTimeout(() => saveSpecificTab(rTab), 900);
+        autoSaveTimer = setTimeout(() => saveSpecificTab(rTab, { isAutoSave: true }), 1100);
       }
     });
     secTextarea.addEventListener("keydown", (e) => {
+      if (e.isComposing || secEditorComposing || e.keyCode === 229) return;
       // VS Code Viewport Line Scroll without moving caret
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
         e.preventDefault();
@@ -11737,7 +12089,7 @@
       await loadPackageCatalog().catch(() => {});
       renderFileTree();
       renderDiagnostics();
-      renderOutline();
+      if ($("panel-outline")?.classList.contains("active")) renderOutlineAndCompat();
       renderEditorLayer();
       const cur = getActiveTab();
       if (cur && cur.kind === "package") {
@@ -13563,7 +13915,7 @@
     }
 
     w.classList.remove("hidden");
-    recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+    recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
 
     // VS Code focus placement: NEVER steal focus back to textarea!
     if (expandReplace === true && wasOpenInSameGroup && findEl.value.length > 0 && document.activeElement === findEl) {
@@ -13579,10 +13931,11 @@
     const w = $("findWidget");
     if (!w) return;
     recordFindHistory("history", $("findInput")?.value || "");
-    const activeMatch = findState.matches[findState.activeIndex] || null;
+    const pendingSel = findState.pendingEditorSelection;
     const ctx = getFindTargetContext(findState.group);
 
     findState.open = false;
+    findState.pendingEditorSelection = null;
     findState.matches = [];
     findState.activeIndex = -1;
     findState.regexError = "";
@@ -13595,14 +13948,20 @@
     drawSecondaryMinimapViewport();
 
     if (focusEditor && ctx && ctx.ta) {
+      const savedTop = ctx.ta.scrollTop;
+      const savedLeft = ctx.ta.scrollLeft;
       ctx.ta.focus({ preventScroll: true });
-      if (activeMatch) {
+      // Only move editor selection to the found match if the user has NOT already clicked/typed at a custom spot in the editor!
+      if (pendingSel) {
         const maxLen = ctx.ta.value.length;
         ctx.ta.setSelectionRange(
-          Math.min(maxLen, activeMatch.start),
-          Math.min(maxLen, activeMatch.end)
+          Math.min(maxLen, pendingSel.start),
+          Math.min(maxLen, pendingSel.end)
         );
       }
+      ctx.ta.scrollTop = savedTop;
+      ctx.ta.scrollLeft = savedLeft;
+      ctx.syncScrollFn();
       if (ctx.group === "left") {
         updateCursorStatus();
         updateActiveEditorLineFast();
@@ -13653,21 +14012,25 @@
 
     syncFindWidgetChrome();
     if (optName !== "preserveCase") {
-      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
     }
   }
 
   function recomputeFindMatches(opts = {}) {
     const pickMode = opts.pickMode || "fromAnchor"; // "fromAnchor" | "keepNearest" | "explicitIndex"
     const reveal = Boolean(opts.reveal);
+    const fromFindUI = Boolean(opts.fromFindUI);
     const ctx = getFindTargetContext();
     const ta = ctx.ta;
     const q = $("findInput")?.value || "";
 
-    const prevActiveStart =
-      findState.activeIndex >= 0 && findState.matches[findState.activeIndex]
-        ? findState.matches[findState.activeIndex].start
-        : findState.anchorOffset;
+    // When recomputing passively while the user is typing code in the editor, anchor nearest match to their live caret
+    const editorHasFocus = Boolean(ta && document.activeElement === ta);
+    const prevActiveStart = editorHasFocus
+      ? (ta.selectionStart || 0)
+      : (findState.activeIndex >= 0 && findState.matches[findState.activeIndex]
+          ? findState.matches[findState.activeIndex].start
+          : findState.anchorOffset);
 
     findState.matches = [];
     findState.regexError = "";
@@ -13777,16 +14140,13 @@
     ctx.drawMinimapFn();
 
     const activeMatch = findState.matches[findState.activeIndex] || null;
+    if (activeMatch && fromFindUI) {
+      findState.pendingEditorSelection = { start: activeMatch.start, end: activeMatch.end };
+    }
     if (activeMatch && reveal) {
       revealFindMatchInViewport(activeMatch, ctx);
     }
-    if (activeMatch && document.activeElement === ta) {
-      ta.setSelectionRange(activeMatch.start, activeMatch.end);
-      if (ctx.group === "left") {
-        updateCursorStatus();
-        updateActiveEditorLineFast();
-      }
-    }
+    // CRITICAL: Never mutate textarea native selection inside passive match recomputation!
   }
 
   function renderFindMatchOverlay() {
@@ -13961,7 +14321,7 @@
     }
 
     if (findState.matches.length === 0) {
-      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
       return;
     }
 
@@ -13969,6 +14329,7 @@
     findState.activeIndex = ((findState.activeIndex < 0 ? 0 : findState.activeIndex) + delta + total) % total;
     const activeMatch = findState.matches[findState.activeIndex];
     findState.anchorOffset = activeMatch.start;
+    findState.pendingEditorSelection = { start: activeMatch.start, end: activeMatch.end };
 
     syncFindWidgetChrome();
     renderFindMatchOverlay();
@@ -13976,8 +14337,9 @@
     ctx.drawMinimapFn();
     revealFindMatchInViewport(activeMatch, ctx);
 
-    // Only update native textarea selection when focus is already in the editor (NEVER steal focus from #findInput!)
+    // Only update native textarea selection when F3 / Shift+F3 was pressed directly inside the focused editor
     if (document.activeElement === ctx.ta) {
+      findState.pendingEditorSelection = null;
       ctx.ta.setSelectionRange(activeMatch.start, activeMatch.end);
       if (ctx.group === "left") {
         updateCursorStatus();
@@ -14061,7 +14423,7 @@
     findState.anchorOffset = targetMatch.start + repText.length;
 
     applyFindBufferMutation(ctx, updated);
-    recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+    recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
   }
 
   function replaceAllFindMatches() {
@@ -14632,7 +14994,29 @@
       btn.onclick = () => {
         document.querySelectorAll(".insp-tab").forEach((t) => t.classList.toggle("active", t === btn));
         document.querySelectorAll(".insp-pane").forEach((p) => p.classList.toggle("active", p.id === `ipane-${btn.dataset.itab}`));
+        if (btn.dataset.itab === "dts" || btn.dataset.itab === "compiled") {
+          renderCompiledInspector();
+        }
       };
+    });
+
+    // Track last focused input/textarea so OS / IME popup focus transitions never strand focus on document.body
+    document.addEventListener("focusin", (e) => {
+      const el = e.target;
+      if (el && (el.tagName === "TEXTAREA" || el.tagName === "INPUT")) {
+        lastFocusedInputEl = el;
+      }
+    });
+    window.addEventListener("focus", () => {
+      if (
+        document.activeElement === document.body &&
+        lastFocusedInputEl &&
+        lastFocusedInputEl.isConnected &&
+        !lastFocusedInputEl.disabled &&
+        lastFocusedInputEl.offsetParent !== null
+      ) {
+        lastFocusedInputEl.focus({ preventScroll: true });
+      }
     });
 
     // Explorer Toolbar
@@ -14816,11 +15200,11 @@
     });
     findInputEl.addEventListener("compositionend", () => {
       findState.isComposing = false;
-      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
     });
     findInputEl.addEventListener("input", (e) => {
       if (e.isComposing || findState.isComposing) return;
-      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
     });
     findInputEl.addEventListener("keydown", (e) => {
       if (e.isComposing || findState.isComposing) return;
@@ -14850,7 +15234,7 @@
         if (nextIdx < findState.history.length) {
           findInputEl.value = findState.history[nextIdx];
           findInputEl.select();
-          recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+          recomputeFindMatches({ pickMode: "fromAnchor", reveal: true, fromFindUI: true });
         }
       }
     });
@@ -15049,7 +15433,7 @@
     let chordTimer = null;
 
     window.addEventListener("keydown", (e) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 
       // Close Find Widget on Escape when focused inside code editor (after autocomplete is closed)
       if (

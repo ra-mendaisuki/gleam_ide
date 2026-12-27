@@ -51,6 +51,10 @@ var (
 	procGetWindowLongPtrW            = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowPos                 = user32.NewProc("SetWindowPos")
 	procSystemParametersInfoW        = user32.NewProc("SystemParametersInfoW")
+	procGetFocus                     = user32.NewProc("GetFocus")
+	procSetFocus                     = user32.NewProc("SetFocus")
+	procGetWindow                    = user32.NewProc("GetWindow")
+	procIsChild                      = user32.NewProc("IsChild")
 	procLoadCursorW                  = user32.NewProc("LoadCursorW")
 	procLoadImageW                   = user32.NewProc("LoadImageW")
 	procCreateIconFromResourceEx     = user32.NewProc("CreateIconFromResourceEx")
@@ -87,6 +91,7 @@ const (
 	swpFrameChanged    = 0x0020
 	swpNoOwnerZOrder   = 0x0200
 	swpNoZOrder        = 0x0004
+	gwChild            = 5
 
 	dwmwaUseImmersiveDarkMode = 20
 	dwmwaCaptionColor         = 35
@@ -182,6 +187,7 @@ var (
 	isFullscreen     bool
 	savedWindowRect  winRect
 	savedWindowStyle uintptr
+	lastWindowTitle  string
 )
 
 func enqueueUITask(fn func()) {
@@ -469,7 +475,8 @@ func attachDesktopHooks(ideServer *server.IDEServer) {
 		IsNativeDesktop: true,
 		SetWindowTitle: func(title string) {
 			enqueueUITask(func() {
-				if mainHWND != 0 {
+				if mainHWND != 0 && title != "" && title != lastWindowTitle {
+					lastWindowTitle = title
 					if ptr, err := syscall.UTF16PtrFromString(title); err == nil {
 						procSetWindowTextW.Call(mainHWND, uintptr(unsafe.Pointer(ptr)))
 					}
@@ -615,9 +622,18 @@ func runNativeDesktopApp(targetURL, initialTitle string) error {
 			}
 			return 0
 		case wmSetFocus:
-			if wvController != 0 {
-				vtbl := *(*[30]uintptr)(unsafe.Pointer(*(*uintptr)(unsafe.Pointer(wvController))))
-				syscall.SyscallN(vtbl[12], wvController, 0) // MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+			// Preserve WebView2's currently focused DOM element (<textarea>, <input>, IME composition)!
+			// Never call ICoreWebView2Controller::MoveFocus(PROGRAMMATIC) on WM_SETFOCUS, because MoveFocus
+			// resets Blink's document.activeElement whenever a Windows IME popup closes or the frame regains focus.
+			curFocus, _, _ := procGetFocus.Call()
+			if curFocus != 0 && curFocus != hwnd {
+				if isCh, _, _ := procIsChild.Call(hwnd, curFocus); isCh != 0 {
+					return 0
+				}
+			}
+			if childHWND, _, _ := procGetWindow.Call(hwnd, gwChild); childHWND != 0 {
+				procSetFocus.Call(childHWND)
+				return 0
 			}
 			return 0
 		case wmAppDispatch:

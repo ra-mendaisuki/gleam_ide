@@ -348,6 +348,7 @@ func (m *Manager) InvalidateGitStatusCache() {
 	if m == nil {
 		return
 	}
+	m.InvalidateSourceCache()
 	clean := filepath.Clean(m.RootDir)
 	gitStatusFlightMu.Lock()
 	delete(gitStatusSnapshots, clean)

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // FileNode represents a file or directory in the IDE Project Explorer.
@@ -47,8 +48,16 @@ type Manager struct {
 
 	pkgCacheMu  sync.Mutex
 	pkgStampKey string
+	pkgStatAt   time.Time
 	pkgSources  map[string]string
 	pkgVirtual  map[string]string // virtual rel ("build/packages/...") -> abs path in ExternalCacheDir
+
+	srcCacheMu   sync.Mutex
+	srcCacheAt   time.Time
+	projGleam    map[string]string
+	projAllFiles map[string]bool
+	cachedToml   string
+	hasTomlCache bool
 }
 
 func defaultGlobalHexCacheDir() string {
@@ -75,13 +84,49 @@ func NewManager(rootDir string) (*Manager, error) {
 	}, nil
 }
 
+// InvalidateSourceCache clears the in-memory workspace source & file-set snapshot after any disk or Git mutation.
+func (m *Manager) InvalidateSourceCache() {
+	if m == nil {
+		return
+	}
+	m.srcCacheMu.Lock()
+	m.projGleam = nil
+	m.projAllFiles = nil
+	m.hasTomlCache = false
+	m.srcCacheAt = time.Time{}
+	m.srcCacheMu.Unlock()
+}
+
+// ReadGleamTomlCached returns gleam.toml from memory during rapid typing without hitting disk on every keystroke.
+func (m *Manager) ReadGleamTomlCached() (string, error) {
+	m.srcCacheMu.Lock()
+	if m.hasTomlCache && time.Since(m.srcCacheAt) < 4*time.Second {
+		val := m.cachedToml
+		m.srcCacheMu.Unlock()
+		return val, nil
+	}
+	m.srcCacheMu.Unlock()
+
+	raw, err := m.ReadFile("gleam.toml")
+	if err != nil {
+		return "", err
+	}
+	m.srcCacheMu.Lock()
+	m.cachedToml = raw
+	m.hasTomlCache = true
+	m.srcCacheMu.Unlock()
+	return raw, nil
+}
+
 // InvalidatePackageCache forces the next workspace analysis to reload build/packages & global Hex cache sources.
 func (m *Manager) InvalidatePackageCache() {
 	m.pkgCacheMu.Lock()
 	m.pkgStampKey = ""
+	m.pkgStatAt = time.Time{}
 	m.pkgSources = nil
 	m.pkgVirtual = nil
 	m.pkgCacheMu.Unlock()
+	m.InvalidateSourceCache()
 }
 
 // ResolveVirtualPackageFile maps a virtual "build/packages/<pkg>/..." path to a cached file in ExternalCacheDir if present.
@@ -176,6 +221,14 @@ func (m *Manager) buildNode(absPath, relPath string, includeBuild bool, gitStatu
 // loadCachedPackageSources returns build/packages/*/src/**/*.gleam (plus global Hex cache fallback for gleam.toml deps)
 // cached by packages.toml, gleam.toml, & directory mtime.
 func (m *Manager) loadCachedPackageSources() map[string]string {
+	m.pkgCacheMu.Lock()
+	if m.pkgSources != nil && time.Since(m.pkgStatAt) < 3*time.Second {
+		cached := m.pkgSources
+		m.pkgCacheMu.Unlock()
+		return cached
+	}
+	m.pkgCacheMu.Unlock()
+
 	pkgDir := filepath.Join(m.RootDir, "build", "packages")
 	var stampParts []string
 	if dirInfo, err := os.Stat(pkgDir); err == nil && dirInfo.IsDir() {
@@ -198,6 +251,7 @@ func (m *Manager) loadCachedPackageSources() map[string]string {
 
 	m.pkgCacheMu.Lock()
 	if m.pkgSources != nil && m.pkgStampKey == stamp && stamp != "" {
+		m.pkgStatAt = time.Now()
 		cached := m.pkgSources
 		m.pkgCacheMu.Unlock()
 		return cached
@@ -263,6 +317,7 @@ func (m *Manager) loadCachedPackageSources() map[string]string {
 
 	m.pkgCacheMu.Lock()
 	m.pkgStampKey = stamp
+	m.pkgStatAt = time.Now()
 	m.pkgSources = loaded
 	m.pkgVirtual = virtualPaths
 	m.pkgCacheMu.Unlock()
@@ -343,38 +398,63 @@ func pickLatestCachedPkgDir(cacheDir, pkgName string) string {
 }
 
 // LoadGleamSources reads all .gleam files under src/ and test/ (plus cached installed packages under build/packages/*/src/)
-// and tracks all workspace files.
+// and tracks all workspace files, using an in-memory snapshot during live typing to eliminate NTFS directory walks.
 func (m *Manager) LoadGleamSources(unsavedBuffers map[string]string) (map[string]string, map[string]bool) {
-	gleamFiles := map[string]string{}
-	allFiles := map[string]bool{}
+	pkgFiles := m.loadCachedPackageSources()
 
-	for k, v := range m.loadCachedPackageSources() {
-		gleamFiles[k] = v
+	m.srcCacheMu.Lock()
+	cachedGleam := m.projGleam
+	cachedAll := m.projAllFiles
+	fresh := cachedGleam != nil && cachedAll != nil && time.Since(m.srcCacheAt) < 4*time.Second
+	m.srcCacheMu.Unlock()
+
+	if !fresh {
+		diskGleam := map[string]string{}
+		diskAll := map[string]bool{}
+		_ = filepath.Walk(m.RootDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			rel, rErr := filepath.Rel(m.RootDir, path)
+			if rErr != nil || rel == "." {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if info.IsDir() {
+				if relSlash == ".git" || relSlash == "node_modules" || relSlash == "build" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			diskAll[relSlash] = true
+			if strings.HasSuffix(relSlash, ".gleam") && (strings.HasPrefix(relSlash, "src/") || strings.HasPrefix(relSlash, "test/")) {
+				if data, err := os.ReadFile(path); err == nil {
+					diskGleam[relSlash] = string(data)
+				}
+			}
+			return nil
+		})
+		m.srcCacheMu.Lock()
+		m.projGleam = diskGleam
+		m.projAllFiles = diskAll
+		m.srcCacheAt = time.Now()
+		cachedGleam = diskGleam
+		cachedAll = diskAll
+		m.srcCacheMu.Unlock()
 	}
 
-	_ = filepath.Walk(m.RootDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, rErr := filepath.Rel(m.RootDir, path)
-		if rErr != nil || rel == "." {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		if info.IsDir() {
-			if relSlash == ".git" || relSlash == "node_modules" || relSlash == "build" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		allFiles[relSlash] = true
-		if strings.HasSuffix(relSlash, ".gleam") && (strings.HasPrefix(relSlash, "src/") || strings.HasPrefix(relSlash, "test/")) {
-			if data, err := os.ReadFile(path); err == nil {
-				gleamFiles[relSlash] = string(data)
-			}
-		}
-		return nil
-	})
+	gleamFiles := make(map[string]string, len(pkgFiles)+len(cachedGleam)+len(unsavedBuffers))
+	allFiles := make(map[string]bool, len(cachedAll)+len(unsavedBuffers))
+
+	for k, v := range pkgFiles {
+		gleamFiles[k] = v
+	}
+	for k, v := range cachedGleam {
+		gleamFiles[k] = v
+	}
+	for k := range cachedAll {
+		allFiles[k] = true
+	}
 
 	for rel, content := range unsavedBuffers {
 		norm := filepath.ToSlash(rel)
@@ -412,7 +492,9 @@ func (m *Manager) WriteFile(rel, content string) error {
 	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(full, []byte(content), 0644)
+	err = os.WriteFile(full, []byte(content), 0644)
+	m.InvalidateSourceCache()
+	return err
 }
 
 func (m *Manager) CreateFolder(rel string) error {
@@ -420,7 +502,9 @@ func (m *Manager) CreateFolder(rel string) error {
 	if err != nil {
 		return err
 	}
-	return os.MkdirAll(full, 0755)
+	err = os.MkdirAll(full, 0755)
+	m.InvalidateSourceCache()
+	return err
 }
 
 func (m *Manager) Rename(oldRel, newRel string) error {
@@ -435,7 +519,9 @@ func (m *Manager) Rename(oldRel, newRel string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	err = os.Rename(src, dst)
+	m.InvalidateSourceCache()
+	return err
 }
 
 func (m *Manager) Delete(rel string) error {
@@ -446,7 +532,9 @@ func (m *Manager) Delete(rel string) error {
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(full)
+	err = os.RemoveAll(full)
+	m.InvalidateSourceCache()
+	return err
 }
 
 // Search scans workspace text files for SearchOptions.Query.
@@ -570,6 +658,9 @@ func (m *Manager) ReplaceAll(opts SearchOptions) (int, int, error) {
 		}
 		return nil
 	})
+	if filesChanged > 0 {
+		m.InvalidateSourceCache()
+	}
 	return filesChanged, replacements, nil
 }
 

@@ -430,6 +430,11 @@ button, select, input, textarea {
   color: inherit;
 }
 
+input, textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 .hidden {
   display: none !important;
 }
@@ -2048,6 +2053,11 @@ html[data-theme="github-light"] .find-icon-btn.active {
 }
 
 mark.find-mark {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
   background: rgba(234, 92, 0, 0.34);
   color: transparent;
   border-radius: 2px;

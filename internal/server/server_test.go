@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func doJSONReq(t *testing.T, srv http.Handler, method, path string, body any) map[string]any {
@@ -1659,5 +1660,126 @@ func TestVSCodeFindAndReplaceWidgetEmbeddedUI(t *testing.T) {
 	}
 	if strings.Contains(js, "function findInEditor(") {
 		t.Fatalf("legacy focus-stealing findInEditor must not remain in app.js")
+	}
+
+	// Regression guard: recomputeFindMatches runs on every editor keystroke while Find is open
+	// and MUST NEVER call setSelectionRange (which would hijack the user's typing caret onto a search match!).
+	recomputeIdx := strings.Index(js, "function recomputeFindMatches(")
+	overlayIdx := strings.Index(js, "function renderFindMatchOverlay(")
+	if recomputeIdx < 0 || overlayIdx <= recomputeIdx {
+		t.Fatalf("failed locating recomputeFindMatches body in app.js")
+	}
+	recomputeBody := js[recomputeIdx:overlayIdx]
+	if strings.Contains(recomputeBody, ".setSelectionRange(") {
+		t.Fatalf("recomputeFindMatches must NEVER call setSelectionRange (causes typing after Find to jump to search matches)")
+	}
+	if !strings.Contains(js, "pendingEditorSelection") {
+		t.Fatalf("expected VS Code pendingEditorSelection handoff in app.js")
+	}
+}
+
+func TestEditorFocusRetentionAndZeroIOLiveTypingSpeed(t *testing.T) {
+	ide, err := NewIDEServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify Win32 WM_SETFOCUS handler preserves WebView2 DOM focus instead of calling MoveFocus(0)
+	desktopSrcBytes, err := os.ReadFile(filepath.Join("..", "..", "cmd", "gleam-ide", "desktop_windows.go"))
+	if err != nil {
+		t.Fatalf("failed reading desktop_windows.go: %v", err)
+	}
+	desktopSrc := string(desktopSrcBytes)
+	if strings.Contains(desktopSrc, "MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)") {
+		t.Fatalf("desktop_windows.go must not call MoveFocus(PROGRAMMATIC) on WM_SETFOCUS (resets active DOM element on IME/focus transitions)")
+	}
+	for _, must := range []string{"procGetFocus", "procIsChild", "procSetFocus", "procGetWindow"} {
+		if !strings.Contains(desktopSrc, must) {
+			t.Fatalf("expected desktop_windows.go to use %s to preserve WebView2 focus", must)
+		}
+	}
+
+	// 2. Verify frontend O(1) incremental DOM patcher, IME guards, and runtime error removal
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	ide.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js failed: %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+	for _, tok := range []string{
+		"function patchCodeLayerIncremental(",
+		"function patchGutterLayerIncremental(",
+		"editorComposing",
+		"secEditorComposing",
+		"e.keyCode === 229",
+		"fastLive: Boolean(fastLive)",
+	} {
+		if !strings.Contains(appJS, tok) {
+			t.Fatalf("expected app.js to contain %s", tok)
+		}
+	}
+	if strings.Contains(appJS, "renderOutline();") {
+		t.Fatalf("undefined renderOutline() call must not remain in app.js")
+	}
+
+	// 3. Benchmark 30 rapid Gleam live-typing analyses + 30 rapid JS/Erlang fastLive analyses
+	// Warm initial cache once (simulating initial file open)
+	_ = doJSONReq(t, ide, http.MethodPost, "/api/intel/analyze", map[string]any{
+		"activeFile":     "src/gleam_showcase.gleam",
+		"target":         "erlang",
+		"includePreview": false,
+	})
+
+	start := time.Now()
+	for i := 0; i < 30; i++ {
+		src := fmt.Sprintf("import gleam/io\n\npub fn main() {\n  let x = %d\n  io.println(\"step\")\n}\n", i)
+		res := doJSONReq(t, ide, http.MethodPost, "/api/intel/analyze", map[string]any{
+			"activeFile":     "src/gleam_showcase.gleam",
+			"target":         "erlang",
+			"includePreview": false,
+			"unsaved": map[string]string{
+				"src/gleam_showcase.gleam": src,
+			},
+		})
+		if res["target"] != "erlang" {
+			t.Fatalf("unexpected analyze target: %+v", res["target"])
+		}
+	}
+	for i := 0; i < 30; i++ {
+		jsSrc := fmt.Sprintf("export function target_name() {\n  const step = %d;\n  return \"js-\" + step;\n}\nexport function runtime_info() {\n  return \"Node\";\n}\n", i)
+		res := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+			"path":     "src/platform_ffi.mjs",
+			"content":  jsSrc,
+			"fastLive": true,
+		})
+		if res["validSyntax"] != true {
+			t.Fatalf("expected fastLive JS analyze validSyntax=true, got %+v", res)
+		}
+	}
+	elapsed := time.Since(start)
+	t.Logf("60 rapid live-typing analyses (30 Gleam + 30 JS fastLive) completed in %v (avg %v/keystroke)", elapsed, elapsed/60)
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("expected 60 live-typing analyses to complete in < 1.2s without disk walks or child spawns, took %v", elapsed)
+	}
+
+	// 4. Verify writing a new file on disk immediately invalidates the in-memory source cache
+	doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/newly_added.gleam",
+		"content": "pub fn fresh_helper() -> Int {\n  777\n}\n",
+	})
+	afterWrite := doJSONReq(t, ide, http.MethodPost, "/api/intel/analyze", map[string]any{
+		"activeFile":     "src/caller_mod.gleam",
+		"target":         "erlang",
+		"includePreview": false,
+		"unsaved": map[string]string{
+			"src/caller_mod.gleam": "import newly_added\n\npub fn check() -> Int {\n  newly_added.fresh_helper()\n}\n",
+		},
+	})
+	for _, rawD := range afterWrite["diagnostics"].([]any) {
+		dm := rawD.(map[string]any)
+		if dm["file"] == "src/caller_mod.gleam" && dm["severity"] == "error" {
+			t.Fatalf("expected newly_added module to be immediately visible after /api/files/write cache invalidation, got error: %+v", dm)
+		}
 	}
 }
