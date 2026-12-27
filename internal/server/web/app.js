@@ -138,15 +138,39 @@
   const $ = (id) => document.getElementById(id);
   const textarea = $("primaryTextarea");
   const highlightPre = $("primaryHighlight");
+  const findOverlay = $("primaryFindOverlay");
   const highlightContent = $("primaryHighlightContent");
   const gutterEl = $("primaryGutter");
   const gutterContent = $("primaryGutterContent");
   const minimap = $("minimapCanvas");
   const secTextarea = $("secondaryTextarea");
+  const secFindOverlay = $("secondaryFindOverlay");
   const secHighlightContent = $("secondaryHighlightContent");
   const secGutterEl = $("secondaryGutter");
   const secGutterContent = $("secondaryGutterContent");
   const secMinimap = $("secondaryMinimapCanvas");
+
+  const findState = {
+    open: false,
+    replaceOpen: false,
+    group: "left", // "left" | "right"
+    matchCase: false,
+    wholeWord: false,
+    useRegex: false,
+    inSelection: false,
+    preserveCase: false,
+    selectionRange: null, // { startOffset, endOffset, startLine, endLine }
+    anchorOffset: 0,
+    matches: [], // Array<{ start, end, line, col, text, captures }>
+    activeIndex: -1,
+    regexError: "",
+    history: [],
+    historyIdx: -1,
+    replaceHistory: [],
+    replaceHistoryIdx: -1,
+    inputWidthPx: Math.max(150, Math.min(540, parseInt(localStorage.getItem("gleam_ide_find_w") || "232", 10) || 232)),
+    isComposing: false,
+  };
 
   let analyzeTimer = null;
   let analyzeAbort = null;
@@ -1144,7 +1168,7 @@
       $("gitCenterView").classList.add("hidden");
       $("fileModeBar").classList.add("hidden");
       $("packageDetailView").classList.remove("hidden");
-      $("findWidget").classList.add("hidden");
+      if (findState.open && findState.group === "left") closeFindWidget({ focusEditor: false });
       $("quickFixBar").classList.add("hidden");
       return;
     }
@@ -1159,6 +1183,11 @@
     const specialView = $("specialFileView");
     const gitView = $("gitCenterView");
     const modeBar = $("fileModeBar");
+    const hideLeftFindIfOpen = () => {
+      if (findState.open && findState.group === "left") {
+        closeFindWidget({ focusEditor: false });
+      }
+    };
 
     if (!tab) {
       pkgView.classList.add("hidden");
@@ -1175,7 +1204,7 @@
       gitView.classList.add("hidden");
       modeBar.classList.add("hidden");
       pkgView.classList.remove("hidden");
-      $("findWidget").classList.add("hidden");
+      hideLeftFindIfOpen();
       $("quickFixBar").classList.add("hidden");
       return;
     }
@@ -1185,7 +1214,7 @@
       pkgView.classList.add("hidden");
       specialView.classList.add("hidden");
       modeBar.classList.add("hidden");
-      $("findWidget").classList.add("hidden");
+      hideLeftFindIfOpen();
       $("quickFixBar").classList.add("hidden");
       gitView.classList.remove("hidden");
       renderGitCenterView();
@@ -1200,7 +1229,7 @@
     if (tab.forceHex || fk === "binary") {
       primaryPane.classList.add("hidden");
       modeBar.classList.add("hidden");
-      $("findWidget").classList.add("hidden");
+      hideLeftFindIfOpen();
       $("quickFixBar").classList.add("hidden");
       specialView.classList.remove("hidden");
       renderBinaryHexSurface(tab);
@@ -1211,7 +1240,7 @@
     if (fk === "pdf") {
       primaryPane.classList.add("hidden");
       modeBar.classList.add("hidden");
-      $("findWidget").classList.add("hidden");
+      hideLeftFindIfOpen();
       $("quickFixBar").classList.add("hidden");
       specialView.classList.remove("hidden");
       renderPdfSurface(tab);
@@ -1222,7 +1251,7 @@
     if (fk === "image") {
       primaryPane.classList.add("hidden");
       modeBar.classList.add("hidden");
-      $("findWidget").classList.add("hidden");
+      hideLeftFindIfOpen();
       $("quickFixBar").classList.add("hidden");
       specialView.classList.remove("hidden");
       renderImageSurface(tab);
@@ -1234,7 +1263,7 @@
       renderFileModeBar(tab);
       if (tab.csvMode !== "raw") {
         primaryPane.classList.add("hidden");
-        $("findWidget").classList.add("hidden");
+        hideLeftFindIfOpen();
         $("quickFixBar").classList.add("hidden");
         specialView.classList.remove("hidden");
         renderCsvTableSurface(tab);
@@ -1373,6 +1402,12 @@
       triggerLiveAnalyze();
     } else if (isJSErlangFilePath(tab.path)) {
       runLangAnalyzeNow(tab.path, tab.content);
+    }
+    if (findState.open && findState.group === "left" && usesCodeEditor) {
+      findState.inSelection = false;
+      findState.selectionRange = null;
+      findState.anchorOffset = 0;
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: false });
     }
     if (state.splitOpen) renderSecondarySplit();
   }
@@ -3066,7 +3101,9 @@
     }
     const st = textarea.scrollTop;
     const sl = textarea.scrollLeft;
-    highlightContent.style.transform = `translate3d(${-sl}px, ${-st}px, 0)`;
+    const tx = `translate3d(${-sl}px, ${-st}px, 0)`;
+    highlightContent.style.transform = tx;
+    if (findOverlay) findOverlay.style.transform = tx;
     gutterContent.style.transform = `translate3d(0, ${-st}px, 0)`;
     const cur = getActiveTab();
     if (cur) {
@@ -3125,6 +3162,9 @@
     renderTabs();
     updateCursorStatus();
     renderEditorLayer();
+    if (findState.open && (findState.group === "left" || state.secondaryPath === state.activePath)) {
+      recomputeFindMatches({ pickMode: "keepNearest", reveal: false });
+    }
 
     const maxTop = Math.max(0, textarea.scrollHeight - textarea.clientHeight);
     textarea.scrollTop = Math.min(prevScrollTop, maxTop);
@@ -3213,6 +3253,9 @@
     lastRenderedPath = state.activePath;
     cachedMinimap = { lines, fileDiags, bpSet };
     minimapStaticDirty = true;
+    if (findState.open && findState.group === "left") {
+      renderFindMatchOverlay();
+    }
     syncEditorScroll();
     renderBreadcrumbsAndQuickFix(curLine, fileDiags.get(curLine));
   }
@@ -3423,6 +3466,24 @@
     const ctx = canvasEl.getContext("2d");
     ctx.clearRect(0, 0, m.w, m.h);
     ctx.drawImage(offCanvas, 0, m.minimapScrollY, m.w, m.h, 0, 0, m.w, m.h);
+
+    // Draw VS Code orange/gold Find Match overview ticks on Minimap when Find is open on this pane
+    const isTargetFindPane = findState.open && findState.matches.length > 0 &&
+      ((taEl === textarea && findState.group === "left") || (taEl === secTextarea && findState.group === "right"));
+    if (isTargetFindPane) {
+      const activeMatch = findState.matches[findState.activeIndex] || null;
+      let lastDrawnLine = -1;
+      for (let i = 0; i < findState.matches.length; i++) {
+        const fm = findState.matches[i];
+        const isCur = activeMatch === fm;
+        if (!isCur && fm.line === lastDrawnLine) continue;
+        lastDrawnLine = fm.line;
+        const y = (fm.line - 1) * m.rowH + 4 - m.minimapScrollY;
+        if (y < -4 || y > m.h + 4) continue;
+        ctx.fillStyle = isCur ? "#f2c94c" : "rgba(234, 134, 22, 0.85)";
+        ctx.fillRect(Math.max(8, Math.floor(m.w * 0.48)), y, Math.max(8, Math.floor(m.w * 0.38)), Math.max(2, m.rowH));
+      }
+    }
 
     // Draw authentic VS Code shaded viewport slider thumb
     if (uiState.dragging) {
@@ -4235,6 +4296,9 @@
       goToDefinition();
       return;
     }
+    if (findState.open && findState.group === "left") {
+      findState.anchorOffset = textarea.selectionStart || 0;
+    }
     hideAutocomplete();
     updateCursorStatus();
     updateActiveEditorLineFast();
@@ -4282,6 +4346,9 @@
     }
     updateCursorStatus();
     renderEditorLayer();
+    if (findState.open && (findState.group === "left" || state.secondaryPath === state.activePath)) {
+      recomputeFindMatches({ pickMode: "keepNearest", reveal: false });
+    }
     if (!tab || tab.path.endsWith(".gleam") || tab.path === "gleam.toml") {
       triggerLiveAnalyze();
     } else if (isJSErlangFilePath(tab.path)) {
@@ -4483,6 +4550,9 @@
     textarea.scrollTop = Math.max(0, (targetLine - 5) * lineH);
     updateCursorStatus();
     renderEditorLayer();
+    if (findState.open && (findState.group === "left" || state.secondaryPath === state.activePath)) {
+      recomputeFindMatches({ pickMode: "keepNearest", reveal: false });
+    }
   }
 
   function updateCursorStatus() {
@@ -8321,7 +8391,9 @@
     if (secTextarea.scrollTop > maxTop) secTextarea.scrollTop = maxTop;
     const st = secTextarea.scrollTop;
     const sl = secTextarea.scrollLeft;
-    secHighlightContent.style.transform = `translate3d(${-sl}px, ${-st}px, 0)`;
+    const tx = `translate3d(${-sl}px, ${-st}px, 0)`;
+    secHighlightContent.style.transform = tx;
+    if (secFindOverlay) secFindOverlay.style.transform = tx;
     secGutterContent.style.transform = `translate3d(0, ${-st}px, 0)`;
     const rTab = getRightActiveTab();
     if (rTab) {
@@ -8436,6 +8508,9 @@
     }
     cachedSecMinimap = { lines, fileDiags, bpSet };
     secMinimapStaticDirty = true;
+    if (findState.open && findState.group === "right") {
+      renderFindMatchOverlay();
+    }
     syncSecondaryEditorScroll();
   }
 
@@ -8856,6 +8931,11 @@
     renderTabs();
 
     if (!state.splitOpen) {
+      if (findState.open && findState.group === "right") {
+        findState.group = "left";
+        dockFindWidgetToGroup("left");
+        recomputeFindMatches({ pickMode: "fromAnchor", reveal: false });
+      }
       if (leftGroup) leftGroup.style.flex = "1";
       pane.style.flex = "1";
       return;
@@ -8989,6 +9069,9 @@
     secTextarea.addEventListener("scroll", syncSecondaryEditorScroll);
     secTextarea.addEventListener("click", () => {
       setFocusedEditorGroup("right");
+      if (findState.open && findState.group === "right") {
+        findState.anchorOffset = secTextarea.selectionStart || 0;
+      }
       renderSecondaryCodeLayer();
     });
     secTextarea.addEventListener("keyup", (e) => {
@@ -9013,6 +9096,9 @@
         renderSecondaryTabs();
       }
       renderSecondaryCodeLayer();
+      if (findState.open && (findState.group === "right" || state.activePath === rTab.path)) {
+        recomputeFindMatches({ pickMode: "keepNearest", reveal: false });
+      }
       if (rTab.path.endsWith(".gleam") || rTab.path === "gleam.toml") {
         triggerLiveAnalyze();
       } else if (isJSErlangFilePath(rTab.path)) {
@@ -12586,6 +12672,8 @@
     { id: "edit.copy", label: "Edit: コピー", kb: "Ctrl+C", run: () => editorCopy() },
     { id: "edit.paste", label: "Edit: 貼り付け", kb: "Ctrl+V", run: () => editorPaste() },
     { id: "edit.find", label: "Edit: ファイル内を検索", kb: "Ctrl+F", run: () => toggleFindWidget(true, false) },
+    { id: "edit.findNext", label: "Edit: 次の一致項目を検索", kb: "F3", run: () => stepFindMatch(1) },
+    { id: "edit.findPrev", label: "Edit: 前の一致項目を検索", kb: "Shift+F3", run: () => stepFindMatch(-1) },
     { id: "edit.replace", label: "Edit: ファイル内を置換", kb: "Ctrl+H", run: () => toggleFindWidget(true, true) },
     { id: "sidebar.search", label: "Search: フォルダー内を検索", kb: "Ctrl+Shift+F", run: () => { activateSidebar("search"); $("wsSearchInput").focus(); } },
     { id: "sidebar.replace", label: "Search: フォルダー内を一括置換", kb: "Ctrl+Shift+H", run: () => { activateSidebar("search"); $("wsReplaceInput").focus(); } },
@@ -12826,6 +12914,8 @@
           { sep: true },
           { label: "検索", kb: "Ctrl+F", disabled: () => !hasTab(), run: () => toggleFindWidget(true, false) },
           { label: "置換", kb: "Ctrl+H", disabled: () => !hasEditor(), run: () => toggleFindWidget(true, true) },
+          { label: "次を検索", kb: "F3", disabled: () => !hasEditor(), run: () => stepFindMatch(1) },
+          { label: "前を検索", kb: "Shift+F3", disabled: () => !hasEditor(), run: () => stepFindMatch(-1) },
           { sep: true },
           { label: "フォルダー内を検索", kb: "Ctrl+Shift+F", run: () => { activateSidebar("search"); $("wsSearchInput").focus(); } },
           { label: "フォルダー内を置換", kb: "Ctrl+Shift+H", run: () => { activateSidebar("search"); $("wsReplaceInput").focus(); } },
@@ -13238,9 +13328,171 @@
     });
   }
 
-  // ==================== IN-FILE FIND & WORKSPACE SEARCH ====================
-  function toggleFindWidget(show, focusReplace = false) {
-    if (show) {
+  // ==================== AUTHENTIC VS CODE IN-FILE FIND & REPLACE ENGINE ====================
+  const MAX_FIND_MATCHES = 10000;
+
+  function escapeRegExpLiteral(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function isFindWordChar(ch) {
+    if (!ch) return false;
+    return /[A-Za-z0-9_$@]/.test(ch) || ch.charCodeAt(0) > 127;
+  }
+
+  function recordFindHistory(listName, val) {
+    const clean = (val || "").trim();
+    if (!clean) return;
+    const arr = findState[listName];
+    const existing = arr.indexOf(val);
+    if (existing >= 0) arr.splice(existing, 1);
+    arr.push(val);
+    if (arr.length > 30) arr.shift();
+    findState[listName === "history" ? "historyIdx" : "replaceHistoryIdx"] = arr.length;
+  }
+
+  function getFindTargetContext(groupOverride = "") {
+    const wantRight =
+      (groupOverride || findState.group) === "right" &&
+      state.splitOpen &&
+      state.secondaryMode === "file" &&
+      secTextarea &&
+      !$("secondaryCodePane")?.classList.contains("hidden");
+
+    if (wantRight) {
+      return {
+        group: "right",
+        ta: secTextarea,
+        overlayEl: secFindOverlay,
+        highlightEl: secHighlightContent,
+        stageEl: $("secondaryStage"),
+        syncScrollFn: syncSecondaryEditorScroll,
+        drawMinimapFn: drawSecondaryMinimapViewport,
+        path: state.secondaryPath,
+      };
+    }
+    return {
+      group: "left",
+      ta: textarea,
+      overlayEl: findOverlay,
+      highlightEl: highlightContent,
+      stageEl: $("primaryStage"),
+      syncScrollFn: syncEditorScroll,
+      drawMinimapFn: drawMinimapViewport,
+      path: state.activePath,
+    };
+  }
+
+  function dockFindWidgetToGroup(group) {
+    const w = $("findWidget");
+    if (!w) return;
+    const ctx = getFindTargetContext(group);
+    if (ctx.stageEl && w.parentElement !== ctx.stageEl) {
+      ctx.stageEl.appendChild(w);
+    }
+    w.style.setProperty("--find-input-width", `${findState.inputWidthPx}px`);
+  }
+
+  function clearFindMatchOverlays() {
+    if (findOverlay) findOverlay.innerHTML = "";
+    if (secFindOverlay) secFindOverlay.innerHTML = "";
+  }
+
+  function computeSelectionRangeFromOffsets(src, startOffset, endOffset) {
+    const s = Math.max(0, Math.min(startOffset, endOffset));
+    const e = Math.max(s, Math.max(startOffset, endOffset));
+    const startLine = src.slice(0, s).split("\n").length;
+    let adjEnd = e;
+    if (adjEnd > s && src[adjEnd - 1] === "\n") adjEnd--;
+    const endLine = src.slice(0, adjEnd).split("\n").length;
+
+    // Expand to full start-of-line .. end-of-line boundaries just like VS Code "Find in Selection"
+    const lines = src.split("\n");
+    let lineStartOff = 0;
+    for (let i = 0; i < startLine - 1 && i < lines.length; i++) {
+      lineStartOff += lines[i].length + 1;
+    }
+    let lineEndOff = lineStartOff;
+    for (let i = startLine - 1; i <= endLine - 1 && i < lines.length; i++) {
+      lineEndOff += lines[i].length + (i < endLine - 1 ? 1 : 0);
+    }
+    return {
+      startOffset: lineStartOff,
+      endOffset: lineEndOff,
+      startLine,
+      endLine,
+    };
+  }
+
+  function syncFindWidgetChrome() {
+    const expBtn = $("btnToggleFindReplace");
+    const repRow = $("findReplaceRow");
+    if (expBtn) {
+      expBtn.textContent = findState.replaceOpen ? "▾" : "▸";
+      expBtn.setAttribute("aria-expanded", String(findState.replaceOpen));
+    }
+    if (repRow) {
+      repRow.classList.toggle("hidden", !findState.replaceOpen);
+    }
+
+    $("btnFindMatchCase")?.classList.toggle("active", findState.matchCase);
+    $("btnFindWholeWord")?.classList.toggle("active", findState.wholeWord);
+    $("btnFindRegex")?.classList.toggle("active", findState.useRegex);
+    $("btnFindInSelection")?.classList.toggle("active", findState.inSelection);
+    $("btnReplacePreserveCase")?.classList.toggle("active", findState.preserveCase);
+
+    const errBanner = $("findRegexError");
+    const findShell = $("findInputShell");
+    if (findState.regexError) {
+      findShell?.classList.add("has-error");
+      if (errBanner) {
+        errBanner.textContent = `正規表現エラー: ${findState.regexError}`;
+        errBanner.classList.remove("hidden");
+      }
+    } else {
+      findShell?.classList.remove("has-error");
+      errBanner?.classList.add("hidden");
+    }
+
+    const countEl = $("findCount");
+    const q = $("findInput")?.value || "";
+    const total = findState.matches.length;
+    const hasMatches = total > 0;
+    if (countEl) {
+      if (!q || findState.regexError) {
+        countEl.textContent = "結果なし";
+        countEl.classList.remove("no-results");
+      } else if (!hasMatches) {
+        countEl.textContent = "結果なし";
+        countEl.classList.add("no-results");
+      } else {
+        const suffix = total >= MAX_FIND_MATCHES ? "+" : "";
+        countEl.textContent = `${findState.activeIndex + 1} / ${total}${suffix}`;
+        countEl.classList.remove("no-results");
+      }
+    }
+
+    if ($("btnFindPrev")) $("btnFindPrev").disabled = !hasMatches;
+    if ($("btnFindNext")) $("btnFindNext").disabled = !hasMatches;
+    if ($("btnReplaceOne")) $("btnReplaceOne").disabled = !hasMatches;
+    if ($("btnReplaceFileAll")) $("btnReplaceFileAll").disabled = !hasMatches;
+  }
+
+  function toggleFindWidget(show, expandReplace = null) {
+    if (!show) {
+      closeFindWidget({ focusEditor: true });
+      return;
+    }
+
+    const wantRight =
+      state.splitOpen &&
+      state.focusedEditorGroup === "right" &&
+      state.secondaryMode === "file" &&
+      secTextarea &&
+      !$("secondaryCodePane")?.classList.contains("hidden");
+    const targetGroup = wantRight ? "right" : "left";
+
+    if (targetGroup === "left") {
       const cur = getActiveTab();
       if (cur && (cur.fileKind === "binary" || cur.forceHex)) {
         const hexInp = $("hexSearchInput");
@@ -13250,62 +13502,605 @@
         const csvInp = $("csvFilterInput");
         if (csvInp) { csvInp.focus(); csvInp.select(); return; }
       }
+      if (cur && cur.kind === "git") {
+        const gitInp = $("gitHistSearchInput");
+        if (gitInp) { gitInp.focus(); gitInp.select(); return; }
+      }
+      if (cur && cur.kind === "package") {
+        activateSidebar("packages");
+        const pkgInp = $("pkgSearchInput");
+        if (pkgInp) { pkgInp.focus(); pkgInp.select(); return; }
+      }
       if (!isTabUsingCodeEditor(cur)) return;
     }
+
     const w = $("findWidget");
-    w.classList.toggle("hidden", !show);
-    if (show) {
-      const sel = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
-      if (sel && !sel.includes("\n")) {
-        $("findInput").value = sel;
+    const findEl = $("findInput");
+    const repEl = $("replaceInput");
+    if (!w || !findEl || !repEl) return;
+
+    const wasOpenInSameGroup = findState.open && findState.group === targetGroup;
+    const widgetHadFocus = w.contains(document.activeElement);
+
+    if (findState.open && findState.group !== targetGroup) {
+      clearFindMatchOverlays();
+    }
+
+    findState.open = true;
+    findState.group = targetGroup;
+    if (expandReplace === true) {
+      findState.replaceOpen = true;
+    } else if (!wasOpenInSameGroup && expandReplace === false) {
+      findState.replaceOpen = false;
+    }
+
+    dockFindWidgetToGroup(targetGroup);
+    const ctx = getFindTargetContext(targetGroup);
+    const ta = ctx.ta;
+
+    // Seed search term or Find-in-Selection scope from editor selection (when invoked from editor/menu)
+    if (!widgetHadFocus && ta) {
+      const selStart = ta.selectionStart || 0;
+      const selEnd = ta.selectionEnd || 0;
+      const selText = ta.value.slice(selStart, selEnd);
+      findState.anchorOffset = selStart;
+
+      if (selEnd > selStart) {
+        if (selText.includes("\n")) {
+          // Multi-line selection -> VS Code auto-activates "Find in Selection" without clobbering query!
+          findState.inSelection = true;
+          findState.selectionRange = computeSelectionRangeFromOffsets(ta.value, selStart, selEnd);
+        } else {
+          findEl.value = findState.useRegex ? escapeRegExpLiteral(selText) : selText;
+          if (findState.inSelection) {
+            findState.inSelection = false;
+            findState.selectionRange = null;
+          }
+        }
+      } else if (!findState.inSelection) {
+        findState.selectionRange = null;
       }
-      if (focusReplace) {
-        $("replaceInput").focus();
-        $("replaceInput").select();
-      } else {
-        $("findInput").focus();
-        $("findInput").select();
-      }
-      findInEditor(true);
+    }
+
+    w.classList.remove("hidden");
+    recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+
+    // VS Code focus placement: NEVER steal focus back to textarea!
+    if (expandReplace === true && wasOpenInSameGroup && findEl.value.length > 0 && document.activeElement === findEl) {
+      repEl.focus();
+      repEl.select();
+    } else {
+      findEl.focus();
+      findEl.select();
     }
   }
 
-  function findInEditor(forward = true) {
-    const q = $("findInput").value;
-    if (!q) {
-      $("findCount").textContent = "0/0";
-      return;
-    }
-    const text = textarea.value.toLowerCase();
-    const needle = q.toLowerCase();
-    const positions = [];
-    let idx = 0;
-    while ((idx = text.indexOf(needle, idx)) !== -1) {
-      positions.push(idx);
-      idx += needle.length;
-    }
-    if (positions.length === 0) {
-      $("findCount").textContent = "0/0";
-      return;
-    }
-    const cur = forward ? textarea.selectionEnd : textarea.selectionStart - 1;
-    let pickIdx = 0;
-    if (forward) {
-      pickIdx = positions.findIndex((p) => p >= cur);
-      if (pickIdx < 0) pickIdx = 0;
-    } else {
-      for (let i = positions.length - 1; i >= 0; i--) {
-        if (positions[i] < cur) { pickIdx = i; break; }
+  function closeFindWidget({ focusEditor = true } = {}) {
+    const w = $("findWidget");
+    if (!w) return;
+    recordFindHistory("history", $("findInput")?.value || "");
+    const activeMatch = findState.matches[findState.activeIndex] || null;
+    const ctx = getFindTargetContext(findState.group);
+
+    findState.open = false;
+    findState.matches = [];
+    findState.activeIndex = -1;
+    findState.regexError = "";
+    findState.inSelection = false;
+    findState.selectionRange = null;
+
+    w.classList.add("hidden");
+    clearFindMatchOverlays();
+    drawMinimapViewport();
+    drawSecondaryMinimapViewport();
+
+    if (focusEditor && ctx && ctx.ta) {
+      ctx.ta.focus({ preventScroll: true });
+      if (activeMatch) {
+        const maxLen = ctx.ta.value.length;
+        ctx.ta.setSelectionRange(
+          Math.min(maxLen, activeMatch.start),
+          Math.min(maxLen, activeMatch.end)
+        );
+      }
+      if (ctx.group === "left") {
+        updateCursorStatus();
+        updateActiveEditorLineFast();
+      } else {
+        renderSecondaryCodeLayer();
       }
     }
-    const start = positions[pickIdx];
-    textarea.focus();
-    textarea.setSelectionRange(start, start + q.length);
-    $("findCount").textContent = `${pickIdx + 1}/${positions.length}`;
-    const beforeLines = textarea.value.slice(0, start).split("\n").length;
+  }
+
+  function toggleFindReplaceDrawer(forceState = null) {
+    findState.replaceOpen = typeof forceState === "boolean" ? forceState : !findState.replaceOpen;
+    syncFindWidgetChrome();
+    if (findState.replaceOpen) {
+      if ($("findInput")?.value) {
+        $("replaceInput")?.focus();
+        $("replaceInput")?.select();
+      } else {
+        $("findInput")?.focus();
+      }
+    } else {
+      $("findInput")?.focus();
+    }
+  }
+
+  function toggleFindOption(optName) {
+    if (optName === "inSelection") {
+      const ctx = getFindTargetContext();
+      const ta = ctx.ta;
+      if (!findState.inSelection) {
+        const s = ta ? (ta.selectionStart || 0) : 0;
+        const e = ta ? (ta.selectionEnd || 0) : 0;
+        if (ta && e > s) {
+          findState.inSelection = true;
+          findState.selectionRange = computeSelectionRangeFromOffsets(ta.value, s, e);
+        } else if (ta) {
+          // Use current active match line or caret line if nothing is selected
+          const anchor = findState.matches[findState.activeIndex]?.start ?? s;
+          findState.inSelection = true;
+          findState.selectionRange = computeSelectionRangeFromOffsets(ta.value, anchor, anchor);
+        }
+      } else {
+        findState.inSelection = false;
+        findState.selectionRange = null;
+      }
+    } else if (optName in findState) {
+      findState[optName] = !findState[optName];
+    }
+
+    syncFindWidgetChrome();
+    if (optName !== "preserveCase") {
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+    }
+  }
+
+  function recomputeFindMatches(opts = {}) {
+    const pickMode = opts.pickMode || "fromAnchor"; // "fromAnchor" | "keepNearest" | "explicitIndex"
+    const reveal = Boolean(opts.reveal);
+    const ctx = getFindTargetContext();
+    const ta = ctx.ta;
+    const q = $("findInput")?.value || "";
+
+    const prevActiveStart =
+      findState.activeIndex >= 0 && findState.matches[findState.activeIndex]
+        ? findState.matches[findState.activeIndex].start
+        : findState.anchorOffset;
+
+    findState.matches = [];
+    findState.regexError = "";
+
+    if (!ta || !q) {
+      findState.activeIndex = -1;
+      syncFindWidgetChrome();
+      renderFindMatchOverlay();
+      ctx.drawMinimapFn();
+      return;
+    }
+
+    let re;
+    try {
+      const pattern = findState.useRegex ? q : escapeRegExpLiteral(q);
+      const flags = findState.matchCase ? "gm" : "gim";
+      re = new RegExp(pattern, flags);
+    } catch (err) {
+      findState.regexError = err?.message || "無効な正規表現です";
+      findState.activeIndex = -1;
+      syncFindWidgetChrome();
+      renderFindMatchOverlay();
+      ctx.drawMinimapFn();
+      return;
+    }
+
+    const src = ta.value || "";
+    let rangeStart = 0;
+    let rangeEnd = src.length;
+    if (findState.inSelection && findState.selectionRange) {
+      rangeStart = Math.max(0, Math.min(src.length, findState.selectionRange.startOffset));
+      rangeEnd = Math.max(rangeStart, Math.min(src.length, findState.selectionRange.endOffset));
+    }
+
+    // Precompute line start offsets once in O(N) for fast line/column mapping
+    const lineStarts = [0];
+    for (let i = 0; i < src.length; i++) {
+      if (src.charCodeAt(i) === 10) lineStarts.push(i + 1);
+    }
+    let linePtr = 0;
+    const offsetToLC = (off) => {
+      while (linePtr + 1 < lineStarts.length && lineStarts[linePtr + 1] <= off) linePtr++;
+      return { line: linePtr + 1, col: off - lineStarts[linePtr] + 1 };
+    };
+
+    re.lastIndex = rangeStart;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const mStart = m.index;
+      const mText = m[0];
+      const mEnd = mStart + mText.length;
+
+      if (mStart > rangeEnd || mEnd > rangeEnd) {
+        if (mStart > rangeEnd) break;
+        if (mText.length === 0) {
+          re.lastIndex++;
+          continue;
+        }
+        re.lastIndex = mStart + 1;
+        continue;
+      }
+
+      if (mText.length === 0) {
+        // Prevent infinite loops on zero-length regex assertions (^, $, a*)
+        if (re.lastIndex >= rangeEnd) break;
+        re.lastIndex++;
+        continue;
+      }
+
+      if (findState.wholeWord) {
+        const beforeCh = mStart > 0 ? src[mStart - 1] : "";
+        const afterCh = mEnd < src.length ? src[mEnd] : "";
+        const firstCh = mText[0];
+        const lastCh = mText[mText.length - 1];
+        const leftBoundary = !(isFindWordChar(beforeCh) && isFindWordChar(firstCh));
+        const rightBoundary = !(isFindWordChar(lastCh) && isFindWordChar(afterCh));
+        if (!leftBoundary || !rightBoundary) {
+          continue;
+        }
+      }
+
+      const lc = offsetToLC(mStart);
+      findState.matches.push({
+        start: mStart,
+        end: mEnd,
+        line: lc.line,
+        col: lc.col,
+        text: mText,
+        captures: m.length > 1 ? Array.from(m).slice(1) : null,
+      });
+      if (findState.matches.length >= MAX_FIND_MATCHES) break;
+    }
+
+    if (findState.matches.length === 0) {
+      findState.activeIndex = -1;
+    } else if (pickMode === "explicitIndex" && typeof opts.explicitIndex === "number") {
+      findState.activeIndex = Math.max(0, Math.min(findState.matches.length - 1, opts.explicitIndex));
+    } else {
+      const refOffset = pickMode === "keepNearest" ? prevActiveStart : findState.anchorOffset;
+      let idx = findState.matches.findIndex((item) => item.start >= refOffset);
+      if (idx < 0) idx = 0;
+      findState.activeIndex = idx;
+    }
+
+    syncFindWidgetChrome();
+    renderFindMatchOverlay();
+    ctx.drawMinimapFn();
+
+    const activeMatch = findState.matches[findState.activeIndex] || null;
+    if (activeMatch && reveal) {
+      revealFindMatchInViewport(activeMatch, ctx);
+    }
+    if (activeMatch && document.activeElement === ta) {
+      ta.setSelectionRange(activeMatch.start, activeMatch.end);
+      if (ctx.group === "left") {
+        updateCursorStatus();
+        updateActiveEditorLineFast();
+      }
+    }
+  }
+
+  function renderFindMatchOverlay() {
+    const ctx = getFindTargetContext();
+    const otherOverlay = ctx.group === "left" ? secFindOverlay : findOverlay;
+    if (otherOverlay && otherOverlay.innerHTML !== "") otherOverlay.innerHTML = "";
+    const overlayEl = ctx.overlayEl;
+    if (!overlayEl || !ctx.ta) return;
+
+    if (!findState.open || (findState.matches.length === 0 && !findState.inSelection)) {
+      if (overlayEl.innerHTML !== "") overlayEl.innerHTML = "";
+      return;
+    }
+
+    const src = ctx.ta.value || "";
+    const lines = src.split("\n");
+    const selRange = findState.inSelection ? findState.selectionRange : null;
+
+    // Group matches by 1-based line number (handles single-line and multi-line matches cleanly)
+    const byLine = new Map();
+    if (findState.matches.length > 0) {
+      const lineOffsets = new Array(lines.length);
+      let acc = 0;
+      for (let i = 0; i < lines.length; i++) {
+        lineOffsets[i] = acc;
+        acc += lines[i].length + 1;
+      }
+      for (let mIdx = 0; mIdx < findState.matches.length; mIdx++) {
+        const fm = findState.matches[mIdx];
+        const isCur = mIdx === findState.activeIndex;
+        let lnIdx = Math.max(0, fm.line - 1);
+        while (lnIdx < lines.length && lineOffsets[lnIdx] < fm.end) {
+          const lStart = lineOffsets[lnIdx];
+          const lEnd = lStart + lines[lnIdx].length;
+          const segStart = Math.max(0, fm.start - lStart);
+          const segEnd = Math.min(lines[lnIdx].length, fm.end - lStart);
+          if (segEnd > segStart || (lStart >= fm.start && lEnd <= fm.end && lines[lnIdx].length === 0)) {
+            let list = byLine.get(lnIdx);
+            if (!list) {
+              list = [];
+              byLine.set(lnIdx, list);
+            }
+            list.push({ start: segStart, end: segEnd, isCur });
+          }
+          if (fm.end <= lEnd) break;
+          lnIdx++;
+        }
+      }
+    }
+
+    const htmlRows = new Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      const ln = i + 1;
+      const inScope = Boolean(selRange && ln >= selRange.startLine && ln <= selRange.endLine);
+      const cls = inScope ? "code-line find-sel-scope-line" : "code-line";
+      const segs = byLine.get(i);
+      if (!segs || segs.length === 0) {
+        htmlRows[i] = `<div class="${cls}"></div>`;
+        continue;
+      }
+      const lineText = lines[i];
+      let rowHTML = "";
+      let cursor = 0;
+      for (const seg of segs) {
+        if (seg.start > cursor) {
+          rowHTML += escapeHTML(lineText.slice(cursor, seg.start));
+        }
+        const markCls = seg.isCur ? "find-mark current" : "find-mark";
+        const body = seg.end > seg.start ? escapeHTML(lineText.slice(seg.start, seg.end)) : " ";
+        rowHTML += `<mark class="${markCls}">${body}</mark>`;
+        cursor = Math.max(cursor, seg.end);
+      }
+      if (cursor < lineText.length) {
+        rowHTML += escapeHTML(lineText.slice(cursor));
+      }
+      htmlRows[i] = `<div class="${cls}">${rowHTML}</div>`;
+    }
+
+    overlayEl.innerHTML = htmlRows.join("");
+    if (state.settings.wordWrap && ctx.highlightEl) {
+      const hKids = ctx.highlightEl.children;
+      const oKids = overlayEl.children;
+      const count = Math.min(hKids.length, oKids.length);
+      for (let i = 0; i < count; i++) {
+        const rowPx = hKids[i].offsetHeight;
+        if (rowPx > 0) oKids[i].style.height = rowPx + "px";
+      }
+    }
+    overlayEl.style.transform = ctx.highlightEl ? ctx.highlightEl.style.transform : "";
+  }
+
+  function revealFindMatchInViewport(match, explicitCtx = null) {
+    if (!match) return;
+    const ctx = explicitCtx || getFindTargetContext();
+    const ta = ctx.ta;
+    if (!ta) return;
+
     const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
-    textarea.scrollTop = Math.max(0, (beforeLines - 5) * lineH);
-    renderEditorLayer();
+    const charW = (state.settings.fontSize || 14) * 0.6;
+    const widgetEl = $("findWidget");
+    const widgetH = findState.open && widgetEl ? (widgetEl.offsetHeight || 40) : 0;
+
+    const matchTop = (match.line - 1) * lineH + 10;
+    const matchBottom = matchTop + lineH;
+    const safeTop = ta.scrollTop + Math.max(lineH * 1.2, widgetH + 8);
+    const safeBottom = ta.scrollTop + Math.max(lineH * 3, ta.clientHeight - lineH * 1.8);
+
+    let scrolled = false;
+    if (matchTop < safeTop || matchBottom > safeBottom) {
+      const maxTop = Math.max(0, ta.scrollHeight - ta.clientHeight);
+      ta.scrollTop = Math.max(0, Math.min(maxTop, Math.round(matchTop - ta.clientHeight * 0.38)));
+      scrolled = true;
+    }
+
+    if (!state.settings.wordWrap) {
+      const matchLeft = Math.max(0, (match.col - 1) * charW);
+      const matchWidth = Math.max(charW * 2, Math.min(260, (match.end - match.start) * charW));
+      const safeLeft = ta.scrollLeft + 24;
+      const safeRight = ta.scrollLeft + Math.max(120, ta.clientWidth - 64);
+      if (matchLeft < safeLeft || matchLeft + matchWidth > safeRight) {
+        const maxLeft = Math.max(0, ta.scrollWidth - ta.clientWidth);
+        ta.scrollLeft = Math.max(0, Math.min(maxLeft, Math.round(matchLeft - ta.clientWidth * 0.25)));
+        scrolled = true;
+      }
+    }
+
+    if (scrolled) {
+      ctx.syncScrollFn();
+    }
+  }
+
+  function stepFindMatch(delta = 1) {
+    const findEl = $("findInput");
+    const q = findEl?.value || "";
+    if (!q) {
+      toggleFindWidget(true, false);
+      return;
+    }
+    recordFindHistory("history", q);
+
+    if (!findState.open) {
+      // F3 / Shift+F3 pressed while widget is closed: search directly in focused editor!
+      const wantRight =
+        state.splitOpen &&
+        state.focusedEditorGroup === "right" &&
+        state.secondaryMode === "file" &&
+        secTextarea;
+      findState.group = wantRight ? "right" : "left";
+      const ctx = getFindTargetContext();
+      const pos = delta >= 0 ? (ctx.ta.selectionEnd || 0) : Math.max(0, (ctx.ta.selectionStart || 0) - 1);
+      findState.anchorOffset = pos;
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: false });
+      if (findState.matches.length === 0) return;
+      if (delta < 0) {
+        let prevIdx = -1;
+        for (let i = findState.matches.length - 1; i >= 0; i--) {
+          if (findState.matches[i].start <= pos) { prevIdx = i; break; }
+        }
+        findState.activeIndex = prevIdx >= 0 ? prevIdx : findState.matches.length - 1;
+      }
+      const m = findState.matches[findState.activeIndex];
+      ctx.ta.focus({ preventScroll: true });
+      ctx.ta.setSelectionRange(m.start, m.end);
+      revealFindMatchInViewport(m, ctx);
+      if (ctx.group === "left") {
+        updateCursorStatus();
+        updateActiveEditorLineFast();
+      } else {
+        renderSecondaryCodeLayer();
+      }
+      return;
+    }
+
+    if (findState.matches.length === 0) {
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+      return;
+    }
+
+    const total = findState.matches.length;
+    findState.activeIndex = ((findState.activeIndex < 0 ? 0 : findState.activeIndex) + delta + total) % total;
+    const activeMatch = findState.matches[findState.activeIndex];
+    findState.anchorOffset = activeMatch.start;
+
+    syncFindWidgetChrome();
+    renderFindMatchOverlay();
+    const ctx = getFindTargetContext();
+    ctx.drawMinimapFn();
+    revealFindMatchInViewport(activeMatch, ctx);
+
+    // Only update native textarea selection when focus is already in the editor (NEVER steal focus from #findInput!)
+    if (document.activeElement === ctx.ta) {
+      ctx.ta.setSelectionRange(activeMatch.start, activeMatch.end);
+      if (ctx.group === "left") {
+        updateCursorStatus();
+        updateActiveEditorLineFast();
+      } else {
+        renderSecondaryCodeLayer();
+      }
+    }
+  }
+
+  function applyPreserveCase(matched, replacement) {
+    if (!matched || !replacement) return replacement;
+    const hasLetters = /[a-zA-Z]/.test(matched);
+    if (!hasLetters) return replacement;
+    if (matched === matched.toUpperCase()) return replacement.toUpperCase();
+    if (matched === matched.toLowerCase()) return replacement.toLowerCase();
+    if (
+      matched[0] === matched[0].toUpperCase() &&
+      matched.slice(1) === matched.slice(1).toLowerCase()
+    ) {
+      return replacement[0].toUpperCase() + replacement.slice(1).toLowerCase();
+    }
+    return replacement;
+  }
+
+  function computeReplacementTextForMatch(rawRep, matchObj) {
+    let out = rawRep;
+    if (findState.useRegex) {
+      out = out
+        .replace(/\\n/g, "\n")
+        .replace(/\\r/g, "\r")
+        .replace(/\\t/g, "\t")
+        .replace(/\$([$&1-9])/g, (_, tok) => {
+          if (tok === "$") return "$";
+          if (tok === "&") return matchObj.text;
+          const idx = parseInt(tok, 10) - 1;
+          return matchObj.captures && matchObj.captures[idx] !== undefined ? matchObj.captures[idx] : "";
+        });
+    }
+    if (findState.preserveCase) {
+      out = applyPreserveCase(matchObj.text, out);
+    }
+    return out;
+  }
+
+  function applyFindBufferMutation(ctx, nextValue) {
+    ctx.ta.value = nextValue;
+    if (ctx.group === "left") {
+      syncEditorMutation();
+    } else {
+      ctx.ta.dispatchEvent(new Event("input"));
+    }
+  }
+
+  function replaceCurrentFindMatch() {
+    if (!findState.open) return;
+    if (findState.matches.length === 0) {
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+      if (findState.matches.length === 0) return;
+    }
+    const rawRep = $("replaceInput")?.value ?? "";
+    recordFindHistory("history", $("findInput")?.value || "");
+    recordFindHistory("replaceHistory", rawRep);
+
+    const ctx = getFindTargetContext();
+    const curIdx = Math.max(0, findState.activeIndex);
+    const targetMatch = findState.matches[curIdx];
+    if (!targetMatch || !ctx.ta) return;
+
+    const repText = computeReplacementTextForMatch(rawRep, targetMatch);
+    const src = ctx.ta.value;
+    const updated = src.slice(0, targetMatch.start) + repText + src.slice(targetMatch.end);
+    const deltaLen = repText.length - (targetMatch.end - targetMatch.start);
+
+    if (findState.inSelection && findState.selectionRange) {
+      findState.selectionRange.endOffset = Math.max(
+        findState.selectionRange.startOffset,
+        findState.selectionRange.endOffset + deltaLen
+      );
+    }
+    findState.anchorOffset = targetMatch.start + repText.length;
+
+    applyFindBufferMutation(ctx, updated);
+    recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+  }
+
+  function replaceAllFindMatches() {
+    if (!findState.open) return;
+    recomputeFindMatches({ pickMode: "fromAnchor", reveal: false });
+    const count = findState.matches.length;
+    if (count === 0) return;
+
+    const rawRep = $("replaceInput")?.value ?? "";
+    recordFindHistory("history", $("findInput")?.value || "");
+    recordFindHistory("replaceHistory", rawRep);
+
+    const ctx = getFindTargetContext();
+    if (!ctx.ta) return;
+    const src = ctx.ta.value;
+
+    const chunks = [];
+    let cursor = 0;
+    let totalDelta = 0;
+    for (const fm of findState.matches) {
+      if (fm.start < cursor) continue;
+      const repText = computeReplacementTextForMatch(rawRep, fm);
+      chunks.push(src.slice(cursor, fm.start), repText);
+      totalDelta += repText.length - (fm.end - fm.start);
+      cursor = fm.end;
+    }
+    chunks.push(src.slice(cursor));
+    const updated = chunks.join("");
+
+    if (findState.inSelection && findState.selectionRange) {
+      findState.selectionRange.endOffset = Math.max(
+        findState.selectionRange.startOffset,
+        findState.selectionRange.endOffset + totalDelta
+      );
+    }
+
+    applyFindBufferMutation(ctx, updated);
+    recomputeFindMatches({ pickMode: "fromAnchor", reveal: false });
+    toast(`${findState.inSelection ? "選択範囲内の " : ""}${count} 件をすべて置換しました`);
   }
 
   async function runWorkspaceSearch() {
@@ -14012,34 +14807,137 @@
       }
     };
 
-    // Find & Replace Widget
-    $("findInput").oninput = () => findInEditor(true);
-    $("findInput").onkeydown = (e) => {
-      if (e.key === "Enter") findInEditor(!e.shiftKey);
-      if (e.key === "Escape") toggleFindWidget(false);
-    };
-    $("btnFindNext").onclick = () => findInEditor(true);
-    $("btnFindPrev").onclick = () => findInEditor(false);
-    $("btnCloseFind").onclick = () => toggleFindWidget(false);
-    $("btnReplaceOne").onclick = () => {
-      const q = $("findInput").value;
-      if (!q) return;
-      const sel = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
-      if (sel.toLowerCase() === q.toLowerCase()) {
-        const rep = $("replaceInput").value;
-        const s = textarea.selectionStart;
-        textarea.value = textarea.value.slice(0, s) + rep + textarea.value.slice(textarea.selectionEnd);
-        syncEditorMutation();
+    // Authentic VS Code Find & Replace Widget Bindings (IME-safe, zero focus stealing!)
+    const findInputEl = $("findInput");
+    const repInputEl = $("replaceInput");
+
+    findInputEl.addEventListener("compositionstart", () => {
+      findState.isComposing = true;
+    });
+    findInputEl.addEventListener("compositionend", () => {
+      findState.isComposing = false;
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+    });
+    findInputEl.addEventListener("input", (e) => {
+      if (e.isComposing || findState.isComposing) return;
+      recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+    });
+    findInputEl.addEventListener("keydown", (e) => {
+      if (e.isComposing || findState.isComposing) return;
+      if (e.key === "Enter" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        stepFindMatch(e.shiftKey ? -1 : 1);
+        return;
       }
-      findInEditor(true);
-    };
-    $("btnReplaceFileAll").onclick = () => {
-      const q = $("findInput").value;
-      if (!q) return;
-      textarea.value = textarea.value.split(q).join($("replaceInput").value);
-      syncEditorMutation();
-      toast("ファイル内すべて置換しました");
-    };
+      if (e.key === "Enter" && e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        closeFindWidget({ focusEditor: true });
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindWidget({ focusEditor: true });
+        return;
+      }
+      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && findState.history.length > 0) {
+        e.preventDefault();
+        const dir = e.key === "ArrowUp" ? -1 : 1;
+        const maxIdx = findState.history.length;
+        let nextIdx = (findState.historyIdx < 0 ? maxIdx : findState.historyIdx) + dir;
+        nextIdx = Math.max(0, Math.min(maxIdx, nextIdx));
+        findState.historyIdx = nextIdx;
+        if (nextIdx < findState.history.length) {
+          findInputEl.value = findState.history[nextIdx];
+          findInputEl.select();
+          recomputeFindMatches({ pickMode: "fromAnchor", reveal: true });
+        }
+      }
+    });
+
+    repInputEl.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.altKey) {
+        e.preventDefault();
+        replaceAllFindMatches();
+        return;
+      }
+      if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        replaceCurrentFindMatch();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindWidget({ focusEditor: true });
+        return;
+      }
+      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && findState.replaceHistory.length > 0) {
+        e.preventDefault();
+        const dir = e.key === "ArrowUp" ? -1 : 1;
+        const maxIdx = findState.replaceHistory.length;
+        let nextIdx = (findState.replaceHistoryIdx < 0 ? maxIdx : findState.replaceHistoryIdx) + dir;
+        nextIdx = Math.max(0, Math.min(maxIdx, nextIdx));
+        findState.replaceHistoryIdx = nextIdx;
+        if (nextIdx < findState.replaceHistory.length) {
+          repInputEl.value = findState.replaceHistory[nextIdx];
+          repInputEl.select();
+        }
+      }
+    });
+
+    $("findWidget").addEventListener("keydown", (e) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const k = (e.key || "").toLowerCase();
+        if (k === "c") { e.preventDefault(); toggleFindOption("matchCase"); return; }
+        if (k === "w") { e.preventDefault(); toggleFindOption("wholeWord"); return; }
+        if (k === "r") { e.preventDefault(); toggleFindOption("useRegex"); return; }
+        if (k === "l") { e.preventDefault(); toggleFindOption("inSelection"); return; }
+        if (k === "p" && findState.replaceOpen) { e.preventDefault(); toggleFindOption("preserveCase"); return; }
+      }
+      if ((e.ctrlKey || e.metaKey) && e.altKey && e.key === "Enter") {
+        e.preventDefault();
+        replaceAllFindMatches();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindWidget({ focusEditor: true });
+      }
+    });
+
+    $("btnToggleFindReplace").onclick = () => toggleFindReplaceDrawer();
+    $("btnFindMatchCase").onclick = () => { toggleFindOption("matchCase"); findInputEl.focus(); };
+    $("btnFindWholeWord").onclick = () => { toggleFindOption("wholeWord"); findInputEl.focus(); };
+    $("btnFindRegex").onclick = () => { toggleFindOption("useRegex"); findInputEl.focus(); };
+    $("btnFindInSelection").onclick = () => { toggleFindOption("inSelection"); findInputEl.focus(); };
+    $("btnReplacePreserveCase").onclick = () => { toggleFindOption("preserveCase"); repInputEl.focus(); };
+    $("btnFindNext").onclick = () => { stepFindMatch(1); findInputEl.focus(); };
+    $("btnFindPrev").onclick = () => { stepFindMatch(-1); findInputEl.focus(); };
+    $("btnCloseFind").onclick = () => closeFindWidget({ focusEditor: true });
+    $("btnReplaceOne").onclick = () => { replaceCurrentFindMatch(); repInputEl.focus(); };
+    $("btnReplaceFileAll").onclick = () => { replaceAllFindMatches(); repInputEl.focus(); };
+
+    bindPointerSash($("findWidgetResizeHandle"), {
+      getAxis: () => "col",
+      onStart: (e) => ({ startX: e.clientX, startW: findState.inputWidthPx }),
+      onDrag: (e, st) => {
+        const delta = st.startX - e.clientX;
+        const nextW = Math.max(150, Math.min(540, Math.round(st.startW + delta)));
+        findState.inputWidthPx = nextW;
+        $("findWidget")?.style.setProperty("--find-input-width", `${nextW}px`);
+      },
+      onEnd: () => {
+        try { localStorage.setItem("gleam_ide_find_w", String(findState.inputWidthPx)); } catch (_) {}
+      },
+      onDoubleClick: () => {
+        findState.inputWidthPx = 232;
+        $("findWidget")?.style.setProperty("--find-input-width", "232px");
+        try { localStorage.setItem("gleam_ide_find_w", "232"); } catch (_) {}
+      },
+    });
 
     // Statusbar Clicks
     $("stBranch").onclick = () => openGitCenter(state.git?.isRepo ? "branches" : "repo");
@@ -14151,6 +15049,31 @@
     let chordTimer = null;
 
     window.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented) return;
+
+      // Close Find Widget on Escape when focused inside code editor (after autocomplete is closed)
+      if (
+        e.key === "Escape" &&
+        findState.open &&
+        state.acItems.length === 0 &&
+        !state.activeTopMenuId &&
+        (document.activeElement === textarea || document.activeElement === secTextarea)
+      ) {
+        e.preventDefault();
+        closeFindWidget({ focusEditor: true });
+        return;
+      }
+
+      // VS Code Find Option Shortcuts (Alt+C / Alt+W / Alt+R / Alt+L / Alt+P) anywhere while Find Widget is open
+      if (findState.open && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const k = (e.key || "").toLowerCase();
+        if (k === "c") { e.preventDefault(); toggleFindOption("matchCase"); return; }
+        if (k === "w") { e.preventDefault(); toggleFindOption("wholeWord"); return; }
+        if (k === "r") { e.preventDefault(); toggleFindOption("useRegex"); return; }
+        if (k === "l") { e.preventDefault(); toggleFindOption("inSelection"); return; }
+        if (k === "p" && findState.replaceOpen) { e.preventDefault(); toggleFindOption("preserveCase"); return; }
+      }
+
       // 1. Keyboard Navigation when Top Menubar is Open!
       if (state.activeTopMenuId) {
         const menuOrder = buildTopMenuDefinitions().map((d) => d.id);
@@ -14377,6 +15300,9 @@
         e.preventDefault();
         if (getActiveTab()?.kind === "git") openGitCenter("history");
         else { activateSidebar("search"); $("wsReplaceInput").focus(); }
+      } else if (e.key === "F3") {
+        e.preventDefault();
+        stepFindMatch(e.shiftKey ? -1 : 1);
       } else if (e.key === "F8") {
         e.preventDefault();
         jumpToDiagnostic(e.shiftKey ? -1 : 1);

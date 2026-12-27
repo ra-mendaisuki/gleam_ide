@@ -1590,3 +1590,74 @@ handle(Msg) ->
 		}
 	}
 }
+
+func TestVSCodeFindAndReplaceWidgetEmbeddedUI(t *testing.T) {
+	ide, err := NewIDEServer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetchAsset := func(p string) string {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		ide.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: HTTP %d", p, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	html := fetchAsset("/")
+	for _, id := range []string{
+		`id="primaryFindOverlay"`,
+		`id="secondaryFindOverlay"`,
+		`id="findWidgetResizeHandle"`,
+		`id="btnToggleFindReplace"`,
+		`id="btnFindMatchCase"`,
+		`id="btnFindWholeWord"`,
+		`id="btnFindRegex"`,
+		`id="btnFindInSelection"`,
+		`id="btnReplacePreserveCase"`,
+		`id="findReplaceRow"`,
+		`id="findRegexError"`,
+	} {
+		if !strings.Contains(html, id) {
+			t.Fatalf("expected embedded index.html to contain VS Code Find widget element %s", id)
+		}
+	}
+
+	css := fetchAsset("/styles.css")
+	for _, sel := range []string{
+		`.find-overlay-content`,
+		`mark.find-mark`,
+		`mark.find-mark.current`,
+		`.find-input-shell`,
+		`.find-opt-btn`,
+		`.find-resize-sash`,
+		`.find-regex-error`,
+	} {
+		if !strings.Contains(css, sel) {
+			t.Fatalf("expected embedded styles.css to contain VS Code Find selector %s", sel)
+		}
+	}
+
+	js := fetchAsset("/app.js")
+	for _, token := range []string{
+		`function recomputeFindMatches(`,
+		`function renderFindMatchOverlay(`,
+		`function revealFindMatchInViewport(`,
+		`function stepFindMatch(`,
+		`function replaceCurrentFindMatch(`,
+		`function replaceAllFindMatches(`,
+		`function toggleFindOption(`,
+		`function closeFindWidget(`,
+		`compositionstart`,
+		`compositionend`,
+	} {
+		if !strings.Contains(js, token) {
+			t.Fatalf("expected embedded app.js to contain VS Code Find engine token %s", token)
+		}
+	}
+	if strings.Contains(js, "function findInEditor(") {
+		t.Fatalf("legacy focus-stealing findInEditor must not remain in app.js")
+	}
+}

@@ -316,18 +316,6 @@
             <!-- CONTEXTUAL FORMAT & VALIDATION BAR (JSON VALIDATOR / RAINBOW CSV CONTROLS / LARGE FILE GUARD) -->
             <div id="fileModeBar" class="file-mode-bar hidden"></div>
 
-            <!-- FLOATING IN-FILE FIND & REPLACE WIDGET -->
-            <div id="findWidget" class="find-widget hidden">
-              <input type="text" id="findInput" class="ide-input small" placeholder="検索 (Enterで次へ)" />
-              <span id="findCount" class="find-count">0/0</span>
-              <button class="mini-btn" id="btnFindPrev" title="前へ">↑</button>
-              <button class="mini-btn" id="btnFindNext" title="次へ">↓</button>
-              <input type="text" id="replaceInput" class="ide-input small" placeholder="置換..." />
-              <button class="mini-btn" id="btnReplaceOne">置換</button>
-              <button class="mini-btn" id="btnReplaceFileAll">全置換</button>
-              <button class="mini-btn" id="btnCloseFind">✕</button>
-            </div>
-
             <!-- PRIMARY (LEFT) CODE EDITOR PANE -->
             <div class="editor-pane" id="primaryEditorPane">
               <div class="gutter" id="primaryGutter">
@@ -335,6 +323,7 @@
               </div>
               <div class="code-stage" id="primaryStage">
                 <div class="highlight-layer" id="primaryHighlight" aria-hidden="true">
+                  <div class="find-overlay-content" id="primaryFindOverlay"></div>
                   <div class="highlight-content" id="primaryHighlightContent"></div>
                 </div>
                 <textarea
@@ -346,6 +335,60 @@
                   autocomplete="off"
                   autocorrect="off"
                 ></textarea>
+
+                <!-- AUTHENTIC VS CODE FLOATING IN-FILE FIND & REPLACE WIDGET -->
+                <div id="findWidget" class="find-widget hidden" role="dialog" aria-label="検索と置換">
+                  <div class="find-resize-sash" id="findWidgetResizeHandle" title="ドラッグして検索窓の横幅を調整"></div>
+                  <button type="button" class="find-expander-btn" id="btnToggleFindReplace" title="置換の表示切り替え (Ctrl+H)" aria-expanded="false">▸</button>
+                  <div class="find-rows-col">
+                    <div class="find-row">
+                      <div class="find-input-shell" id="findInputShell">
+                        <input
+                          type="text"
+                          id="findInput"
+                          class="find-raw-input"
+                          placeholder="検索 (Enter: 次へ / Shift+Enter: 前へ)"
+                          spellcheck="false"
+                          autocomplete="off"
+                        />
+                        <div class="find-inline-opts">
+                          <button type="button" class="find-opt-btn" id="btnFindMatchCase" title="大文字と小文字を区別する (Alt+C)">Aa</button>
+                          <button type="button" class="find-opt-btn whole-word-glyph" id="btnFindWholeWord" title="単語単位で検索する (Alt+W)">ab</button>
+                          <button type="button" class="find-opt-btn" id="btnFindRegex" title="正規表現を使用する (Alt+R)">.*</button>
+                        </div>
+                      </div>
+                      <span id="findCount" class="find-count">結果なし</span>
+                      <div class="find-actions-bar">
+                        <button type="button" class="find-icon-btn" id="btnFindPrev" title="前の一致項目 (Shift+Enter / Shift+F3)">↑</button>
+                        <button type="button" class="find-icon-btn" id="btnFindNext" title="次の一致項目 (Enter / F3)">↓</button>
+                        <button type="button" class="find-icon-btn" id="btnFindInSelection" title="選択範囲内を検索 (Alt+L)">☰</button>
+                        <button type="button" class="find-icon-btn" id="btnCloseFind" title="閉じる (Escape)">✕</button>
+                      </div>
+                    </div>
+
+                    <div class="find-row find-replace-row hidden" id="findReplaceRow">
+                      <div class="find-input-shell" id="replaceInputShell">
+                        <input
+                          type="text"
+                          id="replaceInput"
+                          class="find-raw-input"
+                          placeholder="置換 (Enter: 置換 / Ctrl+Alt+Enter: 全置換)"
+                          spellcheck="false"
+                          autocomplete="off"
+                        />
+                        <div class="find-inline-opts">
+                          <button type="button" class="find-opt-btn" id="btnReplacePreserveCase" title="大文字と小文字を保持する (Alt+P)">AB</button>
+                        </div>
+                      </div>
+                      <div class="find-replace-actions">
+                        <button type="button" class="find-action-pill" id="btnReplaceOne" title="現在の一致を置換して次へ (Enter)">置換</button>
+                        <button type="button" class="find-action-pill" id="btnReplaceFileAll" title="すべて置換 (Ctrl+Alt+Enter)">すべて置換</button>
+                      </div>
+                    </div>
+
+                    <div id="findRegexError" class="find-regex-error hidden"></div>
+                  </div>
+                </div>
 
                 <!-- INTELLISENSE AUTOCOMPLETE POPUP -->
                 <div id="autocompletePopup" class="autocomplete-popup hidden">
@@ -401,6 +444,7 @@
               </div>
               <div class="code-stage" id="secondaryStage">
                 <div class="highlight-layer" id="secondaryHighlight" aria-hidden="true">
+                  <div class="find-overlay-content" id="secondaryFindOverlay"></div>
                   <div class="highlight-content" id="secondaryHighlightContent"></div>
                 </div>
                 <textarea
