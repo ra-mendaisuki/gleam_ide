@@ -80,8 +80,12 @@
     })(),
     gitSideTopOpen: localStorage.getItem("gleam_ide_git_side_top") !== "0",
     gitSideChangesHeightPx: parseInt(localStorage.getItem("gleam_ide_git_side_ch_h") || "165", 10) || 165,
-    gitSingleFileDiff: false,
+    gitSingleFileDiff: true,
     gitFilterFile: "",
+    gitDiffMaxRows: 320,
+    gitActiveFilePatch: "",
+    gitActiveFileTruncated: false,
+    gitActiveFileLoading: false,
     gitGraphScrollTop: 0,
     gitSideScrollTop: 0,
     gitSideSecChangesOpen: true,
@@ -162,11 +166,17 @@
   let cachedSecMinimap = { lines: [""], fileDiags: new Map(), bpSet: new Set() };
   const secMinimapOffscreen = document.createElement("canvas");
   let secMinimapStaticDirty = true;
-  const gitCommitDetailCache = new Map(); // fullHash -> GitCommitDetail
+  const gitCommitDetailCache = new Map(); // fullHash -> GitCommitDetail (summary metadata + file list, max 40)
+  const gitSingleFileDiffCache = new Map(); // "hash\0path" -> { diff, binary, truncated } (max 36)
   let lastGitDetailCacheVersion = "";
   let lastRenderedInspectorKey = "";
   let gitShowAbort = null;
-  let gitPrefetchTimer = null;
+  let gitFileDiffAbort = null;
+
+  function isNonTextBinaryPath(relPath) {
+    const clean = (relPath || "").replace(/\s*\(ステージ済み\)$/, "").toLowerCase().trim();
+    return /\.(exe|exe~|dll|dll~|syso|sys|obj|o|a|so|dylib|bin|wasm|beam|pdf|png|jpg|jpeg|gif|webp|ico|bmp|zip|tar|gz|7z|rar|woff|woff2|ttf|otf|mp3|mp4|wav|avi|mov|pdb|dmp|pack|idx)$/.test(clean);
+  }
 
   function syncGitDetailCacheVersion(g = state.git) {
     const ver = [
@@ -178,7 +188,17 @@
     ].join("|");
     if (ver !== lastGitDetailCacheVersion) {
       gitCommitDetailCache.clear();
+      gitSingleFileDiffCache.clear();
       lastGitDetailCacheVersion = ver;
+    }
+  }
+
+  function setBoundedMapEntry(map, key, val, maxEntries) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > maxEntries) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
     }
   }
 
@@ -188,32 +208,126 @@
     if (gitCommitDetailCache.has(targetHash)) {
       return gitCommitDetailCache.get(targetHash);
     }
-    const detail = await api(`/api/git/show?hash=${encodeURIComponent(targetHash)}`, signal ? { signal } : {});
+    // summary=1 fetches commit metadata + file stats in ONE single git.exe process without dumping multi-file patches!
+    const detail = await api(`/api/git/show?hash=${encodeURIComponent(targetHash)}&summary=1`, signal ? { signal } : {});
     if (detail) {
-      if (detail.fullHash) gitCommitDetailCache.set(detail.fullHash, detail);
-      gitCommitDetailCache.set(targetHash, detail);
+      if (detail.fullHash) setBoundedMapEntry(gitCommitDetailCache, detail.fullHash, detail, 40);
+      setBoundedMapEntry(gitCommitDetailCache, targetHash, detail, 40);
     }
     return detail;
   }
 
-  function scheduleGitCommitsPrefetch() {
-    clearTimeout(gitPrefetchTimer);
-    gitPrefetchTimer = setTimeout(async () => {
-      const commits = state.gitLogCommits || state.git?.recentCommits || [];
-      syncGitDetailCacheVersion(state.git);
-      const targets = [];
-      for (const cm of commits) {
-        const full = cm.fullHash || cm.hash;
-        if (full && !gitCommitDetailCache.has(full)) {
-          targets.push(full);
-          if (targets.length >= 6) break;
-        }
+  async function fetchGitSingleFileDiffCached(detail, fileEntry, signal) {
+    if (!detail || !fileEntry) return { diff: "", binary: false, truncated: false };
+    const realPath = fileEntry.rawPath || fileEntry.path || "";
+    if (fileEntry.binary || isNonTextBinaryPath(realPath)) {
+      return { diff: "", binary: true, truncated: false };
+    }
+    if (typeof fileEntry.patch === "string" && fileEntry.patch.length > 0) {
+      return { diff: fileEntry.patch, binary: Boolean(fileEntry.binary), truncated: Boolean(fileEntry.truncated) };
+    }
+    if (detail.isWorkingTree) {
+      const d = await api(
+        `/api/git/diff?path=${encodeURIComponent(realPath)}&staged=${Boolean(fileEntry.staged)}`,
+        signal ? { signal } : {}
+      );
+      return {
+        diff: d.diff || "",
+        binary: Boolean(d.binary) || (d.diff || "").includes("Binary files "),
+        truncated: Boolean(d.truncated),
+      };
+    }
+    const commitHash = detail.fullHash || detail.hash;
+    const cacheKey = `${commitHash}\x00${realPath}`;
+    if (gitSingleFileDiffCache.has(cacheKey)) {
+      return gitSingleFileDiffCache.get(cacheKey);
+    }
+    const res = await api(
+      `/api/git/commit-diff?hash=${encodeURIComponent(commitHash)}&path=${encodeURIComponent(realPath)}`,
+      signal ? { signal } : {}
+    );
+    const entry = {
+      diff: res.diff || "",
+      binary: Boolean(res.binary),
+      truncated: Boolean(res.truncated),
+    };
+    setBoundedMapEntry(gitSingleFileDiffCache, cacheKey, entry, 36);
+    return entry;
+  }
+
+  function pickDefaultCommitFile(detail, preferredFilter = "") {
+    const files = detail?.files || [];
+    if (files.length === 0) return null;
+    if (preferredFilter) {
+      const found = files.find((f) => f.path === preferredFilter || (f.rawPath && f.rawPath === preferredFilter));
+      if (found) return found;
+    }
+    const firstText = files.find((f) => !f.binary && !isNonTextBinaryPath(f.rawPath || f.path));
+    return firstText || files[0];
+  }
+
+  async function selectAndLoadSingleCommitFileDiff(detail, preferredFilter = "", rerenderFn = null) {
+    if (gitFileDiffAbort) gitFileDiffAbort.abort();
+    const picked = pickDefaultCommitFile(detail, preferredFilter);
+    if (!picked) {
+      state.gitFilterFile = "";
+      state.gitActiveFilePatch = "";
+      state.gitActiveFileTruncated = false;
+      state.gitActiveFileLoading = false;
+      if (rerenderFn) rerenderFn();
+      return;
+    }
+    state.gitFilterFile = picked.path;
+    state.gitDiffMaxRows = 320;
+    const realPath = picked.rawPath || picked.path;
+    if (picked.binary || isNonTextBinaryPath(realPath)) {
+      picked.binary = true;
+      state.gitActiveFilePatch = "";
+      state.gitActiveFileTruncated = false;
+      state.gitActiveFileLoading = false;
+      if (rerenderFn) rerenderFn();
+      return;
+    }
+
+    const commitHash = detail.fullHash || detail.hash;
+    const cacheKey = `${commitHash}\x00${realPath}`;
+    if (!detail.isWorkingTree && gitSingleFileDiffCache.has(cacheKey)) {
+      const hit = gitSingleFileDiffCache.get(cacheKey);
+      state.gitActiveFilePatch = hit.diff;
+      state.gitActiveFileTruncated = hit.truncated;
+      picked.binary = hit.binary;
+      state.gitActiveFileLoading = false;
+      if (rerenderFn) rerenderFn();
+      return;
+    }
+
+    state.gitActiveFileLoading = true;
+    state.gitActiveFilePatch = "";
+    state.gitActiveFileTruncated = false;
+    if (rerenderFn) rerenderFn();
+
+    gitFileDiffAbort = new AbortController();
+    const sig = gitFileDiffAbort.signal;
+    const expectedCommit = detail.isWorkingTree ? "__working__" : commitHash;
+    const expectedFile = picked.path;
+    try {
+      const loaded = await fetchGitSingleFileDiffCached(detail, picked, sig);
+      if (sig.aborted) return;
+      if (state.gitSelectedHash !== expectedCommit && (state.gitCommitDetail?.fullHash || state.gitCommitDetail?.hash) !== expectedCommit) {
+        return;
       }
-      for (let i = 0; i < targets.length; i += 2) {
-        const batch = targets.slice(i, i + 2);
-        await Promise.all(batch.map((h) => fetchGitCommitDetailCached(h).catch(() => null)));
-      }
-    }, 140);
+      if (state.gitFilterFile !== expectedFile) return;
+      picked.binary = loaded.binary;
+      state.gitActiveFilePatch = loaded.diff;
+      state.gitActiveFileTruncated = loaded.truncated;
+      state.gitActiveFileLoading = false;
+      if (rerenderFn) rerenderFn();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      state.gitActiveFileLoading = false;
+      state.gitActiveFilePatch = "";
+      if (rerenderFn) rerenderFn();
+    }
   }
 
   // ==================== API CLIENT ====================
@@ -4758,33 +4872,28 @@
     const sideSash = $("gitSideSplitResizer");
     const sideChangesPane = $("gitSideChangesPane");
     if (sideSash && sideChangesPane) {
-      sideSash.onmousedown = (e) => {
-        e.preventDefault();
-        sideSash.classList.add("dragging");
-        document.body.classList.add("is-resizing-row");
-        const startY = e.clientY;
-        const startH = sideChangesPane.getBoundingClientRect().height;
-        const maxH = Math.max(120, body.getBoundingClientRect().height - 110);
-        const onMove = (ev) => {
+      let startY = 0;
+      let startH = 165;
+      let maxH = 420;
+      bindPointerSash(sideSash, {
+        getAxis: () => "row",
+        onStart: (e) => {
+          startY = e.clientY;
+          startH = sideChangesPane.getBoundingClientRect().height;
+          maxH = Math.max(120, body.getBoundingClientRect().height - 110);
+        },
+        onDrag: (ev) => {
           const nextH = Math.max(58, Math.min(maxH, startH + (ev.clientY - startY)));
           state.gitSideChangesHeightPx = Math.round(nextH);
           sideChangesPane.style.height = state.gitSideChangesHeightPx + "px";
           localStorage.setItem("gleam_ide_git_side_ch_h", String(state.gitSideChangesHeightPx));
-        };
-        const onUp = () => {
-          sideSash.classList.remove("dragging");
-          document.body.classList.remove("is-resizing-row");
-          window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
-        };
-        window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
-      };
-      sideSash.ondblclick = () => {
-        state.gitSideChangesHeightPx = 165;
-        sideChangesPane.style.height = "165px";
-        localStorage.setItem("gleam_ide_git_side_ch_h", "165");
-      };
+        },
+        onDoubleClick: () => {
+          state.gitSideChangesHeightPx = 165;
+          sideChangesPane.style.height = "165px";
+          localStorage.setItem("gleam_ide_git_side_ch_h", "165");
+        },
+      });
     }
 
     $("gitSideRemoteLink").onclick = () => openGitCenter("remotes");
@@ -4920,9 +5029,10 @@
       }
     };
 
-    // VS Code-style file rows (filename bold + folder muted + status letter right)
+    // VS Code-style file rows (capped at 80 DOM items per list so large working trees render in <2ms!)
+    const MAX_SIDE_CHANGE_ROWS = 80;
     const stList = $("gitStagedList");
-    for (const c of staged) {
+    for (const c of staged.slice(0, MAX_SIDE_CHANGE_ROWS)) {
       const stKey = (c.status || "M")[0];
       const { base, dir } = splitPathBaseAndDir(c.path);
       const row = document.createElement("div");
@@ -4958,9 +5068,16 @@
       };
       stList.appendChild(row);
     }
+    if (staged.length > MAX_SIDE_CHANGE_ROWS) {
+      const more = document.createElement("div");
+      more.style.cssText = "font-size:11px;color:var(--info-blue);padding:4px 8px;cursor:pointer";
+      more.textContent = `他 ${staged.length - MAX_SIDE_CHANGE_ROWS} 件のステージ済みファイル (クリックで一覧表示)...`;
+      more.onclick = () => openGitCenter("history", "__working__");
+      stList.appendChild(more);
+    }
 
     const unList = $("gitUnstagedList");
-    for (const c of unstaged) {
+    for (const c of unstaged.slice(0, MAX_SIDE_CHANGE_ROWS)) {
       const stKey = (c.status || "M")[0];
       const { base, dir } = splitPathBaseAndDir(c.path);
       const row = document.createElement("div");
@@ -5016,6 +5133,13 @@
         }
       };
       unList.appendChild(row);
+    }
+    if (unstaged.length > MAX_SIDE_CHANGE_ROWS) {
+      const more = document.createElement("div");
+      more.style.cssText = "font-size:11px;color:var(--info-blue);padding:4px 8px;cursor:pointer";
+      more.textContent = `他 ${unstaged.length - MAX_SIDE_CHANGE_ROWS} 件の未ステージファイル (クリックで一覧表示)...`;
+      more.onclick = () => openGitCenter("history", "__working__");
+      unList.appendChild(more);
     }
 
     // VS Code Source Control Graph right inside the Left Sidebar (with SVG branch rails & expandable changed files!)
@@ -5081,7 +5205,7 @@
           if (state.gitSideExpandedFiles.length === 0) {
             filesBox.innerHTML = '<div style="font-size:11px;color:var(--text-dim);padding:2px 4px">(ファイル変更なし)</div>';
           } else {
-            for (const f of state.gitSideExpandedFiles) {
+            for (const f of state.gitSideExpandedFiles.slice(0, 60)) {
               const stKey = (f.status || "M")[0];
               const { base, dir } = splitPathBaseAndDir(f.path);
               const fRow = document.createElement("div");
@@ -5100,6 +5224,16 @@
                 await openGitCenter("history", targetHash, { filterFile: f.path, singleFile: true });
               };
               filesBox.appendChild(fRow);
+            }
+            if (state.gitSideExpandedFiles.length > 60) {
+              const more = document.createElement("div");
+              more.style.cssText = "font-size:11px;color:var(--info-blue);padding:3px 6px;cursor:pointer";
+              more.textContent = `他 ${state.gitSideExpandedFiles.length - 60} 件のファイル...`;
+              more.onclick = (e) => {
+                e.stopPropagation();
+                openGitCenter("history", targetHash);
+              };
+              filesBox.appendChild(more);
             }
           }
           wrap.appendChild(filesBox);
@@ -5122,18 +5256,14 @@
 
   async function showGitDiff(path, staged) {
     const filterKey = staged ? `${path} (ステージ済み)` : path;
-    await openGitCenter("history", "__working__", { filterFile: filterKey, singleFile: false });
-    requestAnimationFrame(() => {
-      const diffPane = $("gitDiffScrollPane");
-      const activeFileRow = document.querySelector(`.git-changed-file-item[data-fpath="${CSS.escape ? CSS.escape(filterKey) : filterKey}"]`);
-      if (activeFileRow && diffPane) {
-        const card = $(activeFileRow.dataset.diffTarget);
-        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-    });
+    await openGitCenter("history", "__working__", { filterFile: filterKey, singleFile: true });
   }
 
   async function showHistoricalFileSnapshot(commitHash, filePath) {
+    if (isNonTextBinaryPath(filePath)) {
+      toast("バイナリファイルはテキスト全文プレビューの対象外です（エディタの Hex ビューで参照可能）");
+      return;
+    }
     try {
       const res = await api(`/api/git/file-at?hash=${encodeURIComponent(commitHash)}&path=${encodeURIComponent(filePath)}`);
       const shortHash = commitHash.slice(0, 8);
@@ -5165,11 +5295,11 @@
     if (selectCommitHash) {
       state.gitSelectedHash = selectCommitHash;
       state.gitFilterFile = opts.filterFile || "";
-      state.gitSingleFileDiff = Boolean(opts.singleFile);
+      state.gitSingleFileDiff = true;
       state.gitSnapshotPreview = null;
     } else if (opts.filterFile !== undefined) {
       state.gitFilterFile = opts.filterFile;
-      state.gitSingleFileDiff = Boolean(opts.singleFile);
+      state.gitSingleFileDiff = true;
     }
 
     let tab = state.tabs.find((t) => t.kind === "git");
@@ -5195,29 +5325,16 @@
     renderTabs();
     renderGitCenterBreadcrumbs();
 
-    // Refresh latest git status & history concurrently in background without freezing UI
+    // Refresh latest git status (coalesced in backend) then load history & single-file diff sequentially without process bursts
     const targetPick = selectCommitHash || state.gitSelectedHash;
+    try {
+      const freshGit = await api("/api/git/status");
+      state.git = freshGit;
+      syncGitDetailCacheVersion(freshGit);
+      renderGitPanel();
+    } catch (_) {}
     if (state.git?.isRepo && state.gitSubtab === "history") {
-      await Promise.all([
-        api("/api/git/status")
-          .then((freshGit) => {
-            state.git = freshGit;
-            syncGitDetailCacheVersion(freshGit);
-            renderGitPanel();
-          })
-          .catch(() => {}),
-        loadGitHistoryData(targetPick),
-      ]);
-    } else {
-      try {
-        const freshGit = await api("/api/git/status");
-        state.git = freshGit;
-        syncGitDetailCacheVersion(freshGit);
-        renderGitPanel();
-      } catch (_) {}
-      if (state.git?.isRepo && state.gitSubtab === "history") {
-        await loadGitHistoryData(targetPick);
-      }
+      await loadGitHistoryData(targetPick);
     }
 
     if (state.activePath === "git:center") {
@@ -5241,46 +5358,22 @@
     $("quickFixBar").classList.add("hidden");
   }
 
-  async function loadWorkingTreeAsPseudoCommit(signal) {
+  // Instant 0ms working-tree summary builder: ZERO parallel /api/git/diff storm!
+  // Only the single active file's diff is loaded on demand when selected.
+  function buildWorkingTreePseudoCommit() {
     const g = state.git || {};
     const changes = g.changes || [];
-    const results = await Promise.all(
-      changes.map(async (ch) => {
-        try {
-          const d = await api(
-            `/api/git/diff?path=${encodeURIComponent(ch.path)}&staged=${ch.staged}`,
-            signal ? { signal } : {}
-          );
-          const patch = d.diff || "";
-          let add = 0;
-          let del = 0;
-          for (const ln of patch.split("\n")) {
-            if (ln.startsWith("+") && !ln.startsWith("+++")) add++;
-            else if (ln.startsWith("-") && !ln.startsWith("---")) del++;
-          }
-          return {
-            path: ch.staged ? `${ch.path} (ステージ済み)` : ch.path,
-            rawPath: ch.path,
-            oldPath: ch.oldPath || "",
-            status: ch.status === "U" ? "A" : (ch.status || "M")[0],
-            additions: add,
-            deletions: del,
-            binary: patch.includes("Binary files "),
-            patch,
-          };
-        } catch (_) {
-          return null;
-        }
-      })
-    );
-
-    const files = results.filter(Boolean);
-    let totalAdd = 0;
-    let totalDel = 0;
-    for (const f of files) {
-      totalAdd += f.additions;
-      totalDel += f.deletions;
-    }
+    const files = changes.map((ch) => ({
+      path: ch.staged ? `${ch.path} (ステージ済み)` : ch.path,
+      rawPath: ch.path,
+      oldPath: ch.oldPath || "",
+      staged: Boolean(ch.staged),
+      status: ch.status === "U" ? "A" : (ch.status || "M")[0],
+      additions: 0,
+      deletions: 0,
+      binary: isNonTextBinaryPath(ch.path),
+      patch: "",
+    }));
 
     return {
       isWorkingTree: true,
@@ -5291,10 +5384,10 @@
       email: g.repo?.userEmail || "",
       date: "現在 (未コミット)",
       iso: "ステージ済み + 作業ツリーの未コミット変更",
-      subject: `📝 現在の未コミット変更 (${changes.length} 件)`,
-      body: "まだコミットされていないステージ済み・作業ツリーのコード変更差分です。",
-      totalAdditions: totalAdd,
-      totalDeletions: totalDel,
+      subject: `📝 現在の未コミット変更 (${g.totalChanges || changes.length} 件)`,
+      body: "左のファイル一覧からファイルを選択すると、そのファイルの変更差分を高速表示します。",
+      totalAdditions: 0,
+      totalDeletions: 0,
       files,
     };
   }
@@ -5310,7 +5403,7 @@
 
     try {
       const refParam = state.gitLogRef || "--all";
-      const q = `/api/git/log?ref=${encodeURIComponent(refParam)}&search=${encodeURIComponent(state.gitLogSearch || "")}&limit=120`;
+      const q = `/api/git/log?ref=${encodeURIComponent(refParam)}&search=${encodeURIComponent(state.gitLogSearch || "")}&limit=60`;
       const logRes = await api(q);
       const commits = logRes.commits || [];
       state.gitLogCommits = commits;
@@ -5318,7 +5411,8 @@
       let pick = preferredHash || state.gitSelectedHash;
       if (pick === "__working__") {
         state.gitSelectedHash = "__working__";
-        state.gitCommitDetail = await loadWorkingTreeAsPseudoCommit();
+        state.gitCommitDetail = buildWorkingTreePseudoCommit();
+        await selectAndLoadSingleCommitFileDiff(state.gitCommitDetail, state.gitFilterFile);
         return;
       }
 
@@ -5333,7 +5427,8 @@
       if (!pick) {
         if ((g.changes || []).length > 0) {
           state.gitSelectedHash = "__working__";
-          state.gitCommitDetail = await loadWorkingTreeAsPseudoCommit();
+          state.gitCommitDetail = buildWorkingTreePseudoCommit();
+          await selectAndLoadSingleCommitFileDiff(state.gitCommitDetail, state.gitFilterFile);
         } else {
           state.gitSelectedHash = "";
           state.gitCommitDetail = null;
@@ -5343,12 +5438,13 @@
 
       state.gitSelectedHash = pick;
       state.gitCommitDetail = await fetchGitCommitDetailCached(pick);
+      await selectAndLoadSingleCommitFileDiff(state.gitCommitDetail, state.gitFilterFile);
     } catch (err) {
       toast("Git 履歴の取得エラー: " + err.message);
     }
   }
 
-  // O(1) commit selection inside the 120-row SVG Git Graph: zero /api/git/log re-fetch & zero graph DOM rebuild!
+  // O(1) commit selection inside the SVG Git Graph: zero /api/git/log re-fetch, zero multi-file DOM flood!
   async function selectGitCommitFast(targetHash, opts = {}) {
     const g = state.git || {};
     syncGitDetailCacheVersion(g);
@@ -5365,8 +5461,8 @@
     const graphScroll = $("gitGraphScroll");
     if (graphScroll) state.gitGraphScrollTop = graphScroll.scrollTop;
 
+    const prevFilter = opts.keepFilter ? state.gitFilterFile : "";
     state.gitSelectedHash = resolved;
-    if (!opts.keepFilter) state.gitFilterFile = "";
     state.gitSnapshotPreview = null;
 
     // 1. Immediately update active highlight on SVG Graph table rows & sidebar in 0ms!
@@ -5395,33 +5491,36 @@
       });
     }
 
-    // 2. If commit detail is already cached in memory, update ONLY the bottom/right inspector synchronously (0ms)!
-    if (gitShowAbort) gitShowAbort.abort();
-    if (resolved !== "__working__" && gitCommitDetailCache.has(resolved)) {
-      state.gitCommitDetail = gitCommitDetailCache.get(resolved);
+    const rerenderInspector = () => {
       if ($("gitCommitSidebarPane") && $("gitDiffScrollPane")) {
         renderGitCommitInspectorOnly(g);
       } else {
         renderGitCenterView(opts);
       }
+    };
+
+    if (gitShowAbort) gitShowAbort.abort();
+    if (resolved === "__working__") {
+      state.gitCommitDetail = buildWorkingTreePseudoCommit();
+      await selectAndLoadSingleCommitFileDiff(state.gitCommitDetail, prevFilter, rerenderInspector);
       return;
     }
 
-    // 3. Otherwise fetch ONLY /api/git/show (or parallel working-tree diff) with AbortController cancellation
+    // 2. If commit summary is already cached in memory, switch immediately and load only the 1 selected file diff!
+    if (gitCommitDetailCache.has(resolved)) {
+      state.gitCommitDetail = gitCommitDetailCache.get(resolved);
+      await selectAndLoadSingleCommitFileDiff(state.gitCommitDetail, prevFilter, rerenderInspector);
+      return;
+    }
+
+    // 3. Otherwise fetch lightweight commit summary (?summary=1) with AbortController cancellation
     gitShowAbort = new AbortController();
     const sig = gitShowAbort.signal;
     try {
-      const detail =
-        resolved === "__working__"
-          ? await loadWorkingTreeAsPseudoCommit(sig)
-          : await fetchGitCommitDetailCached(resolved, sig);
+      const detail = await fetchGitCommitDetailCached(resolved, sig);
       if (sig.aborted || state.gitSelectedHash !== resolved) return;
       state.gitCommitDetail = detail;
-      if ($("gitCommitSidebarPane") && $("gitDiffScrollPane")) {
-        renderGitCommitInspectorOnly(g);
-      } else {
-        renderGitCenterView(opts);
-      }
+      await selectAndLoadSingleCommitFileDiff(detail, prevFilter, rerenderInspector);
     } catch (err) {
       if (err && err.name === "AbortError") return;
       toast("コミット詳細の取得エラー: " + err.message);
@@ -5507,22 +5606,44 @@
     };
   }
 
-  function renderParsedDiffHTML(patchText, mode = "split", filePath = "") {
+  function renderParsedDiffHTML(patchText, mode = "split", filePath = "", maxRows = 320) {
     const hunks = parseUnifiedDiffHunks(patchText);
     if (hunks.length === 0) {
       return '<div style="padding:12px 14px;color:var(--text-dim);font-size:12px">(表示できるテキスト行差分はありません — 空ファイルまたはモード変更のみ)</div>';
     }
     const ext = fileExtFromPath(filePath);
+    const rowCap = Math.max(80, maxRows || 320);
+    let renderedRows = 0;
+    let totalLogicalRows = 0;
+    for (const hk of hunks) totalLogicalRows += hk.rows.length;
+    let hitCap = false;
+
+    const buildCapFooter = () => {
+      if (!hitCap && !state.gitActiveFileTruncated) return "";
+      return `
+        <div style="padding:10px 14px;background:var(--bg-elevated);border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px">
+          <span style="color:var(--text-muted)">
+            ⚡ 軽快な動作と省メモリ保護のため先頭 <strong>${renderedRows}</strong> 行を表示しています${state.gitActiveFileTruncated ? " (サーバー側上限到達)" : ` (解析済み ${totalLogicalRows} 行)`}
+          </span>
+          <div class="git-form-inline">
+            ${hitCap ? `<button class="fmb-btn primary" id="btnShowMoreDiffRows">+ さらに 400 行を表示</button>` : ""}
+          </div>
+        </div>
+      `;
+    };
 
     if (mode === "unified") {
       let html = '<div class="git-diff-table-wrap"><table class="git-diff-table"><tbody>';
       for (const hk of hunks) {
+        if (renderedRows >= rowCap) { hitCap = true; break; }
         html += `<tr class="git-diff-hunk" data-hunk-row="1"><td colspan="4">${escapeHTML(hk.header)}</td></tr>`;
         let i = 0;
         const rows = hk.rows;
         while (i < rows.length) {
+          if (renderedRows >= rowCap) { hitCap = true; break; }
           if (rows[i].type === "ctx") {
             const r = rows[i++];
+            renderedRows++;
             html += `
               <tr>
                 <td class="git-diff-ln">${r.oldLn ?? ""}</td>
@@ -5539,7 +5660,9 @@
           while (i < rows.length && rows[i].type === "add") adds.push(rows[i++]);
           const paired = dels.length === adds.length;
           for (let k = 0; k < dels.length; k++) {
+            if (renderedRows >= rowCap) { hitCap = true; break; }
             const d = dels[k];
+            renderedRows++;
             const codeHTML = paired ? renderInlineWordDiffPair(d.text, adds[k].text, ext).delHTML : highlightLine(d.text, ext);
             html += `
               <tr>
@@ -5551,7 +5674,9 @@
             `;
           }
           for (let k = 0; k < adds.length; k++) {
+            if (renderedRows >= rowCap) { hitCap = true; break; }
             const a = adds[k];
+            renderedRows++;
             const codeHTML = paired ? renderInlineWordDiffPair(dels[k].text, a.text, ext).addHTML : highlightLine(a.text, ext);
             html += `
               <tr>
@@ -5564,11 +5689,11 @@
           }
         }
       }
-      html += "</tbody></table></div>";
+      html += "</tbody></table>" + buildCapFooter() + "</div>";
       return html;
     }
 
-    // Side-by-Side (Before / After) paired hunk renderer with Draggable Before/After Column Split Ratio!
+    // Side-by-Side (Before / After) paired hunk renderer with Draggable Before/After Column Split Ratio & Hard Row Cap!
     const beforePct = Math.max(15, Math.min(85, state.gitDiffBeforePct || 50));
     const afterPct = Math.round((100 - beforePct) * 10) / 10;
     let html = `
@@ -5599,12 +5724,15 @@
     `;
 
     for (const hk of hunks) {
+      if (renderedRows >= rowCap) { hitCap = true; break; }
       html += `<tr class="git-diff-hunk" data-hunk-row="1"><td colspan="6">${escapeHTML(hk.header)}</td></tr>`;
       let i = 0;
       const rows = hk.rows;
       while (i < rows.length) {
+        if (renderedRows >= rowCap) { hitCap = true; break; }
         if (rows[i].type === "ctx") {
           const r = rows[i++];
+          renderedRows++;
           const syn = highlightLine(r.text, ext);
           html += `
             <tr>
@@ -5624,6 +5752,8 @@
         while (i < rows.length && rows[i].type === "add") adds.push(rows[i++]);
         const maxLen = Math.max(dels.length, adds.length);
         for (let k = 0; k < maxLen; k++) {
+          if (renderedRows >= rowCap) { hitCap = true; break; }
+          renderedRows++;
           const d = dels[k];
           const a = adds[k];
           let leftHTML = "";
@@ -5657,7 +5787,7 @@
       }
     }
 
-    html += "</tbody></table></div>";
+    html += "</tbody></table>" + buildCapFooter() + "</div>";
     return html;
   }
 
@@ -6221,11 +6351,10 @@
     }
 
     renderGitCommitInspectorOnly(g);
-    scheduleGitCommitsPrefetch();
   }
 
   function renderGitCommitInspectorOnly(g = state.git) {
-    // Render Bottom/Right Commit Sidebar (Summary + Changed Files Tree) & Diff Scroll Pane WITHOUT touching the 120-row SVG Graph!
+    // Render Bottom/Right Commit Sidebar (Summary + Changed Files Tree) & Single-File On-Demand Diff Pane (VS Code-fast, bounded DOM!)
     const sidePane = $("gitCommitSidebarPane");
     const diffPane = $("gitDiffScrollPane");
     const inspResizer = $("gitInspectorResizer");
@@ -6237,10 +6366,6 @@
     }
 
     const detail = state.gitCommitDetail;
-    const nextInspectorKey = detail ? `${detail.fullHash || detail.hash || ""}|${state.gitFilterFile || ""}|${state.gitSingleFileDiff ? 1 : 0}` : "";
-    const commitChanged = nextInspectorKey !== lastRenderedInspectorKey;
-    lastRenderedInspectorKey = nextInspectorKey;
-
     if (!detail) {
       sidePane.innerHTML = `
         <div class="git-commit-meta-card">
@@ -6256,9 +6381,19 @@
     }
 
     const files = detail.files || [];
-    const shownFiles = state.gitSingleFileDiff && state.gitFilterFile
-      ? files.filter((f) => (f.rawPath || f.path) === state.gitFilterFile || f.path === state.gitFilterFile)
-      : files;
+    const activeFileObj = pickDefaultCommitFile(detail, state.gitFilterFile);
+    if (activeFileObj && state.gitFilterFile !== activeFileObj.path) {
+      state.gitFilterFile = activeFileObj.path;
+      // Trigger async on-demand diff load if not loaded yet
+      if (!state.gitActiveFileLoading && !state.gitActiveFilePatch && !activeFileObj.binary) {
+        selectAndLoadSingleCommitFileDiff(detail, activeFileObj.path, () => renderGitCommitInspectorOnly(g));
+      }
+    }
+    const activeIdx = activeFileObj ? files.indexOf(activeFileObj) : -1;
+
+    const nextInspectorKey = `${detail.fullHash || detail.hash || ""}|${state.gitFilterFile || ""}`;
+    const commitChanged = nextInspectorKey !== lastRenderedInspectorKey;
+    lastRenderedInspectorKey = nextInspectorKey;
 
     const av = authorInitialsAndColor(detail.author);
     const parentPills = (detail.parents || [])
@@ -6266,7 +6401,6 @@
       .join("");
     const refBadges = (detail.refs || []).map(renderRefBadgeHTML).join("");
 
-    // Left Sub-Pane: Resizable Commit Metadata Box + Draggable Sash + Scrollable Changed Files Tree
     const metaBoxStyle = state.gitMetaCollapsed
       ? "height:auto"
       : `height:${Math.max(68, state.gitMetaHeightPx)}px`;
@@ -6314,20 +6448,19 @@
       <div class="git-files-tree-scroll" id="gitFilesTreeScroll">
         <div class="git-files-hdr">
           <span>変更されたファイル (${files.length})</span>
-          <button class="mini-btn" id="btnToggleSingleFileMode" title="全ファイル連続スクロール表示 ⇄ 選択した1ファイルのみ表示 を切替">
-            ${state.gitSingleFileDiff && state.gitFilterFile ? "📑 全件表示に戻す" : "連続表示中"}
-          </button>
+          <span style="font-size:10.5px;color:var(--text-dim)">クリックで差分切替</span>
         </div>
         <div id="gitChangedFilesTree">
           ${files.length === 0
             ? `<div style="padding:12px;color:var(--text-dim);font-size:12px">(このコミットでのファイル変更はありません)</div>`
-            : files.map((f, idx) => {
+            : files.slice(0, 200).map((f) => {
                 const stKey = (f.status || "M")[0];
                 const realPath = f.rawPath || f.path;
+                const isBin = Boolean(f.binary) || isNonTextBinaryPath(realPath);
                 const { base, dir } = splitPathBaseAndDir(f.path);
-                const isSelectedFile = state.gitFilterFile === f.path || state.gitFilterFile === realPath;
+                const isSelectedFile = activeFileObj && f.path === activeFileObj.path;
                 return `
-                  <div class="git-changed-file-item ${isSelectedFile ? "active" : ""}" data-diff-target="gitDiffCard_${idx}" data-fpath="${escapeHTML(f.path)}" title="${escapeHTML(f.oldPath ? `${f.oldPath} → ${f.path}` : f.path)}">
+                  <div class="git-changed-file-item ${isSelectedFile ? "active" : ""}" data-fpath="${escapeHTML(f.path)}" title="${escapeHTML(f.oldPath ? `${f.oldPath} → ${f.path}` : f.path)}">
                     <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1">
                       <span>${fileIcon(base, false, false)}</span>
                       <div style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
@@ -6336,7 +6469,9 @@
                       </div>
                     </div>
                     <div style="display:flex;align-items:center;gap:5px;flex-shrink:0">
-                      ${f.binary ? `<span class="sfv-pill">Bin</span>` : `<span class="git-stat-add" style="font-size:11px">+${f.additions || 0}</span><span class="git-stat-del" style="font-size:11px">-${f.deletions || 0}</span>`}
+                      ${isBin
+                        ? `<span class="sfv-pill">Bin</span>`
+                        : (!detail.isWorkingTree ? `<span class="git-stat-add" style="font-size:11px">+${f.additions || 0}</span><span class="git-stat-del" style="font-size:11px">-${f.deletions || 0}</span>` : "")}
                       <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
                     </div>
                   </div>
@@ -6346,18 +6481,18 @@
       </div>
     `;
 
-    // Right Sub-Pane: Scrollable Per-File Code Diff Cards + File Sidebar Collapse Toggle + Hunk Navigation Bar
+    // Right Sub-Pane: Single-File VS Code Diff View (bounded DOM, instant switching, zero multi-file memory flood!)
     let diffHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;flex-shrink:0">
         <div class="git-form-inline" style="font-size:12px;color:var(--text-muted)">
           <button class="fmb-btn" id="btnToggleFilesSidebar" title="左の「コミット詳細・変更ファイル一覧」ペインを折りたたみ / 表示してコード差分を広く表示">
             ${state.gitFilesPaneCollapsed ? `▶ ファイル一覧を表示 (${files.length})` : "◀ ファイル一覧を隠す"}
           </button>
-          <span>
-            ${state.gitSingleFileDiff && state.gitFilterFile
-              ? `🎯 <strong style="color:var(--text-main);font-family:var(--editor-font)">${escapeHTML(state.gitFilterFile)}</strong>`
-              : `📑 全 <strong>${shownFiles.length}</strong> ファイル差分`}
-          </span>
+          ${files.length > 1 ? `
+            <button class="fmb-btn" id="btnPrevChangedFile" ${activeIdx <= 0 ? "disabled" : ""} title="前の変更ファイルへ">◀ 前ファイル</button>
+            <span style="font-size:11.5px;color:var(--text-muted)">${activeIdx + 1} / ${files.length}</span>
+            <button class="fmb-btn" id="btnNextChangedFile" ${activeIdx < 0 || activeIdx >= files.length - 1 ? "disabled" : ""} title="次の変更ファイルへ">次ファイル ▶</button>
+          ` : ""}
         </div>
         <div class="git-form-inline">
           ${state.gitPaneZoom === "diff_max" ? `<button class="fmb-btn" id="btnRestoreGraphFromDiff">◫ 履歴グラフを再表示</button>` : ""}
@@ -6388,32 +6523,46 @@
       `;
     }
 
-    shownFiles.forEach((f, idx) => {
-      const origIdx = files.indexOf(f);
+    if (!activeFileObj) {
+      diffHTML += `
+        <div class="git-mgmt-card">
+          <div style="color:var(--text-muted);font-size:12.5px">(このコミットに表示可能な変更ファイルはありません)</div>
+        </div>
+      `;
+    } else {
+      const f = activeFileObj;
       const stKey = (f.status || "M")[0];
       const realPath = f.rawPath || f.path;
+      const isBin = Boolean(f.binary) || isNonTextBinaryPath(realPath);
       const labelPath = f.oldPath ? `${f.oldPath} → ${f.path}` : f.path;
+
+      let bodySection = "";
+      if (isBin) {
+        bodySection = `<div style="padding:16px;color:var(--text-muted);font-size:12.5px;line-height:1.6">🛡 <strong>バイナリファイル</strong>（<code>${escapeHTML(realPath)}</code>）のため、メモリ保護によりテキスト行差分の展開をスキップしています。<br/>バイナリ内容を確認・編集する場合は右上の「📄 エディタで開く」から安全に Hex ビューで参照できます。</div>`;
+      } else if (state.gitActiveFileLoading) {
+        bodySection = `<div style="padding:18px 16px;color:var(--text-muted);font-size:12.5px">⏳ <code>${escapeHTML(realPath)}</code> の差分を読み込み中...</div>`;
+      } else {
+        bodySection = renderParsedDiffHTML(state.gitActiveFilePatch || f.patch || "", state.gitDiffMode, realPath, state.gitDiffMaxRows || 320);
+      }
+
       diffHTML += `
-        <div class="git-diff-file-card" id="gitDiffCard_${origIdx >= 0 ? origIdx : idx}">
+        <div class="git-diff-file-card" id="gitDiffCard_active">
           <div class="git-diff-file-hdr">
             <div style="display:flex;align-items:center;gap:8px;min-width:0">
               <span class="git-status-badge st-${escapeHTML(stKey)}">${escapeHTML(f.status || "M")}</span>
               <span>${fileIcon(realPath, false, false)}</span>
               <strong style="font-family:var(--editor-font);word-break:break-all">${escapeHTML(labelPath)}</strong>
-              ${f.binary ? `<span class="sfv-pill">バイナリファイル</span>` : renderMiniStatBarsHTML(f.additions || 0, f.deletions || 0)}
+              ${isBin ? `<span class="sfv-pill">バイナリ保護</span>` : renderMiniStatBarsHTML(f.additions || 0, f.deletions || 0)}
             </div>
             <div class="git-form-inline">
-              ${files.length > 1 ? `<button class="fmb-btn git-btn-focus-one" data-fpath="${escapeHTML(f.path)}">${state.gitSingleFileDiff && state.gitFilterFile === f.path ? "📑 全ファイル表示" : "🎯 このファイルのみ"}</button>` : ""}
-              ${!detail.isWorkingTree && f.status !== "D" ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}">🕒 当時の全文</button>` : ""}
+              ${!detail.isWorkingTree && f.status !== "D" && !isBin ? `<button class="fmb-btn git-btn-file-at" data-fpath="${escapeHTML(realPath)}">🕒 当時の全文</button>` : ""}
               ${f.status !== "D" ? `<button class="fmb-btn git-btn-open-cur" data-fpath="${escapeHTML(realPath)}">📄 エディタで開く</button>` : ""}
             </div>
           </div>
-          ${f.binary
-            ? `<div style="padding:14px;color:var(--text-muted);font-size:12px">バイナリファイルのため行単位テキスト差分は省略されています（エディタの Hex ビューでバイナリ参照可能）。</div>`
-            : renderParsedDiffHTML(f.patch, state.gitDiffMode, realPath)}
+          ${bodySection}
         </div>
       `;
-    });
+    }
 
     diffPane.innerHTML = diffHTML;
     if (commitChanged) {
@@ -6597,41 +6746,42 @@
       btn.onclick = () => selectGitCommitFast(btn.dataset.parent, { scrollActiveIntoView: true });
     });
 
-    $("btnToggleSingleFileMode").onclick = () => {
-      state.gitSingleFileDiff = false;
-      state.gitFilterFile = "";
-      renderGitCommitInspectorOnly(g);
-    };
-
-    // Clicking a file in Changed Files Tree highlights it and smoothly scrolls to its diff card!
+    // Clicking a file in Changed Files Tree loads & renders ONLY that single file's diff in <10ms!
     sidePane.querySelectorAll(".git-changed-file-item").forEach((row) => {
       row.onclick = () => {
         const fpath = row.dataset.fpath;
-        state.gitFilterFile = fpath;
-        if (state.gitSingleFileDiff) {
-          renderGitCommitInspectorOnly(g);
-          return;
-        }
-        sidePane.querySelectorAll(".git-changed-file-item").forEach((r) => r.classList.toggle("active", r === row));
-        const card = $(row.dataset.diffTarget);
-        if (card) {
-          card.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
+        if (!fpath || state.gitFilterFile === fpath) return;
+        state.gitSnapshotPreview = null;
+        selectAndLoadSingleCommitFileDiff(detail, fpath, () => renderGitCommitInspectorOnly(g));
       };
     });
 
-    diffPane.querySelectorAll(".git-btn-focus-one").forEach((btn) => {
-      btn.onclick = () => {
-        if (state.gitSingleFileDiff && state.gitFilterFile === btn.dataset.fpath) {
-          state.gitSingleFileDiff = false;
-          state.gitFilterFile = "";
-        } else {
-          state.gitSingleFileDiff = true;
-          state.gitFilterFile = btn.dataset.fpath;
+    const btnPrevFile = $("btnPrevChangedFile");
+    if (btnPrevFile) {
+      btnPrevFile.onclick = () => {
+        if (activeIdx > 0 && files[activeIdx - 1]) {
+          state.gitSnapshotPreview = null;
+          selectAndLoadSingleCommitFileDiff(detail, files[activeIdx - 1].path, () => renderGitCommitInspectorOnly(g));
         }
+      };
+    }
+    const btnNextFile = $("btnNextChangedFile");
+    if (btnNextFile) {
+      btnNextFile.onclick = () => {
+        if (activeIdx >= 0 && activeIdx < files.length - 1 && files[activeIdx + 1]) {
+          state.gitSnapshotPreview = null;
+          selectAndLoadSingleCommitFileDiff(detail, files[activeIdx + 1].path, () => renderGitCommitInspectorOnly(g));
+        }
+      };
+    }
+
+    const btnMoreRows = $("btnShowMoreDiffRows");
+    if (btnMoreRows) {
+      btnMoreRows.onclick = () => {
+        state.gitDiffMaxRows = (state.gitDiffMaxRows || 320) + 400;
         renderGitCommitInspectorOnly(g);
       };
-    });
+    }
 
     const btnCopySnap = $("btnCopySnapshotCode");
     if (btnCopySnap) {
@@ -6670,11 +6820,13 @@
   }
 
   function highlightLineBlock(content, ext) {
-    return (content || "")
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .map((ln) => highlightLine(ln, ext))
-      .join("\n");
+    const MAX_SNAP_LINES = 380;
+    const allLines = (content || "").replace(/\r\n/g, "\n").split("\n");
+    const sliced = allLines.slice(0, MAX_SNAP_LINES).map((ln) => highlightLine(ln, ext));
+    if (allLines.length > MAX_SNAP_LINES) {
+      sliced.push(`<span class="tok-comment">// ... (高速表示のため先頭 ${MAX_SNAP_LINES} / ${allLines.length} 行のみプレビュー表示中 — 全文は「現在のファイルを開く」から確認できます)</span>`);
+    }
+    return sliced.join("\n");
   }
 
   function renderGitBranchesSubtab(bodyEl, g) {

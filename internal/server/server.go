@@ -259,6 +259,7 @@ func (s *IDEServer) registerRoutes() {
 	s.mux.HandleFunc("/api/git/revert", s.handleGitRevert)
 	s.mux.HandleFunc("/api/git/log", s.handleGitLog)
 	s.mux.HandleFunc("/api/git/show", s.handleGitShow)
+	s.mux.HandleFunc("/api/git/commit-diff", s.handleGitCommitDiff)
 	s.mux.HandleFunc("/api/git/file-at", s.handleGitFileAt)
 	s.mux.HandleFunc("/api/git/checkout", s.handleGitCheckout)
 	s.mux.HandleFunc("/api/git/branch", s.handleGitBranchOp)
@@ -835,9 +836,10 @@ func (s *IDEServer) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.ws.InvalidateGitStatusCache()
 
 	pa, cfg := s.analyzeLocked(nil, "")
-	gitSt := s.ws.GetGitStatus()
+	gitSt := s.ws.GetGitStatusContext(r.Context())
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, gitSt.FileStatusMap)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -885,7 +887,8 @@ func (s *IDEServer) handleFileRename(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	err := s.ws.Rename(req.OldPath, req.NewPath)
-	gitSt := s.ws.GetGitStatus()
+	s.ws.InvalidateGitStatusCache()
+	gitSt := s.ws.GetGitStatusContext(r.Context())
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, gitSt.FileStatusMap)
 	s.mu.Unlock()
 	if err != nil {
@@ -910,7 +913,8 @@ func (s *IDEServer) handleFileDuplicate(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	gitSt := s.ws.GetGitStatus()
+	s.ws.InvalidateGitStatusCache()
+	gitSt := s.ws.GetGitStatusContext(r.Context())
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, gitSt.FileStatusMap)
 	writeJSON(w, http.StatusOK, map[string]any{"path": filepath.ToSlash(dupPath), "tree": tree})
 }
@@ -925,8 +929,9 @@ func (s *IDEServer) handleFileDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	err := s.ws.Delete(req.Path)
+	s.ws.InvalidateGitStatusCache()
 	pa, _ := s.analyzeLocked(nil, "")
-	gitSt := s.ws.GetGitStatus()
+	gitSt := s.ws.GetGitStatusContext(r.Context())
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, gitSt.FileStatusMap)
 	s.mu.Unlock()
 	if err != nil {
@@ -1164,6 +1169,7 @@ func (s *IDEServer) handleFormat(w http.ResponseWriter, r *http.Request) {
 	if req.Save && req.Path != "" && fmtErr == nil {
 		if err := s.ws.WriteFile(req.Path, formatted); err == nil {
 			saved = true
+			s.ws.InvalidateGitStatusCache()
 			if req.Unsaved != nil {
 				delete(req.Unsaved, req.Path)
 			}
@@ -1176,7 +1182,7 @@ func (s *IDEServer) handleFormat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pa, cfg := s.analyzeLocked(req.Unsaved, "")
-	gitSt := s.ws.GetGitStatus()
+	gitSt := s.ws.GetGitStatusContext(r.Context())
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, gitSt.FileStatusMap)
 	modName := gleam.ModuleNameFromPath(req.Path)
 
@@ -1648,10 +1654,17 @@ func (s *IDEServer) handleSearchReplace(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *IDEServer) handleGitStatus(w http.ResponseWriter, r *http.Request) {
+func (s *IDEServer) currentWS() (*workspace.Manager, bool) {
 	s.mu.Lock()
-	st := s.ws.GetGitStatus()
+	ws := s.ws
+	incBuild := s.settings.IncludeBuild
 	s.mu.Unlock()
+	return ws, incBuild
+}
+
+func (s *IDEServer) handleGitStatus(w http.ResponseWriter, r *http.Request) {
+	ws, _ := s.currentWS()
+	st := ws.GetGitStatusContext(r.Context())
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -1660,11 +1673,10 @@ func (s *IDEServer) handleGitInit(w http.ResponseWriter, r *http.Request) {
 		DefaultBranch string `json:"defaultBranch"`
 	}
 	_ = decodeJSON(r, &req)
-	s.mu.Lock()
-	err := s.ws.GitInit(req.DefaultBranch)
-	st := s.ws.GetGitStatus()
-	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
-	s.mu.Unlock()
+	ws, incBuild := s.currentWS()
+	err := ws.GitInit(req.DefaultBranch)
+	st := ws.GetGitStatusContext(r.Context())
+	tree, _ := ws.Tree(incBuild, st.FileStatusMap)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1681,10 +1693,9 @@ func (s *IDEServer) handleGitConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.Lock()
-	err := s.ws.GitSetUserConfig(req.UserName, req.UserEmail)
-	st := s.ws.GetGitStatus()
-	s.mu.Unlock()
+	ws, _ := s.currentWS()
+	err := ws.GitSetUserConfig(req.UserName, req.UserEmail)
+	st := ws.GetGitStatusContext(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1738,11 +1749,10 @@ func (s *IDEServer) handleGitStage(w http.ResponseWriter, r *http.Request) {
 		All  bool   `json:"all"`
 	}
 	_ = decodeJSON(r, &req)
-	s.mu.Lock()
-	err := s.ws.GitStage(req.Path, req.All)
-	st := s.ws.GetGitStatus()
-	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
-	s.mu.Unlock()
+	ws, incBuild := s.currentWS()
+	err := ws.GitStage(req.Path, req.All)
+	st := ws.GetGitStatusContext(r.Context())
+	tree, _ := ws.Tree(incBuild, st.FileStatusMap)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1756,11 +1766,10 @@ func (s *IDEServer) handleGitUnstage(w http.ResponseWriter, r *http.Request) {
 		All  bool   `json:"all"`
 	}
 	_ = decodeJSON(r, &req)
-	s.mu.Lock()
-	err := s.ws.GitUnstage(req.Path, req.All)
-	st := s.ws.GetGitStatus()
-	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
-	s.mu.Unlock()
+	ws, incBuild := s.currentWS()
+	err := ws.GitUnstage(req.Path, req.All)
+	st := ws.GetGitStatusContext(r.Context())
+	tree, _ := ws.Tree(incBuild, st.FileStatusMap)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1774,11 +1783,10 @@ func (s *IDEServer) handleGitDiscard(w http.ResponseWriter, r *http.Request) {
 		Untracked bool   `json:"untracked"`
 	}
 	_ = decodeJSON(r, &req)
-	s.mu.Lock()
-	err := s.ws.GitDiscard(req.Path, req.Untracked)
-	st := s.ws.GetGitStatus()
-	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
-	s.mu.Unlock()
+	ws, incBuild := s.currentWS()
+	err := ws.GitDiscard(req.Path, req.Untracked)
+	st := ws.GetGitStatusContext(r.Context())
+	tree, _ := ws.Tree(incBuild, st.FileStatusMap)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1789,14 +1797,13 @@ func (s *IDEServer) handleGitDiscard(w http.ResponseWriter, r *http.Request) {
 func (s *IDEServer) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	staged := r.URL.Query().Get("staged") == "true"
-	s.mu.Lock()
-	diff, err := s.ws.GitDiff(path, staged)
-	s.mu.Unlock()
+	ws, _ := s.currentWS()
+	res, err := ws.GitDiffContext(r.Context(), path, staged)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": path, "diff": diff})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *IDEServer) handleGitCommit(w http.ResponseWriter, r *http.Request) {
@@ -1808,11 +1815,10 @@ func (s *IDEServer) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.Lock()
-	out, err := s.ws.GitCommit(req.Message, req.Amend)
-	st := s.ws.GetGitStatus()
-	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
-	s.mu.Unlock()
+	ws, incBuild := s.currentWS()
+	out, err := ws.GitCommit(req.Message, req.Amend)
+	st := ws.GetGitStatusContext(r.Context())
+	tree, _ := ws.Tree(incBuild, st.FileStatusMap)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1828,11 +1834,10 @@ func (s *IDEServer) handleGitRevert(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	s.mu.Lock()
-	out, err := s.ws.GitRevertCommit(req.Hash)
-	st := s.ws.GetGitStatus()
-	tree, _ := s.ws.Tree(s.settings.IncludeBuild, st.FileStatusMap)
-	s.mu.Unlock()
+	ws, incBuild := s.currentWS()
+	out, err := ws.GitRevertCommit(req.Hash)
+	st := ws.GetGitStatusContext(r.Context())
+	tree, _ := ws.Tree(incBuild, st.FileStatusMap)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1845,11 +1850,10 @@ func (s *IDEServer) handleGitLog(w http.ResponseWriter, r *http.Request) {
 	search := r.URL.Query().Get("search")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 {
-		limit = 80
+		limit = 60
 	}
-	s.mu.Lock()
-	commits, err := s.ws.GitLog(ref, search, limit)
-	s.mu.Unlock()
+	ws, _ := s.currentWS()
+	commits, err := ws.GitLogContext(r.Context(), ref, search, limit)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1859,9 +1863,9 @@ func (s *IDEServer) handleGitLog(w http.ResponseWriter, r *http.Request) {
 
 func (s *IDEServer) handleGitShow(w http.ResponseWriter, r *http.Request) {
 	hash := r.URL.Query().Get("hash")
-	s.mu.Lock()
-	detail, err := s.ws.GitShowCommit(hash)
-	s.mu.Unlock()
+	summaryOnly := r.URL.Query().Get("summary") == "1" || r.URL.Query().Get("summary") == "true"
+	ws, _ := s.currentWS()
+	detail, err := ws.GitShowCommitContext(r.Context(), hash, summaryOnly)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1869,12 +1873,23 @@ func (s *IDEServer) handleGitShow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (s *IDEServer) handleGitCommitDiff(w http.ResponseWriter, r *http.Request) {
+	hash := r.URL.Query().Get("hash")
+	path := r.URL.Query().Get("path")
+	ws, _ := s.currentWS()
+	res, err := ws.GitCommitFileDiff(r.Context(), hash, path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *IDEServer) handleGitFileAt(w http.ResponseWriter, r *http.Request) {
 	hash := r.URL.Query().Get("hash")
 	path := r.URL.Query().Get("path")
-	s.mu.Lock()
-	content, err := s.ws.GitFileAtCommit(hash, path)
-	s.mu.Unlock()
+	ws, _ := s.currentWS()
+	content, err := ws.GitFileAtCommitContext(r.Context(), hash, path)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return

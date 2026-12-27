@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cgi"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -230,6 +232,14 @@ func TestFullIDEWorkflowDualTargetAndFeatures(t *testing.T) {
 
 func TestMultiFormatFilesPDFCSVJSONAndExeNoFreeze(t *testing.T) {
 	wsDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.Walk(wsDir, func(p string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				_ = os.Chmod(p, 0666)
+			}
+			return nil
+		})
+	})
 	ide, err := NewIDEServer(wsDir)
 	if err != nil {
 		t.Fatalf("NewIDEServer failed: %v", err)
@@ -903,6 +913,14 @@ pub fn decode_header(raw: BitArray) -> Result(String, Nil) {
 
 	sharedHexCache := t.TempDir()
 	wsDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.Walk(wsDir, func(p string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				_ = os.Chmod(p, 0666)
+			}
+			return nil
+		})
+	})
 	ide, err := NewIDEServer(wsDir)
 	if err != nil {
 		t.Fatal(err)
@@ -1213,4 +1231,162 @@ func TestVSCodeDisplayAreaEditingAndViewportMovementEmbeddedUI(t *testing.T) {
 			t.Fatalf("expected embedded app.js to contain VS Code viewport/layout engine %s", jsToken)
 		}
 	}
+}
+
+func TestGitHeavyRepoBinaryAndLargeDiffSafetyNoCrash(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	wsDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.Walk(wsDir, func(p string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				_ = os.Chmod(p, 0666)
+			}
+			return nil
+		})
+	})
+	ide, err := NewIDEServer(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doJSONReq(t, ide, http.MethodPost, "/api/git/init", map[string]any{"defaultBranch": "main"})
+	doJSONReq(t, ide, http.MethodPost, "/api/git/config", map[string]any{
+		"userName":  "Stress Tester",
+		"userEmail": "stress@gleam-studio.local",
+	})
+
+	// 1. Write a large simulated PE binary (.exe) + 25 source files + a 2,400-line file
+	bigExe := make([]byte, 2500*1024) // 2.5 MB binary (> core.bigFileThreshold=2m)
+	bigExe[0], bigExe[1] = 'M', 'Z'
+	for i := 64; i < len(bigExe); i += 17 {
+		bigExe[i] = byte(i % 251)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "app_binary.exe"), bigExe, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var hugeSrc strings.Builder
+	for i := 1; i <= 2400; i++ {
+		fmt.Fprintf(&hugeSrc, "pub fn generated_fn_%d() -> Int { %d }\n", i, i)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "src", "huge_generated.gleam"), []byte(hugeSrc.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for fIdx := 0; fIdx < 24; fIdx++ {
+		p := filepath.Join(wsDir, "src", fmt.Sprintf("batch_mod_%02d.gleam", fIdx))
+		content := fmt.Sprintf("pub fn val_%d() -> Int {\n  %d\n}\n", fIdx, fIdx*10)
+		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	doJSONReq(t, ide, http.MethodPost, "/api/git/stage", map[string]any{"all": true})
+	commitRes := doJSONReq(t, ide, http.MethodPost, "/api/git/commit", map[string]any{
+		"message": "Heavy commit with 2.5MB exe + 2,400-line module + 24 files",
+	})
+	commits := commitRes["git"].(map[string]any)["recentCommits"].([]any)
+	heavyHash := commits[0].(map[string]any)["fullHash"].(string)
+
+	// 2. Simulate a broken remote ref left behind by an unexpected OS crash (.git/refs/remotes/origin/broken)
+	brokenRefDir := filepath.Join(wsDir, ".git", "refs", "remotes", "origin")
+	if err := os.MkdirAll(brokenRefDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenRefDir, "broken"), []byte("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Create an untracked binary .exe in working tree to verify working-tree diff never reads binary into string
+	if err := os.WriteFile(filepath.Join(wsDir, "untracked_tool.exe"), bigExe[:512*1024], 0644); err != nil {
+		t.Fatal(err)
+	}
+	ide.ws.InvalidateGitStatusCache()
+
+	// 4. Verify /api/git/log succeeds despite broken remote ref and skips unpacking 2.5MB binary
+	logRes := doJSONReq(t, ide, http.MethodGet, "/api/git/log?ref=--all&limit=50", nil)
+	if len(logRes["commits"].([]any)) == 0 {
+		t.Fatalf("expected /api/git/log to return commits despite broken remote ref")
+	}
+
+	// 5. Verify /api/git/show?summary=1 returns metadata + file list WITHOUT dumping multi-file patches
+	showSummary := doJSONReq(t, ide, http.MethodGet, "/api/git/show?hash="+url.QueryEscape(heavyHash)+"&summary=1", nil)
+	if showSummary["summaryOnly"] != true {
+		t.Fatalf("expected summaryOnly=true on /api/git/show?summary=1, got %+v", showSummary["summaryOnly"])
+	}
+	summaryFiles := showSummary["files"].([]any)
+	if len(summaryFiles) < 25 {
+		t.Fatalf("expected >= 25 files in heavy commit summary, got %d", len(summaryFiles))
+	}
+	foundBinaryExe := false
+	for _, rawF := range summaryFiles {
+		fm := rawF.(map[string]any)
+		if patch, _ := fm["patch"].(string); patch != "" {
+			t.Fatalf("expected summary=1 NOT to include inline file patches, found patch of len %d on %v", len(patch), fm["path"])
+		}
+		if fm["path"] == "app_binary.exe" && fm["binary"] == true {
+			foundBinaryExe = true
+		}
+	}
+	if !foundBinaryExe {
+		t.Fatalf("expected app_binary.exe marked binary=true in commit summary")
+	}
+
+	// 6. Verify on-demand single-file diff (/api/git/commit-diff) short-circuits binaries & caps huge 2,400-line diffs!
+	binDiff := doJSONReq(t, ide, http.MethodGet, "/api/git/commit-diff?hash="+url.QueryEscape(heavyHash)+"&path=app_binary.exe", nil)
+	if binDiff["binary"] != true || binDiff["diff"] != "" {
+		t.Fatalf("expected /api/git/commit-diff on .exe to short-circuit with binary=true and empty diff, got %+v", binDiff)
+	}
+
+	hugeDiff := doJSONReq(t, ide, http.MethodGet, "/api/git/commit-diff?hash="+url.QueryEscape(heavyHash)+"&path=src/huge_generated.gleam", nil)
+	if hugeDiff["truncated"] != true {
+		t.Fatalf("expected 2,400-line diff to be safely capped with truncated=true")
+	}
+	hugeDiffLines := strings.Count(hugeDiff["diff"].(string), "\n")
+	if hugeDiffLines > 1010 {
+		t.Fatalf("expected capped diff <= 1010 lines, got %d lines", hugeDiffLines)
+	}
+
+	// 7. Verify working-tree untracked .exe diff short-circuits as binary
+	untrackedExeDiff := doJSONReq(t, ide, http.MethodGet, "/api/git/diff?path=untracked_tool.exe&staged=false", nil)
+	if untrackedExeDiff["binary"] != true {
+		t.Fatalf("expected working-tree diff on untracked .exe to report binary=true, got %+v", untrackedExeDiff)
+	}
+
+	// 8. Verify historical file-at rejects binary .exe with HTTP 400 instead of dumping 2.5 MB binary
+	binSnapReq := httptest.NewRequest(http.MethodGet, "/api/git/file-at?hash="+url.QueryEscape(heavyHash)+"&path=app_binary.exe", nil)
+	binSnapRec := httptest.NewRecorder()
+	ide.ServeHTTP(binSnapRec, binSnapReq)
+	if binSnapRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 rejecting binary /api/git/file-at, got %d", binSnapRec.Code)
+	}
+
+	// 9. Hammer 24 concurrent Git API requests to verify bounded semaphore stability (zero deadlock / zero crash)
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var path string
+			switch idx % 4 {
+			case 0:
+				path = "/api/git/status"
+			case 1:
+				path = "/api/git/log?ref=--all&limit=30"
+			case 2:
+				path = "/api/git/show?hash=" + url.QueryEscape(heavyHash) + "&summary=1"
+			case 3:
+				path = fmt.Sprintf("/api/git/commit-diff?hash=%s&path=src/batch_mod_%02d.gleam", url.QueryEscape(heavyHash), idx%24)
+			}
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			ide.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent request %s failed with HTTP %d: %s", path, rec.Code, rec.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
 }
