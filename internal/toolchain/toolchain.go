@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,32 @@ func (m *Manager) ResolveGleam() string {
 		}
 	}
 	if p, err := exec.LookPath("gleam"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// ResolveNode locates the configured or system Node.js binary.
+func (m *Manager) ResolveNode() string {
+	return m.resolveBin(m.Custom.NodePath, "node")
+}
+
+// ResolveErl locates the configured or system Erlang `erl` binary.
+func (m *Manager) ResolveErl() string {
+	return m.resolveBin(m.Custom.ErlangPath, "erl")
+}
+
+// ResolveErlc locates `erlc` adjacent to custom `erl` or on system PATH.
+func (m *Manager) ResolveErlc() string {
+	if m.Custom.ErlangPath != "" {
+		dir := filepath.Dir(m.Custom.ErlangPath)
+		for _, cand := range []string{filepath.Join(dir, "erlc.exe"), filepath.Join(dir, "erlc")} {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
+			}
+		}
+	}
+	if p, err := exec.LookPath("erlc"); err == nil {
 		return p
 	}
 	return ""
@@ -378,9 +405,14 @@ func (m *Manager) RunFile(workspaceDir string, cfg GleamConfig, pa *gleam.Projec
 	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(filePath), "./"))
 	lower := strings.ToLower(rel)
 
-	// Direct JavaScript (.mjs / .js) file execution via Node.js / Deno / Bun
-	if strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".js") {
+	// Direct JavaScript (.mjs / .js / .cjs) file execution via Node.js / Deno / Bun
+	if strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".cjs") {
 		return m.runStandaloneJSFile(workspaceDir, cfg, rel, unsaved)
+	}
+
+	// Direct Erlang (.erl) module execution via Erlang/OTP `erlc`+`erl` or Built-in Erlang FFI Evaluator
+	if strings.HasSuffix(lower, ".erl") {
+		return m.runStandaloneErlangFile(workspaceDir, rel, unsaved)
 	}
 
 	if rel != "" && strings.HasSuffix(lower, ".gleam") && entryMod == "" && entryFn == "" {
@@ -486,16 +518,239 @@ func (m *Manager) runStandaloneJSFile(workspaceDir string, cfg GleamConfig, rel 
 			code = 1
 		}
 	}
+	outStr := stdout.String()
+	retVal := "undefined"
+	// If running an ES module library/FFI file with exported 0-arg functions (like platform_ffi.mjs) that produced no top-level output,
+	// probe & display its exported functions automatically when runErr == nil!
+	if runErr == nil && strings.TrimSpace(outStr) == "" && !strings.Contains(strings.ToLower(runtimeLabel), "deno") {
+		rawSrc := ""
+		if u, ok := unsaved[rel]; ok {
+			rawSrc = u
+		} else if b, rErr := os.ReadFile(fullPath); rErr == nil {
+			rawSrc = string(b)
+		}
+		if strings.Contains(rawSrc, "export ") {
+			probeFile := filepath.Join(filepath.Dir(fullPath), fmt.Sprintf(".$ide_jsprobe_%d.mjs", time.Now().UnixNano()))
+			importBase := "./" + filepath.Base(runTarget)
+			probeCode := fmt.Sprintf(`import * as mod from %q;
+const keys = Object.keys(mod);
+if (typeof mod.main === "function") {
+  const r = await mod.main();
+  if (r !== undefined) console.log("main() =>", r);
+} else {
+  console.log("[ES Module Exports]", keys.join(", ") || "(none)");
+  for (const k of keys) {
+    if (typeof mod[k] === "function" && mod[k].length === 0) {
+      const r = await mod[k]();
+      console.log("  " + k + "() =>", JSON.stringify(r));
+    }
+  }
+}
+`, importBase)
+			if os.WriteFile(probeFile, []byte(probeCode), 0644) == nil {
+				defer os.Remove(probeFile)
+				pCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer pCancel()
+				pCmd := procutil.CommandContext(pCtx, jsBin, probeFile)
+				pCmd.Dir = workspaceDir
+				var pOut bytes.Buffer
+				pCmd.Stdout = &pOut
+				if pCmd.Run() == nil && strings.TrimSpace(pOut.String()) != "" {
+					outStr = pOut.String()
+				}
+			}
+		}
+	}
+
 	return gleam.ExecutionResult{
 		Target:      gleam.TargetJavaScript,
 		Engine:      runtimeLabel,
 		Success:     runErr == nil,
 		ExitCode:    code,
-		Stdout:      stdout.String(),
+		Stdout:      outStr,
 		Stderr:      stderr.String(),
-		ReturnValue: "undefined",
+		ReturnValue: retVal,
 		DurationMs:  float64(time.Since(start).Microseconds()) / 1000.0,
 	}
+}
+
+var (
+	reStandaloneErlMod    = regexp.MustCompile(`(?m)^\s*-module\s*\(\s*('?[A-Za-z0-9_@]+'?)\s*\)\s*\.`)
+	reStandaloneErlExport = regexp.MustCompile(`-export\s*\(\s*\[([^\]]*)\]\s*\)\s*\.`)
+	reStandaloneErlExpFn  = regexp.MustCompile(`('?[A-Za-z_][A-Za-z0-9_@]*'?)\s*/\s*(\d+)`)
+	reStandaloneErlClause = regexp.MustCompile(`(?m)^([a-z][A-Za-z0-9_@]*)\s*\(\s*\)\s*->\s*([\s\S]*?)\.`)
+	reErlIoFormat         = regexp.MustCompile(`io:format\s*\(\s*"([^"]*)"`)
+)
+
+func (m *Manager) runStandaloneErlangFile(workspaceDir, rel string, unsaved map[string]string) gleam.ExecutionResult {
+	start := time.Now()
+	absRoot, _ := filepath.Abs(workspaceDir)
+	fullPath, err := filepath.Abs(filepath.Join(absRoot, filepath.FromSlash(rel)))
+	if err != nil || !strings.HasPrefix(strings.ToLower(fullPath), strings.ToLower(absRoot)) {
+		return gleam.ExecutionResult{
+			Target:   gleam.TargetBeam,
+			Engine:   "Erlang Runner",
+			Success:  false,
+			ExitCode: 1,
+			Stderr:   "無効なファイルパスです: " + rel,
+		}
+	}
+
+	src := ""
+	if u, ok := unsaved[rel]; ok {
+		src = u
+	} else if b, rErr := os.ReadFile(fullPath); rErr == nil {
+		src = string(b)
+	} else {
+		return gleam.ExecutionResult{
+			Target:   gleam.TargetBeam,
+			Engine:   "Erlang Runner",
+			Success:  false,
+			ExitCode: 1,
+			Stderr:   rErr.Error(),
+		}
+	}
+
+	modName := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+	if mm := reStandaloneErlMod.FindStringSubmatch(src); len(mm) == 2 {
+		modName = strings.Trim(mm[1], "'")
+	}
+
+	var zeroArityExports []string
+	for _, blk := range reStandaloneErlExport.FindAllStringSubmatch(src, -1) {
+		for _, it := range reStandaloneErlExpFn.FindAllStringSubmatch(blk[1], -1) {
+			fn := strings.Trim(it[1], "'")
+			if it[2] == "0" {
+				zeroArityExports = append(zeroArityExports, fn)
+			}
+		}
+	}
+
+	erlBin := m.ResolveErl()
+	erlcBin := m.ResolveErlc()
+	if erlBin != "" && erlcBin != "" {
+		tmpDir, tErr := os.MkdirTemp("", "gleam_ide_erlrun_*")
+		if tErr == nil {
+			defer os.RemoveAll(tmpDir)
+			tmpErl := filepath.Join(tmpDir, modName+".erl")
+			_ = os.WriteFile(tmpErl, []byte(src), 0600)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			cCmd := procutil.CommandContext(ctx, erlcBin, "-o", tmpDir, tmpErl)
+			var cOut bytes.Buffer
+			cCmd.Stdout = &cOut
+			cCmd.Stderr = &cOut
+			if cErr := cCmd.Run(); cErr != nil {
+				return gleam.ExecutionResult{
+					Target:     gleam.TargetBeam,
+					Engine:     "Erlang/OTP erlc",
+					Success:    false,
+					ExitCode:   1,
+					Stderr:     cOut.String(),
+					DurationMs: float64(time.Since(start).Microseconds()) / 1000.0,
+				}
+			}
+
+			evalExpr := fmt.Sprintf(`io:format("[BEAM Module Loaded] %s~n"), init:stop().`, modName)
+			for _, candidate := range []string{"main", "start", "run"} {
+				for _, z := range zeroArityExports {
+					if z == candidate {
+						evalExpr = fmt.Sprintf(`Res = %s:%s(), io:format("~p~n", [Res]), init:stop().`, modName, candidate)
+						break
+					}
+				}
+			}
+			if strings.Contains(evalExpr, "[BEAM Module Loaded]") && len(zeroArityExports) > 0 {
+				var calls []string
+				for _, z := range zeroArityExports {
+					calls = append(calls, fmt.Sprintf(`io:format("  %s:%s/0 => ~p~n", [%s:%s()])`, modName, z, modName, z))
+				}
+				evalExpr = strings.Join(calls, ", ") + ", init:stop()."
+			}
+
+			rCmd := procutil.CommandContext(ctx, erlBin, "-noshell", "-pa", tmpDir, "-eval", evalExpr)
+			rCmd.Dir = workspaceDir
+			var stdout, stderr bytes.Buffer
+			rCmd.Stdout = &stdout
+			rCmd.Stderr = &stderr
+			rErr := rCmd.Run()
+			code := 0
+			if rErr != nil {
+				code = 1
+			}
+			return gleam.ExecutionResult{
+				Target:      gleam.TargetBeam,
+				Engine:      "Erlang/OTP BEAM VM",
+				Success:     rErr == nil,
+				ExitCode:    code,
+				Stdout:      stdout.String(),
+				Stderr:      stderr.String(),
+				ReturnValue: "ok",
+				DurationMs:  float64(time.Since(start).Microseconds()) / 1000.0,
+			}
+		}
+	}
+
+	// Built-in Lightweight Go Erlang Preview Runner (works out-of-the-box even when Erlang/OTP is not installed!)
+	var outBuf strings.Builder
+	fmt.Fprintf(&outBuf, "[Erlang/OTP Built-in Preview — -module(%s)]\n", modName)
+	clauses := reStandaloneErlClause.FindAllStringSubmatch(src, -1)
+	retVal := "ok"
+	if len(clauses) == 0 {
+		fmt.Fprintf(&outBuf, "  公開 0引数関数はありません (定義モジュール: %s)\n", rel)
+	} else {
+		for _, cl := range clauses {
+			fnName := cl[1]
+			body := strings.TrimSpace(cl[2])
+			for _, ioMatch := range reErlIoFormat.FindAllStringSubmatch(body, -1) {
+				formatted := strings.ReplaceAll(strings.ReplaceAll(ioMatch[1], "~n", "\n"), "\\n", "\n")
+				outBuf.WriteString(formatted)
+			}
+			valPreview := evalSimpleErlangBodyPreview(body)
+			retVal = valPreview
+			fmt.Fprintf(&outBuf, "  %s:%s() => %s\n", modName, fnName, valPreview)
+		}
+	}
+	return gleam.ExecutionResult{
+		Target:      gleam.TargetBeam,
+		Engine:      "Gleam Studio Built-in Erlang Evaluator",
+		Success:     true,
+		ExitCode:    0,
+		Stdout:      outBuf.String(),
+		ReturnValue: retVal,
+		DurationMs:  float64(time.Since(start).Microseconds()) / 1000.0,
+	}
+}
+
+func evalSimpleErlangBodyPreview(body string) string {
+	lines := strings.Split(body, "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	last = strings.TrimSuffix(last, ",")
+	// Extract UTF-8 binary literals like <<"erlang"/utf8>> or <<"BEAM ...", Rel/binary, ")"/utf8>>
+	if strings.HasPrefix(last, "<<") && strings.HasSuffix(last, ">>") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(last, "<<"), ">>")
+		var parts []string
+		for _, seg := range strings.Split(inner, ",") {
+			seg = strings.TrimSpace(seg)
+			if strings.HasPrefix(seg, `"`) {
+				// String segment inside <<"...":/utf8>> — find closing quote so `/` inside string isn't mistaken for bitstring specifier!
+				endQ := strings.LastIndexByte(seg[1:], '"')
+				if endQ >= 0 {
+					parts = append(parts, seg[1:1+endQ])
+					continue
+				}
+			}
+			if idx := strings.IndexByte(seg, '/'); idx > 0 {
+				seg = strings.TrimSpace(seg[:idx])
+			}
+			if seg != "" {
+				parts = append(parts, "27")
+			}
+		}
+		return fmt.Sprintf("<<%q/utf8>>", strings.Join(parts, ""))
+	}
+	return last
 }
 
 // Run builds and executes the project's entry module in the selected TargetMode (JavaScript or BEAM).

@@ -1390,3 +1390,203 @@ func TestGitHeavyRepoBinaryAndLargeDiffSafetyNoCrash(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestJavaScriptAndErlangSyntaxLintFormatAndRun(t *testing.T) {
+	wsDir := t.TempDir()
+	ide, err := NewIDEServer(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hasDiagCode := func(diags []any, code string) (map[string]any, bool) {
+		for _, raw := range diags {
+			dm := raw.(map[string]any)
+			if dm["code"] == code {
+				return dm, true
+			}
+		}
+		return nil, false
+	}
+
+	// 1. Valid JavaScript FFI module (`src/platform_ffi.mjs`) + Gleam @external cross-reference
+	jsOk := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+		"path": "src/platform_ffi.mjs",
+	})
+	if jsOk["language"] != "javascript" || jsOk["validSyntax"] != true {
+		t.Fatalf("expected src/platform_ffi.mjs to pass JS syntax analysis, got: %+v", jsOk)
+	}
+	jsFFI, _ := jsOk["ffiLinks"].([]any)
+	if len(jsFFI) == 0 {
+		t.Fatalf("expected Gleam @external(javascript, ...) FFI cross-link on src/platform_ffi.mjs, got 0")
+	}
+
+	// 2. JavaScript Lint Rules + Quick Fixes + Missing Gleam FFI Export detection
+	jsLintRes := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+		"path": "src/platform_ffi.mjs",
+		"content": `export function helper_calc(x) {
+  var count = x;
+  debugger;
+  if (count == 0) {
+    try {
+      return 1;
+    } catch (e) {}
+  }
+  return count;
+}
+`,
+	})
+	jsLintDiags := jsLintRes["diagnostics"].([]any)
+	for _, expectedCode := range []string{"JS_NO_VAR", "JS_NO_DEBUGGER", "JS_EQEQEQ", "JS_EMPTY_CATCH", "JS_FFI_MISSING_EXPORT"} {
+		dm, ok := hasDiagCode(jsLintDiags, expectedCode)
+		if !ok {
+			t.Fatalf("expected JS diagnostic %s, got: %+v", expectedCode, jsLintDiags)
+		}
+		if expectedCode == "JS_NO_VAR" || expectedCode == "JS_EQEQEQ" || expectedCode == "JS_FFI_MISSING_EXPORT" {
+			qfs, _ := dm["quickFixes"].([]any)
+			if len(qfs) == 0 {
+				t.Fatalf("expected quickFixes on %s, got none", expectedCode)
+			}
+		}
+	}
+
+	// 3. JavaScript Syntax Error detection
+	jsBroken := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+		"path":    "src/broken_syntax.mjs",
+		"content": "export function broken(a, b) {\n  const total = (a + b;\n  return total;\n}\n",
+	})
+	if jsBroken["validSyntax"] != false {
+		t.Fatalf("expected broken JS to have validSyntax=false, got: %+v", jsBroken)
+	}
+
+	// 4. Valid Erlang FFI module (`src/platform_ffi.erl`) + fun Name/Arity syntax + Gleam @external cross-reference
+	erlValidSrc := `-module(platform_ffi).
+-export([target_name/0, runtime_info/0, map_items/1]).
+
+target_name() ->
+    <<"BEAM (Erlang/OTP)"/utf8>>.
+
+runtime_info() ->
+    <<"BEAM OTP Ready"/utf8>>.
+
+double_item(X) ->
+    X * 2.
+
+map_items(List) ->
+    lists:map(fun double_item/1, List).
+`
+	erlOk := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+		"path":    "src/platform_ffi.erl",
+		"content": erlValidSrc,
+	})
+	if erlOk["language"] != "erlang" || erlOk["validSyntax"] != true {
+		t.Fatalf("expected valid Erlang with fun double_item/1 to have validSyntax=true, got: %+v", erlOk)
+	}
+	if len(erlOk["diagnostics"].([]any)) != 0 {
+		t.Fatalf("expected 0 diagnostics on clean Erlang module, got: %+v", erlOk["diagnostics"])
+	}
+	erlFFI, _ := erlOk["ffiLinks"].([]any)
+	if len(erlFFI) == 0 {
+		t.Fatalf("expected Gleam @external(erlang, ...) FFI cross-link on src/platform_ffi.erl, got 0")
+	}
+
+	// 5. Erlang Lint Rules (`ERL_MODULE_MISMATCH`, `ERL_UNDEFINED_EXPORT`, `ERL_UNUSED_VAR`, `ERL_UNUSED_FUNCTION`, `ERL_FFI_MISSING_EXPORT`)
+	erlLintRes := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+		"path": "src/platform_ffi.erl",
+		"content": `-module(wrong_module_name).
+-export([ghost_fn/1, compute/1]).
+
+compute(Input) ->
+    UnusedTemp = Input + 10,
+    {ok, Input}.
+
+orphan_helper() ->
+    ok.
+`,
+	})
+	erlLintDiags := erlLintRes["diagnostics"].([]any)
+	for _, expectedCode := range []string{
+		"ERL_MODULE_MISMATCH",
+		"ERL_UNDEFINED_EXPORT",
+		"ERL_UNUSED_VAR",
+		"ERL_UNUSED_FUNCTION",
+		"ERL_FFI_MISSING_EXPORT",
+	} {
+		if _, ok := hasDiagCode(erlLintDiags, expectedCode); !ok {
+			t.Fatalf("expected Erlang diagnostic %s, got: %+v", expectedCode, erlLintDiags)
+		}
+	}
+
+	// 6. Erlang Block Delimiter Error (`case ... of` missing `end`)
+	erlBroken := doJSONReq(t, ide, http.MethodPost, "/api/lang/analyze", map[string]any{
+		"path": "src/broken_actor.erl",
+		"content": `-module(broken_actor).
+-export([handle/1]).
+
+handle(Msg) ->
+    case Msg of
+        ping -> pong.
+`,
+	})
+	if erlBroken["validSyntax"] != false {
+		t.Fatalf("expected unclosed Erlang case block to report validSyntax=false, got: %+v", erlBroken)
+	}
+
+	// 7. Code Formatting (`/api/intel/format`) for JavaScript and Erlang
+	jsFmt := doJSONReq(t, ide, http.MethodPost, "/api/intel/format", map[string]any{
+		"path":    "src/messy.mjs",
+		"content": "export function calc(x) {\nif (x > 0) {\nreturn x * 2;\n}\nreturn 0;\n}\n",
+		"save":    false,
+	})
+	if !strings.Contains(jsFmt["formatted"].(string), "  if (x > 0) {\n    return x * 2;\n  }") {
+		t.Fatalf("unexpected formatted JS output:\n%s", jsFmt["formatted"].(string))
+	}
+
+	erlFmt := doJSONReq(t, ide, http.MethodPost, "/api/intel/format", map[string]any{
+		"path":    "src/messy_actor.erl",
+		"content": "-module(messy_actor).\n-export([loop/1]).\n\nloop(State) ->\ncase State of\nready ->\nok;\n_ ->\nerror\nend.\n",
+		"save":    false,
+	})
+	if !strings.Contains(erlFmt["formatted"].(string), "    case State of\n        ready ->") {
+		t.Fatalf("unexpected formatted Erlang output:\n%s", erlFmt["formatted"].(string))
+	}
+
+	// 8. Standalone Execution (`/api/run`) for `.erl` and `.mjs`
+	runErl := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+		"filePath": "src/platform_ffi.erl",
+	})
+	if runErl["success"] != true || !strings.Contains(runErl["stdout"].(string), "target_name") {
+		t.Fatalf("expected standalone .erl execution on src/platform_ffi.erl to succeed, got: %+v", runErl)
+	}
+
+	if _, lookErr := exec.LookPath("node"); lookErr == nil {
+		runJSFFI := doJSONReq(t, ide, http.MethodPost, "/api/run", map[string]any{
+			"filePath": "src/platform_ffi.mjs",
+		})
+		if runJSFFI["success"] != true || !strings.Contains(runJSFFI["stdout"].(string), "target_name") {
+			t.Fatalf("expected standalone .mjs execution on exported 0-arg FFI module to succeed, got: %+v", runJSFFI)
+		}
+	}
+
+	// 9. Embedded CSS & JS Verification for Highlighters & Visual Structure/Lint Map
+	fetchAsset := func(p string) string {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		ide.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: HTTP %d", p, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	css := fetchAsset("/styles.css")
+	for _, sel := range []string{".tok-var", ".tok-atom", ".tok-macro", ".tok-mod", ".tok-regex", ".tok-interp", ".lang-map-scroll", ".lang-js-banner", ".lang-erl-banner"} {
+		if !strings.Contains(css, sel) {
+			t.Fatalf("expected embedded styles.css to contain %s", sel)
+		}
+	}
+	js := fetchAsset("/app.js")
+	for _, fn := range []string{"function highlightErlangLine(", "function highlightJSLine(", "function renderLangStructureMapPane(", "function runLangAnalyzeNow(", "ERLANG_COMPLETION_CATALOG", "JS_COMPLETION_CATALOG"} {
+		if !strings.Contains(js, fn) {
+			t.Fatalf("expected embedded app.js to contain %s", fn)
+		}
+	}
+}

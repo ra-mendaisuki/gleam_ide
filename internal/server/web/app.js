@@ -150,6 +150,8 @@
 
   let analyzeTimer = null;
   let analyzeAbort = null;
+  let langAnalyzeTimer = null;
+  let langAnalyzeAbort = null;
   let acTimer = null;
   let acAbort = null;
   let hoverTimer = null;
@@ -176,6 +178,27 @@
   function isNonTextBinaryPath(relPath) {
     const clean = (relPath || "").replace(/\s*\(ステージ済み\)$/, "").toLowerCase().trim();
     return /\.(exe|exe~|dll|dll~|syso|sys|obj|o|a|so|dylib|bin|wasm|beam|pdf|png|jpg|jpeg|gif|webp|ico|bmp|zip|tar|gz|7z|rar|woff|woff2|ttf|otf|mp3|mp4|wav|avi|mov|pdb|dmp|pack|idx)$/.test(clean);
+  }
+
+  function isJavaScriptFilePath(relPath) {
+    const lower = (relPath || "").toLowerCase().trim();
+    return /\.(js|mjs|cjs|jsx|ts|tsx)$/.test(lower);
+  }
+
+  function isErlangFilePath(relPath) {
+    const lower = (relPath || "").toLowerCase().trim();
+    return /\.(erl|hrl|app)$/.test(lower) || lower.endsWith(".app.src");
+  }
+
+  function isJSErlangFilePath(relPath) {
+    return isJavaScriptFilePath(relPath) || isErlangFilePath(relPath);
+  }
+
+  function commentPrefixForPath(relPath) {
+    if (isErlangFilePath(relPath)) return "%";
+    const lower = (relPath || "").toLowerCase();
+    if (lower.endsWith(".toml")) return "#";
+    return "//";
   }
 
   function syncGitDetailCacheVersion(g = state.git) {
@@ -792,9 +815,9 @@
     if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) return "{}";
     if (/\.(exe|dll|syso|sys|obj|bin|wasm|beam)$/.test(lower)) return "⚙";
     if (/\.(png|jpg|jpeg|gif|webp|svg|ico|bmp)$/.test(lower)) return "🖼";
-    if (lower.endsWith(".mjs") || lower.endsWith(".js")) return "🟨";
-    if (lower.endsWith(".d.ts") || lower.endsWith(".ts")) return "🔷";
-    if (lower.endsWith(".erl") || lower.endsWith(".app")) return "⚡";
+    if (lower.endsWith(".mjs") || lower.endsWith(".js") || lower.endsWith(".cjs") || lower.endsWith(".jsx")) return "🟨";
+    if (lower.endsWith(".d.ts") || lower.endsWith(".ts") || lower.endsWith(".tsx")) return "🔷";
+    if (lower.endsWith(".erl") || lower.endsWith(".hrl") || lower.endsWith(".app") || lower.endsWith(".app.src")) return "⚡";
     if (lower.endsWith(".md")) return "📘";
     return "📄";
   }
@@ -981,6 +1004,8 @@
       lower.endsWith(".gleam") ||
       lower.endsWith(".mjs") ||
       lower.endsWith(".js") ||
+      lower.endsWith(".cjs") ||
+      lower.endsWith(".erl") ||
       lower === "gleam.toml" ||
       lower.endsWith("/gleam.toml")
     );
@@ -990,8 +1015,15 @@
     const items = [];
     if (!node.isDir) {
       const canRun = isRunnableFilePath(node.path);
-      const isGleam = (node.path || "").toLowerCase().endsWith(".gleam");
-      const activeTargetName = state.config.target === "javascript" ? "JavaScript" : "BEAM";
+      const lowerNodePath = (node.path || "").toLowerCase();
+      const isGleam = lowerNodePath.endsWith(".gleam");
+      const activeTargetName = lowerNodePath.endsWith(".erl")
+        ? "Erlang / BEAM"
+        : /\.(mjs|js|cjs)$/.test(lowerNodePath)
+        ? "JavaScript"
+        : state.config.target === "javascript"
+        ? "JavaScript"
+        : "BEAM";
       items.push(
         {
           label: `▶ このファイルを実行 (Run — ${activeTargetName})`,
@@ -1221,10 +1253,10 @@
       return;
     }
 
-    // 6. Large Text (> 1MB safety cap) or Standard Code Editor (.gleam, .toml, .erl, .mjs, .md...)
+    // 6. Large Text (> 1MB safety cap), JS/Erlang Grammar & Lint Bar, or Standard Code Editor (.gleam, .toml, .md...)
     specialView.classList.add("hidden");
     primaryPane.classList.remove("hidden");
-    if (fk === "large_text" || tab.fileMeta?.truncated) {
+    if (fk === "large_text" || tab.fileMeta?.truncated || isJSErlangFilePath(tab.path)) {
       renderFileModeBar(tab);
     } else {
       modeBar.classList.add("hidden");
@@ -1339,6 +1371,8 @@
 
     if (tab.path.endsWith(".gleam") || tab.path === "gleam.toml") {
       triggerLiveAnalyze();
+    } else if (isJSErlangFilePath(tab.path)) {
+      runLangAnalyzeNow(tab.path, tab.content);
     }
     if (state.splitOpen) renderSecondarySplit();
   }
@@ -1412,6 +1446,10 @@
     if (!alsoOpenOnRight && tab.fileKind === "json" && tab.content !== tab.savedContent) {
       const savedCheck = validateJSONStrict(tab.savedContent || "");
       if (savedCheck.valid) delete state.clientDiagnostics[tab.path];
+    }
+    if (!alsoOpenOnRight && isJSErlangFilePath(tab.path) && tab.content !== tab.savedContent) {
+      delete state.clientDiagnostics[tab.path];
+      runLangAnalyzeNow(tab.path, tab.savedContent || "");
     }
     pushClosedTabHistory(tab, "left");
     state.tabs.splice(idx, 1);
@@ -2105,6 +2143,14 @@
       bar.appendChild(pill);
       return;
     }
+    if (state.secondaryMode === "lang_map") {
+      const pill = document.createElement("div");
+      pill.className = "tab-item active";
+      const ico = isErlangFilePath(state.activePath) ? "⚡" : "🟨";
+      pill.innerHTML = `<span>${ico}</span><span>🧭 構造 &amp; Lint マップ: ${escapeHTML(state.activePath)}</span>`;
+      bar.appendChild(pill);
+      return;
+    }
     for (const tab of state.rightTabs) {
       bar.appendChild(buildTabDomElement(tab, "right", state.secondaryPath));
     }
@@ -2153,6 +2199,9 @@
       renderSecondaryTabs();
       renderFileTree();
       renderGitPanel();
+      if (isJSErlangFilePath(tab.path)) {
+        runLangAnalyzeNow(tab.path, res.content);
+      }
       renderEditorLayer();
       if (state.splitOpen) renderSecondaryCodeLayer();
       renderDiagnostics();
@@ -2251,6 +2300,8 @@
         updateJSONValidationForTab(tab);
       } else if (tab.fileKind === "csv") {
         renderFileModeBar(tab);
+      } else if (isJSErlangFilePath(tab.path)) {
+        runLangAnalyzeNow(tab.path, res.content);
       }
 
       renderTargetModeUI();
@@ -2327,8 +2378,8 @@
     else if (ext === ".csv") res = highlightCSVLine(line, ",");
     else if (ext === ".tsv") res = highlightCSVLine(line, "\t");
     else if (ext === ".toml") res = highlightTomlLine(line);
-    else if (ext === ".erl") res = highlightErlangLine(line);
-    else if (ext === ".mjs" || ext === ".js" || ext === ".ts") res = highlightJSLine(line);
+    else if (ext === ".erl" || ext === ".hrl" || ext === ".app") res = highlightErlangLine(line);
+    else if (ext === ".mjs" || ext === ".js" || ext === ".cjs" || ext === ".jsx" || ext === ".ts" || ext === ".tsx") res = highlightJSLine(line);
     else res = highlightGleamLine(line);
 
     if (HL_CACHE.size >= HL_CACHE_MAX) {
@@ -2521,32 +2572,480 @@
     return escapeHTML(line);
   }
 
+  const ERLANG_KEYWORDS = new Set([
+    "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor",
+    "case", "catch", "cond", "div", "else", "end", "fun", "if", "let", "maybe",
+    "not", "of", "or", "orelse", "query", "receive", "rem", "try", "when", "xor",
+  ]);
+
+  const ERLANG_WELL_KNOWN_ATOMS = new Set([
+    "true", "false", "ok", "error", "undefined", "nil", "infinity", "normal",
+    "shutdown", "brutal_kill", "trap_exit", "noreply", "reply", "stop", "ignore",
+    "badarg", "badmatch", "undef", "timeout", "none",
+  ]);
+
+  const ERLANG_BIT_SPECS = new Set([
+    "integer", "float", "binary", "bytes", "bitstring", "bits", "utf8", "utf16", "utf32",
+    "signed", "unsigned", "big", "little", "native", "unit",
+  ]);
+
+  const JS_KEYWORDS = new Set([
+    "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+    "debugger", "declare", "default", "delete", "do", "else", "enum", "export",
+    "extends", "finally", "for", "from", "function", "get", "if", "implements",
+    "import", "in", "infer", "instanceof", "interface", "keyof", "let", "namespace",
+    "new", "of", "private", "protected", "public", "readonly", "return", "satisfies",
+    "set", "static", "super", "switch", "this", "throw", "try", "type", "typeof",
+    "var", "void", "while", "with", "yield",
+  ]);
+
+  const JS_LITERALS = new Set([
+    "true", "false", "null", "undefined", "NaN", "Infinity", "globalThis",
+  ]);
+
+  const JS_BUILTINS = new Set([
+    "Array", "ArrayBuffer", "BigInt", "Boolean", "Buffer", "DataView", "Date",
+    "Error", "Intl", "JSON", "Map", "Math", "Number", "Object", "Promise", "Proxy",
+    "RangeError", "Reflect", "RegExp", "Set", "String", "Symbol", "SyntaxError",
+    "TextDecoder", "TextEncoder", "TypeError", "URL", "URLSearchParams", "Uint8Array",
+    "WeakMap", "WeakSet", "clearInterval", "clearTimeout", "console", "fetch",
+    "process", "queueMicrotask", "setInterval", "setTimeout", "structuredClone",
+  ]);
+
+  const JS_REGEX_PRECEDERS = new Set([
+    "await", "case", "delete", "else", "in", "instanceof", "new", "of",
+    "return", "throw", "typeof", "void", "yield",
+  ]);
+
   function highlightErlangLine(line) {
-    const idx = line.indexOf("%");
-    if (idx === 0) return `<span class="tok-comment">${escapeHTML(line)}</span>`;
-    let code = idx > 0 ? line.slice(0, idx) : line;
-    let comment = idx > 0 ? `<span class="tok-comment">${escapeHTML(line.slice(idx))}</span>` : "";
-    let html = escapeHTML(code)
-      .replace(/^(-[a-z_]+)/, '<span class="tok-attr">$1</span>')
-      .replace(/\b(case|of|end|fun|when|begin|receive|after|not|andalso|orelse|div|rem|true|false|nil)\b/g, '<span class="tok-kw">$1</span>')
-      .replace(/\b([A-Z_][A-Za-z0-9_]*)\b/g, '<span class="tok-type">$1</span>');
-    return html + comment;
+    let out = "";
+    let i = 0;
+    const n = line.length;
+    let onlyLeadingWS = true;
+
+    while (i < n) {
+      const ch = line[i];
+      if (ch === " " || ch === "\t") {
+        out += ch;
+        i++;
+        continue;
+      }
+
+      // 1. Comments (% and %% doc comments — never triggered inside strings or quoted atoms)
+      if (ch === "%") {
+        const cls = line[i + 1] === "%" ? "tok-doc" : "tok-comment";
+        out += `<span class="${cls}">${escapeHTML(line.slice(i))}</span>`;
+        break;
+      }
+
+      // 2. Module attributes at line start (-module, -export, -spec, -record, -define, -behaviour, etc.)
+      if (onlyLeadingWS && ch === "-" && /[a-z_]/.test(line[i + 1] || "")) {
+        onlyLeadingWS = false;
+        let j = i + 2;
+        while (j < n && /[a-zA-Z0-9_]/.test(line[j])) j++;
+        out += `<span class="tok-op">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+      onlyLeadingWS = false;
+
+      // 3. Double-quoted string "..."
+      if (ch === '"') {
+        let j = i + 1;
+        while (j < n) {
+          if (line[j] === "\\") { j = Math.min(n, j + 2); continue; }
+          if (line[j] === '"') { j++; break; }
+          j++;
+        }
+        out += `<span class="tok-str">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // 4. Single-quoted atom '...'
+      if (ch === "'") {
+        let j = i + 1;
+        while (j < n) {
+          if (line[j] === "\\") { j = Math.min(n, j + 2); continue; }
+          if (line[j] === "'") { j++; break; }
+          j++;
+        }
+        let cls = "tok-atom";
+        if (line[j] === ":" && line[j + 1] !== ":" && line[j + 1] !== "=") cls = "tok-mod";
+        else if (line[j] === "(" || (line[j] === "/" && /[0-9]/.test(line[j + 1] || ""))) cls = "tok-fn";
+        out += `<span class="${cls}">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // 5. Character literals ($a, $\n, $\x{1F600})
+      if (ch === "$" && i + 1 < n) {
+        let j = i + 2;
+        if (line[i + 1] === "\\" && j < n) {
+          if (line[j] === "x" && line[j + 1] === "{") {
+            while (j < n && line[j] !== "}") j++;
+            if (j < n) j++;
+          } else {
+            j++;
+          }
+        }
+        out += `<span class="tok-str">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // 6. Macros (?MODULE, ?LINE, ?TIMEOUT) & Records (#state, #user)
+      if ((ch === "?" && /[a-zA-Z_]/.test(line[i + 1] || "")) || (ch === "#" && /[a-z_]/.test(line[i + 1] || ""))) {
+        let j = i + 2;
+        while (j < n && /[a-zA-Z0-9_@]/.test(line[j])) j++;
+        out += `<span class="tok-macro">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // 7. Numbers (integers, floats, radix literals 16#FF, 2#1010)
+      if (ch >= "0" && ch <= "9" && (i === 0 || !/[a-zA-Z0-9_@]/.test(line[i - 1]))) {
+        let j = i + 1;
+        while (j < n && /[0-9_]/.test(line[j])) j++;
+        if (line[j] === "#" && /[0-9a-zA-Z]/.test(line[j + 1] || "")) {
+          j++;
+          while (j < n && /[0-9a-zA-Z_]/.test(line[j])) j++;
+        } else if (line[j] === "." && /[0-9]/.test(line[j + 1] || "")) {
+          j++;
+          while (j < n && /[0-9_]/.test(line[j])) j++;
+          if ((line[j] === "e" || line[j] === "E") && /[0-9+-]/.test(line[j + 1] || "")) {
+            j++;
+            if (line[j] === "+" || line[j] === "-") j++;
+            while (j < n && /[0-9_]/.test(line[j])) j++;
+          }
+        }
+        out += `<span class="tok-num">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // 8. Multi-character & message-passing operators
+      const three = line.slice(i, i + 3);
+      if (three === "=:=" || three === "=/=") {
+        out += `<span class="tok-op">${escapeHTML(three)}</span>`;
+        i += 3;
+        continue;
+      }
+      const two = line.slice(i, i + 2);
+      if (["<<", ">>", "->", "<-", "<=", "=>", ":=", "||", "++", "--", "/=", "=<", ">=", "==", "::", ".."].includes(two)) {
+        out += `<span class="tok-op">${escapeHTML(two)}</span>`;
+        i += 2;
+        continue;
+      }
+      if (ch === "!") {
+        out += `<span class="tok-op">!</span>`;
+        i++;
+        continue;
+      }
+
+      // 9. Bitstring type specifiers (/utf8, /binary, /integer, /unsigned)
+      if (ch === "/" && /[a-z]/.test(line[i + 1] || "")) {
+        let j = i + 1;
+        while (j < n && /[a-z0-9_]/.test(line[j])) j++;
+        const specWord = line.slice(i + 1, j);
+        if (ERLANG_BIT_SPECS.has(specWord)) {
+          out += `<span class="tok-interp">${escapeHTML(line.slice(i, j))}</span>`;
+          i = j;
+          continue;
+        }
+      }
+
+      // 10. Variables, Keywords, Module:Fun calls, Functions, Atoms
+      if (/[a-zA-Z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[a-zA-Z0-9_@]/.test(line[j])) j++;
+        const word = line.slice(i, j);
+        if (word.startsWith("_")) {
+          out += `<span class="tok-comment">${escapeHTML(word)}</span>`;
+        } else if (ch >= "A" && ch <= "Z") {
+          out += `<span class="tok-var">${escapeHTML(word)}</span>`;
+        } else if (ERLANG_KEYWORDS.has(word)) {
+          out += `<span class="tok-kw">${word}</span>`;
+        } else if (line[j] === ":" && line[j + 1] !== ":" && line[j + 1] !== "=") {
+          out += `<span class="tok-mod">${escapeHTML(word)}</span>`;
+        } else if (line[j] === "(" || (line[j] === "/" && /[0-9]/.test(line[j + 1] || ""))) {
+          out += `<span class="tok-fn">${escapeHTML(word)}</span>`;
+        } else if (ERLANG_WELL_KNOWN_ATOMS.has(word)) {
+          out += `<span class="tok-atom">${escapeHTML(word)}</span>`;
+        } else {
+          out += escapeHTML(word);
+        }
+        i = j;
+        continue;
+      }
+
+      out += escapeHTML(ch);
+      i++;
+    }
+    return out;
+  }
+
+  function highlightJSSegment(seg) {
+    let out = "";
+    let i = 0;
+    const n = seg.length;
+    let prevNonWS = "";
+    let prevWord = "";
+
+    while (i < n) {
+      const ch = seg[i];
+      if (ch === " " || ch === "\t") {
+        out += ch;
+        i++;
+        continue;
+      }
+
+      // 1. Line comment // or ///
+      if (ch === "/" && seg[i + 1] === "/") {
+        const cls = seg[i + 2] === "/" ? "tok-doc" : "tok-comment";
+        out += `<span class="${cls}">${escapeHTML(seg.slice(i))}</span>`;
+        break;
+      }
+
+      // 2. Block / JSDoc comment /* ... */
+      if (ch === "/" && seg[i + 1] === "*") {
+        const endIdx = seg.indexOf("*/", i + 2);
+        const j = endIdx >= 0 ? endIdx + 2 : n;
+        const cls = seg[i + 2] === "*" ? "tok-doc" : "tok-comment";
+        out += `<span class="${cls}">${escapeHTML(seg.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
+
+      // 3. Double or single quoted string
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < n) {
+          if (seg[j] === "\\") { j = Math.min(n, j + 2); continue; }
+          if (seg[j] === ch) { j++; break; }
+          j++;
+        }
+        out += `<span class="tok-str">${escapeHTML(seg.slice(i, j))}</span>`;
+        prevNonWS = ch;
+        prevWord = "";
+        i = j;
+        continue;
+      }
+
+      // 4. Template literal `...${expr}...` with highlighted interpolation
+      if (ch === "`") {
+        out += '<span class="tok-str">`</span>';
+        i++;
+        let litStart = i;
+        while (i < n) {
+          if (seg[i] === "\\") {
+            i = Math.min(n, i + 2);
+            continue;
+          }
+          if (seg[i] === "`") {
+            if (i > litStart) {
+              out += `<span class="tok-str">${escapeHTML(seg.slice(litStart, i))}</span>`;
+            }
+            out += '<span class="tok-str">`</span>';
+            i++;
+            litStart = i;
+            break;
+          }
+          if (seg[i] === "$" && seg[i + 1] === "{") {
+            if (i > litStart) {
+              out += `<span class="tok-str">${escapeHTML(seg.slice(litStart, i))}</span>`;
+            }
+            out += '<span class="tok-interp">${</span>';
+            i += 2;
+            const exprStart = i;
+            let depth = 1;
+            while (i < n && depth > 0) {
+              const c2 = seg[i];
+              if (c2 === '"' || c2 === "'") {
+                i++;
+                while (i < n) {
+                  if (seg[i] === "\\") { i = Math.min(n, i + 2); continue; }
+                  if (seg[i] === c2) { i++; break; }
+                  i++;
+                }
+                continue;
+              }
+              if (c2 === "{") { depth++; i++; continue; }
+              if (c2 === "}") {
+                depth--;
+                if (depth === 0) break;
+                i++;
+                continue;
+              }
+              i++;
+            }
+            out += highlightJSSegment(seg.slice(exprStart, i));
+            if (i < n && seg[i] === "}") {
+              out += '<span class="tok-interp">}</span>';
+              i++;
+            }
+            litStart = i;
+            continue;
+          }
+          i++;
+        }
+        if (i > litStart) {
+          out += `<span class="tok-str">${escapeHTML(seg.slice(litStart, i))}</span>`;
+        }
+        prevNonWS = "`";
+        prevWord = "";
+        continue;
+      }
+
+      // 5. Regular expression literal /pattern/flags
+      if (ch === "/" && seg[i + 1] && !"/* =".includes(seg[i + 1])) {
+        const canRegex = prevNonWS === "" || "([{:;,=!?&|+~^%<>-".includes(prevNonWS) || JS_REGEX_PRECEDERS.has(prevWord);
+        if (canRegex) {
+          let j = i + 1;
+          let inClass = false;
+          let closed = false;
+          while (j < n) {
+            if (seg[j] === "\\") { j = Math.min(n, j + 2); continue; }
+            if (seg[j] === "[") { inClass = true; j++; continue; }
+            if (seg[j] === "]") { inClass = false; j++; continue; }
+            if (seg[j] === "/" && !inClass) { closed = true; j++; break; }
+            j++;
+          }
+          if (closed) {
+            while (j < n && /[dgimsuvy]/.test(seg[j])) j++;
+            out += `<span class="tok-regex">${escapeHTML(seg.slice(i, j))}</span>`;
+            prevNonWS = "/";
+            prevWord = "";
+            i = j;
+            continue;
+          }
+        }
+      }
+
+      // 6. Decorators @decorator
+      if (ch === "@" && /[a-zA-Z_$]/.test(seg[i + 1] || "")) {
+        let j = i + 2;
+        while (j < n && /[a-zA-Z0-9_$.]/.test(seg[j])) j++;
+        out += `<span class="tok-macro">${escapeHTML(seg.slice(i, j))}</span>`;
+        prevNonWS = "@";
+        prevWord = "";
+        i = j;
+        continue;
+      }
+
+      // 7. Numeric literals (hex, binary, octal, floats, BigInt 100n)
+      if (ch >= "0" && ch <= "9" && (i === 0 || !/[a-zA-Z0-9_$]/.test(seg[i - 1]))) {
+        let j = i + 1;
+        while (j < n && /[0-9a-fA-FxXoObB_.]/.test(seg[j])) j++;
+        if ((seg[j - 1] === "e" || seg[j - 1] === "E") && (seg[j] === "+" || seg[j] === "-")) {
+          j++;
+          while (j < n && /[0-9_]/.test(seg[j])) j++;
+        }
+        if (seg[j] === "n" && !/[a-zA-Z0-9_$]/.test(seg[j + 1] || "")) j++;
+        out += `<span class="tok-num">${escapeHTML(seg.slice(i, j))}</span>`;
+        prevNonWS = "0";
+        prevWord = "";
+        i = j;
+        continue;
+      }
+
+      // 8. Multi-character JS/TS operators
+      const three = seg.slice(i, i + 3);
+      if (["===", "!==", ">>>", "...", "??=", "||=", "&&=", "**="].includes(three)) {
+        out += `<span class="tok-op">${escapeHTML(three)}</span>`;
+        prevNonWS = three[2];
+        prevWord = "";
+        i += 3;
+        continue;
+      }
+      const two = seg.slice(i, i + 2);
+      if (["=>", "?.","??", "<=", ">=", "==", "!=", "&&", "||", "**", "++", "--", "<<", ">>", "+=", "-=", "*=", "/=", "%="].includes(two)) {
+        out += `<span class="tok-op">${escapeHTML(two)}</span>`;
+        prevNonWS = two[1];
+        prevWord = "";
+        i += 2;
+        continue;
+      }
+
+      // 9. Identifiers, Keywords, Built-ins, Classes/Types, Function calls, Object keys
+      if (/[a-zA-Z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[a-zA-Z0-9_$]/.test(seg[j])) j++;
+        const word = seg.slice(i, j);
+        let k = j;
+        while (k < n && (seg[k] === " " || seg[k] === "\t")) k++;
+        const nextCh = seg[k] || "";
+
+        if (prevNonWS !== "." && JS_KEYWORDS.has(word)) {
+          out += `<span class="tok-kw">${word}</span>`;
+        } else if (prevNonWS !== "." && JS_LITERALS.has(word)) {
+          out += `<span class="tok-atom">${word}</span>`;
+        } else if (prevNonWS !== "." && JS_BUILTINS.has(word)) {
+          out += `<span class="tok-mod">${word}</span>`;
+        } else if (ch >= "A" && ch <= "Z") {
+          out += `<span class="tok-type">${escapeHTML(word)}</span>`;
+        } else if (nextCh === "(") {
+          out += `<span class="tok-fn">${escapeHTML(word)}</span>`;
+        } else if (seg[j] === ":" && seg[j + 1] !== ":" && prevNonWS !== "?") {
+          out += `<span class="tok-lbl">${escapeHTML(word)}</span>`;
+        } else if (prevNonWS === ".") {
+          out += `<span class="tok-var">${escapeHTML(word)}</span>`;
+        } else {
+          out += escapeHTML(word);
+        }
+        prevNonWS = word[word.length - 1];
+        prevWord = word;
+        i = j;
+        continue;
+      }
+
+      prevNonWS = ch;
+      prevWord = "";
+      out += escapeHTML(ch);
+      i++;
+    }
+    return out;
   }
 
   function highlightJSLine(line) {
-    const idx = line.indexOf("//");
-    if (idx === 0) return `<span class="tok-comment">${escapeHTML(line)}</span>`;
-    let html = escapeHTML(line)
-      .replace(/\b(export|import|from|as|function|const|let|return|if|else|throw|new|await|async|typeof|declare|type|readonly)\b/g, '<span class="tok-kw">$1</span>')
-      .replace(/\b(true|false|undefined|null)\b/g, '<span class="tok-num">$1</span>');
-    return html;
+    // JSDoc continuation lines: ` * @param {string} x`
+    if (/^\s*\*(?:\s|$)/.test(line)) {
+      let out = "";
+      let i = 0;
+      const n = line.length;
+      while (i < n) {
+        if (line[i] === "@" && /[a-zA-Z]/.test(line[i + 1] || "")) {
+          let j = i + 2;
+          while (j < n && /[a-zA-Z0-9_]/.test(line[j])) j++;
+          out += `<span class="tok-attr">${escapeHTML(line.slice(i, j))}</span>`;
+          i = j;
+          continue;
+        }
+        if (line[i] === "{") {
+          const closeIdx = line.indexOf("}", i + 1);
+          if (closeIdx > i) {
+            out += `<span class="tok-type">${escapeHTML(line.slice(i, closeIdx + 1))}</span>`;
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+        let j = i + 1;
+        while (j < n && line[j] !== "@" && line[j] !== "{") j++;
+        out += `<span class="tok-doc">${escapeHTML(line.slice(i, j))}</span>`;
+        i = j;
+      }
+      return out;
+    }
+    return highlightJSSegment(line);
   }
 
   function currentFileExt(path) {
     if (!path) return ".gleam";
-    if (path.endsWith(".d.ts")) return ".ts";
-    const dot = path.lastIndexOf(".");
-    return dot >= 0 ? path.slice(dot) : "";
+    const lower = path.toLowerCase();
+    if (lower.endsWith(".d.ts")) return ".ts";
+    if (lower.endsWith(".app.src")) return ".app";
+    const dot = lower.lastIndexOf(".");
+    return dot >= 0 ? lower.slice(dot) : "";
   }
 
   function getCursorLineCol() {
@@ -2787,32 +3286,46 @@
     }
   }
 
-  function applyQuickFix(fix) {
+  function applyQuickFix(fix, explicitPath = "") {
     if (fix.switchMode) {
       switchTargetMode(fix.switchMode);
       return;
     }
-    const tab = getActiveTab();
+    const targetPath = explicitPath || state.activePath;
+    const tab = state.tabs.find((t) => t.path === targetPath) || getActiveTab();
     if (!tab) return;
     const lines = tab.content.split("\n");
     const sLine = fix.span.start.line - 1;
     const eLine = fix.span.end.line - 1;
-    if (sLine < 0 || sLine >= lines.length) return;
+    if (sLine < 0 || sLine >= lines.length || eLine < sLine || eLine >= lines.length) return;
 
+    const c1 = Math.max(0, fix.span.start.column - 1);
+    const c2 = Math.max(0, fix.span.end.column - 1);
     if (sLine === eLine) {
       const row = lines[sLine];
-      const c1 = Math.max(0, fix.span.start.column - 1);
-      const c2 = Math.max(c1, fix.span.end.column - 1);
       if (fix.replacement === "" && c1 === 0 && c2 >= row.length) {
         lines.splice(sLine, 1);
       } else {
-        lines[sLine] = row.slice(0, c1) + fix.replacement + row.slice(c2);
+        lines[sLine] = row.slice(0, c1) + fix.replacement + row.slice(Math.max(c1, c2));
       }
+    } else {
+      const merged = lines[sLine].slice(0, c1) + fix.replacement + lines[eLine].slice(c2);
+      lines.splice(sLine, eLine - sLine + 1, ...merged.split("\n"));
     }
     const updatedSrc = lines.join("\n");
-    applyActiveBufferUpdate(updatedSrc, { markSaved: false });
-    triggerLiveAnalyze();
-    toast("クイックフィックスを適用しました");
+    syncBufferAcrossGroups(tab.path, updatedSrc, false);
+    if (state.activePath === tab.path && isTabUsingCodeEditor(tab)) {
+      applyActiveBufferUpdate(updatedSrc, { markSaved: false });
+    } else if (state.splitOpen && state.secondaryPath === tab.path && secTextarea) {
+      secTextarea.value = updatedSrc;
+      renderSecondaryCodeLayer();
+    }
+    if (isJSErlangFilePath(tab.path)) {
+      runLangAnalyzeNow(tab.path, updatedSrc);
+    } else {
+      triggerLiveAnalyze();
+    }
+    toast(`💡 クイックフィックスを適用しました: ${fix.title}`);
   }
 
   // ==================== AUTHENTIC VS CODE MINIMAP VIEWPORT SLIDER ENGINE ====================
@@ -2865,10 +3378,25 @@
         const x = Math.min(26, 4 + indent * 1.5);
         const len = Math.min(w - x - 6, trimmed.length * 1.1);
 
-        if (trimmed.startsWith("//")) ctx.fillStyle = "rgba(106, 153, 85, 0.58)";
-        else if (trimmed.startsWith("pub ") || trimmed.startsWith("fn ") || trimmed.startsWith("type ")) ctx.fillStyle = "rgba(86, 156, 214, 0.82)";
-        else if (trimmed.startsWith("import ")) ctx.fillStyle = "rgba(78, 201, 176, 0.72)";
-        else ctx.fillStyle = "rgba(195, 200, 210, 0.36)";
+        if (trimmed.startsWith("//") || trimmed.startsWith("%") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+          ctx.fillStyle = "rgba(106, 153, 85, 0.58)";
+        } else if (
+          trimmed.startsWith("pub ") ||
+          trimmed.startsWith("fn ") ||
+          trimmed.startsWith("type ") ||
+          trimmed.startsWith("export ") ||
+          trimmed.startsWith("function ") ||
+          trimmed.startsWith("async function ") ||
+          trimmed.startsWith("class ") ||
+          trimmed.startsWith("-module(") ||
+          trimmed.startsWith("-export(")
+        ) {
+          ctx.fillStyle = "rgba(86, 156, 214, 0.82)";
+        } else if (trimmed.startsWith("import ") || trimmed.startsWith("-include") || trimmed.startsWith("-record(") || trimmed.startsWith("-spec")) {
+          ctx.fillStyle = "rgba(78, 201, 176, 0.72)";
+        } else {
+          ctx.fillStyle = "rgba(195, 200, 210, 0.36)";
+        }
 
         ctx.fillRect(x, y, Math.max(4, len), Math.max(1.2, rowH - 0.8));
       }
@@ -3026,6 +3554,130 @@
   );
 
   // ==================== LIVE SEMANTIC ANALYSIS & INTELLISENSE ====================
+  function scheduleLangAnalyze(targetPath = "", explicitContent = undefined) {
+    clearTimeout(langAnalyzeTimer);
+    const path = targetPath || state.activePath;
+    if (!isJSErlangFilePath(path)) return;
+    langAnalyzeTimer = setTimeout(() => runLangAnalyzeNow(path, explicitContent), 120);
+  }
+
+  async function runLangAnalyzeNow(targetPath = "", explicitContent = undefined) {
+    const path = targetPath || state.activePath;
+    if (!isJSErlangFilePath(path)) return;
+    const leftTab = state.tabs.find((t) => t.path === path);
+    const rightTab = state.rightTabs.find((t) => t.path === path);
+    const content = explicitContent !== undefined
+      ? explicitContent
+      : (leftTab ? leftTab.content : rightTab ? rightTab.content : "");
+
+    if (langAnalyzeAbort) langAnalyzeAbort.abort();
+    langAnalyzeAbort = new AbortController();
+    const sig = langAnalyzeAbort.signal;
+
+    try {
+      const res = await api("/api/lang/analyze", {
+        signal: sig,
+        body: {
+          path,
+          content,
+          unsaved: collectUnsavedMap(),
+        },
+      });
+      if (sig.aborted) return;
+
+      if (leftTab) leftTab.langAnalysis = res;
+      if (rightTab) rightTab.langAnalysis = res;
+
+      if (Array.isArray(res.diagnostics) && res.diagnostics.length > 0) {
+        state.clientDiagnostics[path] = res.diagnostics;
+      } else {
+        delete state.clientDiagnostics[path];
+      }
+
+      const activeTab = getActiveTab();
+      if (activeTab && activeTab.path === path) {
+        renderFileModeBar(activeTab);
+        renderEditorLayer();
+      }
+      if (state.splitOpen) {
+        if (state.secondaryMode === "lang_map" && state.activePath === path) {
+          renderSecondarySplit();
+        } else if (state.secondaryMode === "file" && state.secondaryPath === path) {
+          renderSecondaryCodeLayer();
+        }
+      }
+      renderDiagnostics();
+      if ($("panel-outline")?.classList.contains("active")) {
+        renderOutlineAndCompat();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    }
+  }
+
+  const JS_COMPLETION_CATALOG = [
+    { label: "export function", insertText: "export function ", kind: "keyword", detail: "ES Module 公開関数", documentation: "Gleam の @external(javascript, ...) からも呼び出し可能な ES Module 関数を公開します。" },
+    { label: "export const", insertText: "export const ", kind: "keyword", detail: "ES Module 公開定数", documentation: "不変の定数またはアロー関数をモジュール外へ公開します。" },
+    { label: "async function", insertText: "async function ", kind: "keyword", detail: "非同期関数 (Promise)", documentation: "await を利用可能な非同期関数を宣言します。" },
+    { label: "import", insertText: "import {  } from \"./\";", kind: "keyword", detail: "ES Module インポート", documentation: "他の .mjs / .js モジュールからシンボルを読み込みます。" },
+    { label: "console.log", insertText: "console.log(", kind: "function", detail: "console.log(...data)", documentation: "標準出力へデバッグ値・オブジェクトを出力します。" },
+    { label: "Promise.all", insertText: "Promise.all([", kind: "function", detail: "Promise.all(iterable)", documentation: "複数の非同期処理を並列実行し、すべての完了を待機します。" },
+    { label: "JSON.stringify", insertText: "JSON.stringify(", kind: "function", detail: "JSON.stringify(value, null, 2)", documentation: "JavaScript 値を RFC 8259 JSON 文字列へシリアライズします。" },
+    { label: "JSON.parse", insertText: "JSON.parse(", kind: "function", detail: "JSON.parse(text)", documentation: "JSON 文字列をパースしてオブジェクトを復元します。" },
+    { label: "structuredClone", insertText: "structuredClone(", kind: "function", detail: "structuredClone(value)", documentation: "オブジェクトや配列をディープコピーします。" },
+    { label: "TextEncoder", insertText: "new TextEncoder()", kind: "type", detail: "UTF-8 Encoder", documentation: "文字列を Uint8Array (UTF-8 バイト列) に変換します。" },
+    { label: "try ... catch", insertText: "try {\n  \n} catch (err) {\n  console.error(err);\n}", kind: "snippet", detail: "例外ハンドリング", documentation: "例外を安全に捕捉してエラー処理を行います。" },
+  ];
+
+  const ERLANG_COMPLETION_CATALOG = [
+    { label: "-module", insertText: "-module().", kind: "attr", detail: "-module(name).", documentation: "Erlang モジュール名を宣言します（ファイル名と一致させる必要があります）。" },
+    { label: "-export", insertText: "-export([]).", kind: "attr", detail: "-export([fun/arity]).", documentation: "外部および Gleam @external(erlang, ...) から呼び出し可能な公開関数リストを宣言します。" },
+    { label: "-spec", insertText: "-spec ", kind: "attr", detail: "-spec fun(ArgType) -> RetType.", documentation: "Dialyzer / 型検査用の関数型仕様 (-spec) を記述します。" },
+    { label: "-record", insertText: "-record(state, {}).", kind: "attr", detail: "-record(Name, {field = default}).", documentation: "名前付きフィールドを持つ Erlang レコード構造体を定義します。" },
+    { label: "case ... of ... end", insertText: "case Expr of\n    {ok, Value} ->\n        Value;\n    {error, Reason} ->\n        {error, Reason}\nend", kind: "snippet", detail: "パターンマッチ分岐", documentation: "Erlang のパターンマッチによる条件分岐ブロックです。" },
+    { label: "receive ... after ... end", insertText: "receive\n    {From, Msg} ->\n        From ! {ok, Msg}\nafter 5000 ->\n    timeout\nend", kind: "snippet", detail: "BEAM メールボックス受信", documentation: "現在の BEAM プロセスのメールボックスからメッセージを受信します。" },
+    { label: "io:format", insertText: "io:format(\"~p~n\", [", kind: "function", detail: "io:format(Fmt, Args)", documentation: "標準出力にフォーマット文字列 (~s: 文字列, ~p: 任意の Erlang 項, ~n: 改行) を出力します。" },
+    { label: "erlang:system_info", insertText: "erlang:system_info(otp_release)", kind: "function", detail: "erlang:system_info(Item)", documentation: "BEAM VM の OTP リリース番号・スケジューラ数・プロセス上限を取得します。" },
+    { label: "lists:map", insertText: "lists:map(fun(X) -> X end, ", kind: "function", detail: "lists:map(Fun, List)", documentation: "リストの各要素に関数を適用した新しいリストを返します。" },
+    { label: "lists:foldl", insertText: "lists:foldl(fun(X, Acc) -> Acc end, ", kind: "function", detail: "lists:foldl(Fun, Acc0, List)", documentation: "リストを左から畳み込み計算します。" },
+    { label: "maps:get", insertText: "maps:get(", kind: "function", detail: "maps:get(Key, Map, Default)", documentation: "Erlang Map (#{k => v}) から指定キーの値を取得します。" },
+    { label: "spawn", insertText: "spawn(fun() ->  end)", kind: "function", detail: "spawn(Fun) -> pid()", documentation: "新しい軽量 BEAM プロセスを生成し PID を返します。" },
+    { label: "self", insertText: "self()", kind: "function", detail: "self() -> pid()", documentation: "現在実行中の BEAM プロセス自身の PID を返します。" },
+  ];
+
+  function buildLocalJSErlangCompletions(path, prefix) {
+    const q = (prefix || "").toLowerCase();
+    const curTab = getActiveTab();
+    const analysis = curTab && curTab.path === path ? curTab.langAnalysis : null;
+    const items = [];
+    const seen = new Set();
+
+    if (analysis && Array.isArray(analysis.symbols)) {
+      for (const sym of analysis.symbols) {
+        const bareName = (sym.name || "").replace(/\/\d+$/, "");
+        if (!bareName || seen.has(bareName)) continue;
+        if (q && !bareName.toLowerCase().includes(q)) continue;
+        seen.add(bareName);
+        items.push({
+          label: sym.name,
+          insertText: sym.kind === "function" ? `${bareName}(` : bareName,
+          kind: sym.kind || "function",
+          detail: sym.signature || sym.detail || "",
+          documentation: `${sym.exported ? "[公開 Export] " : "[ファイル内シンボル] "}行 ${sym.line}`,
+        });
+      }
+    }
+
+    const catalog = isErlangFilePath(path) ? ERLANG_COMPLETION_CATALOG : JS_COMPLETION_CATALOG;
+    for (const entry of catalog) {
+      if (seen.has(entry.label)) continue;
+      if (q && !entry.label.toLowerCase().includes(q) && !entry.insertText.toLowerCase().includes(q)) continue;
+      seen.add(entry.label);
+      items.push(entry);
+    }
+    return items.slice(0, 30);
+  }
+
   function triggerLiveAnalyze() {
     clearTimeout(analyzeTimer);
     analyzeTimer = setTimeout(runAnalyzeNow, 150);
@@ -3067,6 +3719,21 @@
   }
 
   async function openAutocomplete() {
+    if (isJSErlangFilePath(state.activePath)) {
+      const { line, col } = getCursorLineCol();
+      const before = textarea.value.slice(0, textarea.selectionStart);
+      const m = before.match(/[-:?A-Za-z0-9_$]*$/);
+      const prefix = m ? m[0] : "";
+      state.acPrefixLen = prefix.length;
+      state.acItems = buildLocalJSErlangCompletions(state.activePath, prefix);
+      state.acIndex = 0;
+      if (state.acItems.length === 0) {
+        hideAutocomplete();
+        return;
+      }
+      renderAutocompletePopup(line, col);
+      return;
+    }
     if (!state.activePath.endsWith(".gleam")) return;
     const { line, col } = getCursorLineCol();
     const before = textarea.value.slice(0, textarea.selectionStart);
@@ -3153,8 +3820,8 @@
   // Hover & Go-to-Definition
   textarea.addEventListener("mousemove", (e) => {
     clearTimeout(hoverTimer);
-    if (!state.activePath.endsWith(".gleam")) return;
-    hoverTimer = setTimeout(() => showHoverAtMouse(e), 340);
+    if (!state.activePath.endsWith(".gleam") && !isJSErlangFilePath(state.activePath)) return;
+    hoverTimer = setTimeout(() => showHoverAtMouse(e), 320);
   });
 
   textarea.addEventListener("mouseleave", () => {
@@ -3163,6 +3830,71 @@
     $("hoverCard").classList.add("hidden");
   });
 
+  function extractWordAtLineCol(src, line, col) {
+    const lines = (src || "").split("\n");
+    if (line < 1 || line > lines.length) return "";
+    const row = lines[line - 1] || "";
+    const idx = Math.max(0, Math.min(row.length - 1, col - 1));
+    if (!row || !/[A-Za-z0-9_@?#$:-]/.test(row[idx] || "")) return "";
+    let s = idx;
+    let e = idx;
+    while (s > 0 && /[A-Za-z0-9_@?#$:-]/.test(row[s - 1])) s--;
+    while (e + 1 < row.length && /[A-Za-z0-9_@:]/.test(row[e + 1])) e++;
+    return row.slice(s, e + 1);
+  }
+
+  function buildJSErlangHoverInfo(path, line, col) {
+    const curTab = getActiveTab();
+    if (!curTab || curTab.path !== path) return null;
+    const isErl = isErlangFilePath(path);
+    const badge = isErl ? "⚡ Erlang / BEAM" : "🟨 JavaScript / ESM";
+
+    // 1. Check line diagnostics (Grammar / Lint rule details)
+    const diags = (state.clientDiagnostics[path] || []).filter((d) => d.span?.start?.line === line);
+    const word = extractWordAtLineCol(curTab.content, line, col);
+    const analysis = curTab.langAnalysis;
+
+      if (analysis && word) {
+      const cleanWord = word.replace(/^[-?#]/, "").split(":")[0];
+      const sym = (analysis.symbols || []).find((s) => s.name === cleanWord || s.name.startsWith(cleanWord + "/"));
+      if (sym) {
+        const ffi = (analysis.ffiLinks || []).find((f) => f.targetFunc === cleanWord);
+        const docParts = [];
+        if (sym.doc) docParts.push(sym.doc);
+        if (sym.clauses > 1) docParts.push(`パターンマッチ関数節: ${sym.clauses} clauses`);
+        if (ffi) docParts.push(`✦ Gleam FFI 連携元: ${ffi.gleamFile}:${ffi.line} (pub fn ${ffi.gleamFunction})`);
+        if (diags.length > 0) docParts.push(`⚠ [${diags[0].code}] ${diags[0].message}`);
+        return {
+          signature: sym.signature || sym.name,
+          badge: `${badge} — ${sym.exported ? "公開 Export" : "内部定義"} (${path}:${sym.line})`,
+          documentation: docParts.join("\n"),
+        };
+      }
+    }
+
+    const cat = isErl ? ERLANG_COMPLETION_CATALOG : JS_COMPLETION_CATALOG;
+    if (word) {
+      const hit = cat.find((c) => c.label === word || c.label.startsWith(word));
+      if (hit) {
+        return {
+          signature: hit.detail || hit.label,
+          badge: `${badge} 標準機能 / 構文`,
+          documentation: hit.documentation + (diags[0] ? `\n⚠ [${diags[0].code}] ${diags[0].message}` : ""),
+        };
+      }
+    }
+
+    if (diags.length > 0) {
+      const d = diags[0];
+      return {
+        signature: `[${d.code}] ${d.severity === "error" ? "構文エラー" : "Lint 指摘"}`,
+        badge: `${badge} (${path}:${line})`,
+        documentation: d.message,
+      };
+    }
+    return null;
+  }
+
   async function showHoverAtMouse(e) {
     const rect = textarea.getBoundingClientRect();
     const lineH = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--editor-line-height")) || 21;
@@ -3170,6 +3902,24 @@
     const line = Math.floor((e.clientY - rect.top + textarea.scrollTop - 10) / lineH) + 1;
     const col = Math.floor((e.clientX - rect.left + textarea.scrollLeft - 14) / charW) + 1;
     if (line < 1 || col < 1) return;
+
+    if (isJSErlangFilePath(state.activePath)) {
+      const info = buildJSErlangHoverInfo(state.activePath, line, col);
+      const card = $("hoverCard");
+      if (!info) {
+        card.classList.add("hidden");
+        return;
+      }
+      card.innerHTML = `
+        <div class="hover-sig">${escapeHTML(info.signature)}</div>
+        <div style="font-size:11px;margin-bottom:4px;color:var(--info-blue)">${escapeHTML(info.badge)}</div>
+        ${info.documentation ? `<div class="hover-doc" style="white-space:pre-line">${escapeHTML(info.documentation)}</div>` : ""}
+      `;
+      card.style.left = Math.min(textarea.clientWidth - 360, Math.max(10, e.clientX - rect.left + 12)) + "px";
+      card.style.top = Math.min(textarea.clientHeight - 130, Math.max(10, e.clientY - rect.top + 16)) + "px";
+      card.classList.remove("hidden");
+      return;
+    }
 
     if (hoverAbort) hoverAbort.abort();
     hoverAbort = new AbortController();
@@ -3364,6 +4114,8 @@
 
         if (tab.fileKind === "json") {
           updateJSONValidationForTab(tab);
+        } else if (isJSErlangFilePath(tab.path)) {
+          runLangAnalyzeNow(tab.path, res.formatted);
         }
 
         renderFileTree();
@@ -3375,7 +4127,13 @@
         renderCompiledInspector();
         renderStatusBar();
         if (state.splitOpen) renderSecondarySplit();
-        const label = tab.fileKind === "json" ? `JSON を整形・保存しました (${tab.path})` : `Gleam コードを整形・反映しました (${tab.path})`;
+        const label = tab.fileKind === "json"
+          ? `JSON を整形・保存しました (${tab.path})`
+          : isErlangFilePath(tab.path)
+          ? `Erlang コードを整形・保存しました (${tab.path})`
+          : isJavaScriptFilePath(tab.path)
+          ? `JavaScript / TypeScript コードを整形・保存しました (${tab.path})`
+          : `Gleam コードを整形・反映しました (${tab.path})`;
         toast(res.warning ? "インデント整形を適用しました" : label);
       }
     } catch (err) {
@@ -3512,6 +4270,8 @@
         updateJSONValidationForTab(tab);
       } else if (tab.fileKind === "csv") {
         renderFileModeBar(tab);
+      } else if (isJSErlangFilePath(tab.path)) {
+        runLangAnalyzeNow(tab.path, res.content);
       }
     }
     const nowDirty = tab ? isTabDirty(tab) : false;
@@ -3524,12 +4284,19 @@
     renderEditorLayer();
     if (!tab || tab.path.endsWith(".gleam") || tab.path === "gleam.toml") {
       triggerLiveAnalyze();
+    } else if (isJSErlangFilePath(tab.path)) {
+      scheduleLangAnalyze(tab.path, textarea.value);
     }
-    if (state.splitOpen && (state.secondaryMode === "json_tree" || state.secondaryPath === state.activePath)) {
+    if (
+      state.splitOpen &&
+      (state.secondaryMode === "json_tree" ||
+        state.secondaryMode === "lang_map" ||
+        state.secondaryPath === state.activePath)
+    ) {
       if (state.secondaryMode === "file" && secTextarea && document.activeElement !== secTextarea) {
         secTextarea.value = textarea.value;
         renderSecondaryCodeLayer();
-      } else {
+      } else if (state.secondaryMode === "json_tree") {
         renderSecondarySplit();
       }
     }
@@ -3634,8 +4401,10 @@
       const trimmed = curLineText.trimEnd();
       const nextChar = val[pos];
 
-      if (trimmed.endsWith("{") || trimmed.endsWith("(") || trimmed.endsWith("[") || trimmed.endsWith("->")) {
-        if ((nextChar === "}" || nextChar === ")" || nextChar === "]") && !trimmed.endsWith("->")) {
+      const isErl = isErlangFilePath(state.activePath);
+      const erlBlockOpen = isErl && /\b(of|begin|receive|try)$/.test(trimmed);
+      if (trimmed.endsWith("{") || trimmed.endsWith("(") || trimmed.endsWith("[") || trimmed.endsWith("->") || erlBlockOpen) {
+        if ((nextChar === "}" || nextChar === ")" || nextChar === "]") && !trimmed.endsWith("->") && !erlBlockOpen) {
           const insert = "\n" + indent + "  \n" + indent;
           textarea.value = val.slice(0, pos) + insert + val.slice(pos);
           const caret = pos + 1 + indent.length + 2;
@@ -3643,7 +4412,7 @@
           syncEditorMutation();
           return;
         }
-        indent += "  ";
+        indent += isErl ? "    " : "  ";
       }
       const insert = "\n" + indent;
       textarea.value = val.slice(0, pos) + insert + val.slice(pos);
@@ -3686,10 +4455,13 @@
     let lineEnd = val.indexOf("\n", end);
     if (lineEnd < 0) lineEnd = val.length;
 
+    const prefix = commentPrefixForPath(state.activePath);
+    const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const stripRe = new RegExp(`^(\\s*)${escapedPrefix}\\s?`);
     const lines = val.slice(lineStart, lineEnd).split("\n");
-    const allCommented = lines.every((l) => l.trim().startsWith("//"));
+    const allCommented = lines.every((l) => l.trim().startsWith(prefix));
     const next = lines
-      .map((l) => (allCommented ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.replace(/^(\s*)/, "$1// ")))
+      .map((l) => (allCommented ? l.replace(stripRe, "$1") : l.replace(/^(\s*)/, `$1${prefix} `)))
       .join("\n");
 
     textarea.value = val.slice(0, lineStart) + next + val.slice(lineEnd);
@@ -3731,9 +4503,13 @@
     else if (lower.endsWith(".tsv")) $("stLang").textContent = "Rainbow TSV";
     else if (lower.endsWith(".json") || lower.endsWith(".webmanifest")) $("stLang").textContent = "JSON (RFC 8259)";
     else if (/\.(png|jpg|jpeg|gif|webp|svg|ico|bmp)$/.test(lower)) $("stLang").textContent = "Image";
-    else if (lower.endsWith(".mjs") || lower.endsWith(".js")) $("stLang").textContent = "JavaScript (ESM)";
-    else if (lower.endsWith(".d.ts") || lower.endsWith(".ts")) $("stLang").textContent = "TypeScript";
-    else if (lower.endsWith(".erl")) $("stLang").textContent = "Erlang";
+    else if (lower.endsWith(".mjs")) $("stLang").textContent = "JavaScript (ESM)";
+    else if (lower.endsWith(".cjs")) $("stLang").textContent = "JavaScript (CommonJS)";
+    else if (lower.endsWith(".js") || lower.endsWith(".jsx")) $("stLang").textContent = "JavaScript";
+    else if (lower.endsWith(".d.ts") || lower.endsWith(".ts") || lower.endsWith(".tsx")) $("stLang").textContent = "TypeScript";
+    else if (lower.endsWith(".erl")) $("stLang").textContent = "Erlang / OTP";
+    else if (lower.endsWith(".hrl")) $("stLang").textContent = "Erlang Header (.hrl)";
+    else if (lower.endsWith(".app") || lower.endsWith(".app.src")) $("stLang").textContent = "OTP App Spec";
     else if (lower.endsWith(".md")) $("stLang").textContent = "Markdown";
     else $("stLang").textContent = "Plain Text";
   }
@@ -4214,6 +4990,43 @@
 
     const outTree = $("outlineTree");
     outTree.innerHTML = "";
+    const curTab = getActiveTab();
+    if (curTab && isJSErlangFilePath(curTab.path)) {
+      const langSyms = curTab.langAnalysis?.symbols || [];
+      const accentColor = isErlangFilePath(curTab.path) ? "var(--beam-accent)" : "var(--js-text)";
+      for (const s of langSyms) {
+        const el = document.createElement("div");
+        el.className = "outline-item";
+        el.style.display = "flex";
+        el.style.alignItems = "center";
+        el.style.justifyContent = "space-between";
+        el.style.gap = "6px";
+        const ico = s.kind === "class" || s.kind === "type" ? "◆"
+          : s.kind === "record" ? "#"
+          : s.kind === "macro" ? "?"
+          : s.kind === "constant" ? "π"
+          : "ƒ";
+        const badge = s.exported
+          ? '<span class="lang-pill export">EXPORT</span>'
+          : `<span style="color:var(--text-dim);font-size:10.5px">Ln ${s.line}</span>`;
+        const subInfo = s.clauses > 1 ? `(${s.clauses}節)` : (s.arity !== undefined && isErlangFilePath(curTab.path) && !String(s.name).includes("/") ? `/${s.arity}` : "");
+        el.innerHTML = `
+          <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            <span style="color:${accentColor}">${ico}</span>
+            <strong>${escapeHTML(s.name)}</strong>
+            <span style="color:var(--text-dim);font-size:11px">${escapeHTML(subInfo)}</span>
+          </span>
+          ${badge}
+        `;
+        el.onclick = () => jumpToLineCol(s.line || 1, 1);
+        outTree.appendChild(el);
+      }
+      if (langSyms.length === 0) {
+        outTree.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim)">関数・クラス・レコード定義はまだありません</div>';
+      }
+      return;
+    }
+
     const modName = state.activePath.replace(/^(src|test)\//, "").replace(/\.gleam$/, "");
     const syms = state.outline?.length ? state.outline : (state.symbolsByModule[modName] || []);
     for (const s of syms) {
@@ -4225,7 +5038,7 @@
       outTree.appendChild(el);
     }
     if (syms.length === 0) {
-      outTree.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim)">.gleam ファイルを開くとシンボル一覧を表示します</div>';
+      outTree.innerHTML = '<div style="font-size:11.5px;color:var(--text-dim)">.gleam / .js / .erl ファイルを開くとシンボル一覧を表示します</div>';
     }
   }
 
@@ -7650,6 +8463,11 @@
       opt.value = "__json_tree__";
       opt.textContent = `🌳 JSON 構造ツリー: ${state.activePath}`;
       sel.appendChild(opt);
+    } else if (state.secondaryMode === "lang_map") {
+      const opt = document.createElement("option");
+      opt.value = "__lang_map__";
+      opt.textContent = `🧭 構造 & Lint マップ: ${state.activePath}`;
+      sel.appendChild(opt);
     }
     for (const f of files) {
       const opt = document.createElement("option");
@@ -7984,8 +8802,11 @@
     state.splitOpen = true;
     state.maximizedGroup = "";
     state.secondaryMode = "file";
-    await ensureRightTabLoaded(path);
+    const rTab = await ensureRightTabLoaded(path);
     state.secondaryPath = path;
+    if (isJSErlangFilePath(path)) {
+      runLangAnalyzeNow(path, rTab.content);
+    }
     renderTabs();
     await renderSecondarySplit();
   }
@@ -8081,6 +8902,20 @@
       state.secondaryMode = "file";
     }
 
+    if (state.secondaryMode === "lang_map") {
+      const cur = getActiveTab();
+      if (cur && isJSErlangFilePath(cur.path)) {
+        codePane?.classList.add("hidden");
+        specialPane?.classList.remove("hidden");
+        const langTitle = isErlangFilePath(cur.path) ? "Erlang 構造 & Lint マップ" : "JavaScript 構造 & Lint マップ";
+        $("secondaryBreadcrumbs").textContent = `${langTitle} — ${cur.path}`;
+        $("secondaryCursorInfo").textContent = cur.langAnalysis?.engine || "Grammar & Lint";
+        renderLangStructureMapPane(cur, specialPane);
+        return;
+      }
+      state.secondaryMode = "file";
+    }
+
     const files = flattenTreeFiles(state.tree);
     let target = state.secondaryPath;
     if (!target) {
@@ -8141,7 +8976,7 @@
   }
 
   $("secondaryFileSelect").addEventListener("change", (e) => {
-    if (e.target.value !== "__diff__" && e.target.value !== "__json_tree__") {
+    if (e.target.value !== "__diff__" && e.target.value !== "__json_tree__" && e.target.value !== "__lang_map__") {
       openInSecondarySplit(e.target.value);
     }
   });
@@ -8180,6 +9015,8 @@
       renderSecondaryCodeLayer();
       if (rTab.path.endsWith(".gleam") || rTab.path === "gleam.toml") {
         triggerLiveAnalyze();
+      } else if (isJSErlangFilePath(rTab.path)) {
+        scheduleLangAnalyze(rTab.path, secTextarea.value);
       }
       if (state.settings.autoSave) {
         clearTimeout(autoSaveTimer);
@@ -8195,9 +9032,13 @@
         syncSecondaryEditorScroll();
         return;
       }
-      // Ctrl+/ -> toggle // line comment in secondary editor
+      // Ctrl+/ -> toggle language-aware line comment in secondary editor
       if ((e.ctrlKey || e.metaKey) && e.key === "/") {
         e.preventDefault();
+        const rTab = getRightActiveTab();
+        const prefix = commentPrefixForPath(rTab?.path || "");
+        const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const stripRe = new RegExp(`^(\\s*)${escapedPrefix}\\s?`);
         const val = secTextarea.value;
         const start = secTextarea.selectionStart;
         const end = secTextarea.selectionEnd;
@@ -8205,9 +9046,9 @@
         let lineEnd = val.indexOf("\n", end);
         if (lineEnd < 0) lineEnd = val.length;
         const lines = val.slice(lineStart, lineEnd).split("\n");
-        const allCommented = lines.every((l) => l.trim().startsWith("//"));
+        const allCommented = lines.every((l) => l.trim().startsWith(prefix));
         const next = lines
-          .map((l) => (allCommented ? l.replace(/^(\s*)\/\/\s?/, "$1") : l.replace(/^(\s*)/, "$1// ")))
+          .map((l) => (allCommented ? l.replace(stripRe, "$1") : l.replace(/^(\s*)/, `$1${prefix} `)))
           .join("\n");
         secTextarea.value = val.slice(0, lineStart) + next + val.slice(lineEnd);
         secTextarea.setSelectionRange(lineStart, lineStart + next.length);
@@ -8738,7 +9579,7 @@
 
     // C. Large Text (> 1MB) Truncation Guard Banner
     if (fk === "large_text" || tab.fileMeta?.truncated) {
-      bar.classList.remove("hidden", "json-valid", "json-invalid");
+      bar.classList.remove("hidden", "json-valid", "json-invalid", "lang-js-banner", "lang-erl-banner");
       bar.classList.add("warn-banner");
       bar.innerHTML = `
         <div class="fmb-left">
@@ -8753,7 +9594,334 @@
       return;
     }
 
+    // D. JavaScript / TypeScript & Erlang / OTP Grammar, Lint & Structure Banner
+    if (isJSErlangFilePath(tab.path)) {
+      const isErl = isErlangFilePath(tab.path);
+      const lower = tab.path.toLowerCase();
+      const an = tab.langAnalysis;
+      const diags = an?.diagnostics || state.clientDiagnostics[tab.path] || [];
+      const errCount = diags.filter((d) => d.severity === "error").length;
+      const warnCount = diags.length - errCount;
+
+      bar.classList.remove("hidden", "json-valid", "json-invalid", "warn-banner", "lang-js-banner", "lang-erl-banner");
+      if (errCount > 0) bar.classList.add("json-invalid");
+      else if (warnCount > 0) bar.classList.add("warn-banner");
+      else bar.classList.add(isErl ? "lang-erl-banner" : "lang-js-banner");
+
+      const langLabel = isErl
+        ? (lower.endsWith(".hrl") ? "⚡ Erlang Header (.hrl)" : lower.endsWith(".app") || lower.endsWith(".app.src") ? "⚡ OTP App Spec" : "⚡ Erlang / OTP")
+        : (lower.endsWith(".d.ts") || lower.endsWith(".ts") || lower.endsWith(".tsx")
+            ? "🔷 TypeScript"
+            : lower.endsWith(".cjs")
+            ? "🟨 JavaScript (CommonJS)"
+            : "🟨 JavaScript (ESM)");
+
+      let statusHTML = `<span class="sfv-pill">構文・Lint 解析中...</span>`;
+      if (an) {
+        if (errCount > 0) {
+          statusHTML = `<span class="json-badge-err">✕ 構文エラー ${errCount} 件${warnCount > 0 ? ` · Lint ${warnCount} 件` : ""}</span>`;
+        } else if (warnCount > 0) {
+          statusHTML = `<span class="lang-badge-warn">⚠ 構文 OK · Lint 指摘 ${warnCount} 件</span>`;
+        } else {
+          statusHTML = `<span class="json-badge-ok">✓ 構文・Lint OK</span>`;
+        }
+      }
+
+      const metaPills = [];
+      if (an) {
+        if (isErl && an.moduleName) {
+          metaPills.push(`<span class="sfv-pill">-module(<strong>${escapeHTML(an.moduleName)}</strong>)</span>`);
+        } else if (!isErl && an.moduleKind) {
+          metaPills.push(`<span class="sfv-pill">${escapeHTML(an.moduleKind)}</span>`);
+        }
+        if ((an.behaviours || []).length > 0) {
+          metaPills.push(`<span class="sfv-pill">OTP: <strong>${escapeHTML(an.behaviours.join(", "))}</strong></span>`);
+        }
+        metaPills.push(`<span class="sfv-pill">公開 Export: <strong>${an.exportsCount ?? 0}</strong></span>`);
+        metaPills.push(`<span class="sfv-pill">シンボル: <strong>${(an.symbols || []).length}</strong></span>`);
+        if ((an.ffiLinks || []).length > 0) {
+          const brokenFFI = an.ffiLinks.some((f) => !f.foundInTarget);
+          metaPills.push(
+            `<span class="sfv-pill ${brokenFFI ? "dirty" : "safe"}">✦ Gleam FFI: ${(an.ffiLinks || []).length} 件</span>`
+          );
+        }
+      }
+
+      const mapActive = state.splitOpen && state.secondaryMode === "lang_map";
+      const canRun = isRunnableFilePath(tab.path);
+      const firstDiag = diags[0] || null;
+
+      bar.innerHTML = `
+        <div class="fmb-left">
+          <span class="lang-badge-pill ${isErl ? "erl" : "js"}">${langLabel}</span>
+          ${statusHTML}
+          ${metaPills.join("")}
+        </div>
+        <div class="fmb-right">
+          ${firstDiag ? `<button class="fmb-btn ${errCount > 0 ? "err-jump" : ""}" id="btnLangNextIssue" title="検出された構文エラー / Lint 指摘箇所へジャンプ">🎯 問題箇所へ移動 (Ln ${firstDiag.span?.start?.line || 1})</button>` : ""}
+          <button class="fmb-btn ${mapActive ? "active" : ""}" id="btnToggleLangMap" title="関数一覧・公開 Export・Gleam FFI 連携・Lint クイックフィックス・色分け凡例を右ペインにわかりやすく一覧表示">🧭 構造 &amp; Lint マップ</button>
+          <button class="fmb-btn" id="btnLangFormat" title="インデントと構文レイアウトを綺麗に整形 (Shift+Alt+F)">✨ 整形</button>
+          ${canRun ? `<button class="fmb-btn" id="btnLangRun" title="このファイルを直接実行">▶ 実行</button>` : ""}
+          <button class="fmb-btn primary" id="btnLangSave" title="保存 (Ctrl+S)">💾 保存</button>
+        </div>
+      `;
+
+      if (firstDiag) {
+        $("btnLangNextIssue").onclick = () => {
+          const curLn = getCursorLineCol().line;
+          const sorted = [...diags].sort((a, b) => (a.span?.start?.line || 1) - (b.span?.start?.line || 1));
+          const next = sorted.find((d) => (d.span?.start?.line || 1) > curLn) || sorted[0];
+          if (next) {
+            jumpToLineCol(next.span?.start?.line || 1, next.span?.start?.column || 1);
+          }
+        };
+      }
+      $("btnToggleLangMap").onclick = () => {
+        if (state.splitOpen && state.secondaryMode === "lang_map") {
+          state.splitOpen = false;
+          state.secondaryMode = "file";
+        } else {
+          state.splitOpen = true;
+          state.maximizedGroup = "";
+          state.secondaryMode = "lang_map";
+          if (!tab.langAnalysis) {
+            runLangAnalyzeNow(tab.path, tab.content);
+          }
+        }
+        renderFileModeBar(tab);
+        renderSecondarySplit();
+      };
+      $("btnLangFormat").onclick = () => formatActiveDocument();
+      if (canRun) {
+        $("btnLangRun").onclick = () => runFile(tab.path);
+      }
+      $("btnLangSave").onclick = () => saveActiveFile();
+      return;
+    }
+
     bar.classList.add("hidden");
+  }
+
+  function renderLangStructureMapPane(tab, container) {
+    if (!tab || !container) return;
+    const isErl = isErlangFilePath(tab.path);
+    const an = tab.langAnalysis;
+    if (!an) {
+      container.innerHTML = `<div class="lang-map-scroll"><div class="lang-map-card">構文と Lint を解析しています...</div></div>`;
+      runLangAnalyzeNow(tab.path, tab.content);
+      return;
+    }
+
+    const diags = an.diagnostics || [];
+    const symbols = an.symbols || [];
+    const ffiLinks = an.ffiLinks || [];
+    const exportsTotal = an.exportsCount ?? symbols.filter((s) => s.exported).length;
+    const errCount = diags.filter((d) => d.severity === "error").length;
+    const warnCount = diags.length - errCount;
+
+    const legendHTML = isErl
+      ? `
+        <span class="lang-legend-chip"><span class="tok-op">-module / -export</span> 属性宣言</span>
+        <span class="lang-legend-chip"><span class="tok-fn">func_name</span>( ) 関数定義・呼出</span>
+        <span class="lang-legend-chip"><span class="tok-mod">lists</span>: リモートモジュール</span>
+        <span class="lang-legend-chip"><span class="tok-var">Variable</span> 束縛変数 (大文字開始)</span>
+        <span class="lang-legend-chip"><span class="tok-atom">'atom' / ok / error</span> アトム</span>
+        <span class="lang-legend-chip"><span class="tok-macro">?MACRO / #record</span> マクロ・レコード</span>
+        <span class="lang-legend-chip"><span class="tok-interp">/utf8 /binary</span> Bitstring型指定</span>
+        <span class="lang-legend-chip"><span class="tok-comment">_Unused / %</span> 無視変数・コメント</span>
+      `
+      : `
+        <span class="lang-legend-chip"><span class="tok-kw">export / async / const</span> 予約語</span>
+        <span class="lang-legend-chip"><span class="tok-fn">functionName</span>( ) 関数・メソッド</span>
+        <span class="lang-legend-chip"><span class="tok-mod">Promise / JSON / console</span> 標準API</span>
+        <span class="lang-legend-chip"><span class="tok-type">ClassName</span> クラス・型名</span>
+        <span class="lang-legend-chip"><span class="tok-lbl">property</span>: オブジェクトキー</span>
+        <span class="lang-legend-chip"><span class="tok-str">\`text</span> <span class="tok-interp">\${expr}</span><span class="tok-str">\`</span> テンプレート展開</span>
+        <span class="lang-legend-chip"><span class="tok-regex">/pattern/gi</span> 正規表現</span>
+      `;
+
+    let diagsHTML = "";
+    if (diags.length === 0) {
+      diagsHTML = `
+        <div style="padding:10px 12px;border-radius:5px;background:rgba(115,201,145,0.1);border:1px solid rgba(115,201,145,0.3);color:var(--ok-green);font-size:12px">
+          ✓ 文法エラー・Lint 警告は検出されませんでした (${escapeHTML(an.engine || "")})
+        </div>
+      `;
+    } else {
+      diagsHTML = diags
+        .map((d, idx) => {
+          const ln = d.span?.start?.line || 1;
+          const col = d.span?.start?.column || 1;
+          const isErr = d.severity === "error";
+          const qfButtons = (d.quickFixes || [])
+            .map(
+              (qf, qIdx) =>
+                `<button class="fmb-btn primary" data-map-qf-diag="${idx}" data-map-qf-idx="${qIdx}">💡 ${escapeHTML(qf.title)}</button>`
+            )
+            .join("");
+          return `
+            <div class="lang-lint-item ${isErr ? "is-error" : ""}">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <span style="font-weight:600;color:${isErr ? "var(--err-red)" : "var(--warn-amber)"}">
+                  ${isErr ? "✕ 構文エラー" : "⚠ Lint 指摘"} [${escapeHTML(d.code)}]
+                </span>
+                <button class="fmb-btn" data-map-jump-ln="${ln}" data-map-jump-col="${col}">Ln ${ln}, Col ${col} へ移動</button>
+              </div>
+              <div style="line-height:1.5;color:var(--text-main)">${escapeHTML(d.message)}</div>
+              ${qfButtons ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${qfButtons}</div>` : ""}
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    let ffiHTML = "";
+    if (ffiLinks.length > 0) {
+      ffiHTML = `
+        <div class="lang-map-card">
+          <div class="lang-map-card-hdr">
+            <span>✦ Gleam <code>@external</code> FFI バインディング検証 (${ffiLinks.length})</span>
+            <span style="font-size:11px;color:var(--text-muted)">クリックで Gleam 側定義を開く</span>
+          </div>
+          ${ffiLinks
+            .map(
+              (f) => `
+              <div class="lang-sym-row" data-map-open-file="${escapeHTML(f.gleamFile)}" data-map-open-ln="${f.line || 1}">
+                <div class="lang-sym-left">
+                  <span class="lang-pill ${f.foundInTarget ? "ffi-ok" : "ffi-err"}">${f.foundInTarget ? "✓ Export済" : "✕ 未Export"}</span>
+                  <span class="lang-sym-sig">${escapeHTML(f.targetFunc)}${isErl ? `/${f.arity}` : "()"}</span>
+                  <span style="color:var(--text-dim);font-size:11px">← ${escapeHTML(f.gleamFile)}:${f.line || 1} (<code>pub fn ${escapeHTML(f.gleamFunction)}</code>)</span>
+                </div>
+                <span style="color:var(--info-blue);font-size:11px">開く →</span>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      `;
+    }
+
+    const symRowsHTML = symbols.length === 0
+      ? `<div style="color:var(--text-dim);font-size:12px;padding:6px 2px">関数・クラス・レコード定義はまだありません</div>`
+      : symbols
+          .map((s) => {
+            const ico = s.kind === "class" || s.kind === "type" ? "◆"
+              : s.kind === "record" ? "#"
+              : s.kind === "macro" ? "?"
+              : s.kind === "constant" ? "π"
+              : "ƒ";
+            const synSig = isErl ? highlightErlangLine(s.signature || s.name) : highlightJSLine(s.signature || s.name);
+            const extraNote = s.clauses > 1 ? `${s.clauses} 関数節` : (s.doc || "");
+            return `
+              <div class="lang-sym-row" data-map-jump-ln="${s.line || 1}" data-map-jump-col="1">
+                <div class="lang-sym-left">
+                  <span style="color:${isErl ? "var(--beam-accent)" : "var(--js-text)"};font-weight:700">${ico}</span>
+                  <span class="lang-pill ${s.exported ? "export" : "private"}">${s.exported ? "EXPORT" : "LOCAL"}</span>
+                  <span class="lang-sym-sig">${synSig}</span>
+                  ${extraNote ? `<span style="color:var(--text-dim);font-size:11px">— ${escapeHTML(extraNote)}</span>` : ""}
+                </div>
+                <span style="color:var(--text-dim);font-family:var(--editor-font);font-size:11px">Ln ${s.line}</span>
+              </div>
+            `;
+          })
+          .join("");
+
+    container.innerHTML = `
+      <div class="lang-map-scroll">
+        <div class="lang-map-hero">
+          <div class="lang-map-hero-top">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="lang-badge-pill ${isErl ? "erl" : "js"}">${isErl ? "⚡ Erlang / OTP 解析サマリ" : "🟨 JavaScript / TypeScript 解析サマリ"}</span>
+              <span style="font-size:11.5px;color:var(--text-muted)">エンジン: <strong>${escapeHTML(an.engine || "")}</strong></span>
+            </div>
+            <button class="fmb-btn" id="btnCloseLangMap">✕ マップを閉じる</button>
+          </div>
+          <div class="lang-map-stats">
+            <div class="lang-stat-box">
+              <span class="lang-stat-label">${isErl ? "モジュール名" : "モジュール形式"}</span>
+              <span class="lang-stat-val">${escapeHTML(isErl ? (an.moduleName || "(未宣言)") : (an.moduleKind || "Script"))}</span>
+            </div>
+            <div class="lang-stat-box">
+              <span class="lang-stat-label">公開 Export 数</span>
+              <span class="lang-stat-val" style="color:var(--ok-green)">${exportsTotal}</span>
+            </div>
+            <div class="lang-stat-box">
+              <span class="lang-stat-label">定義シンボル数</span>
+              <span class="lang-stat-val">${symbols.length}</span>
+            </div>
+            <div class="lang-stat-box">
+              <span class="lang-stat-label">構文エラー / Lint</span>
+              <span class="lang-stat-val" style="color:${errCount > 0 ? "var(--err-red)" : warnCount > 0 ? "var(--warn-amber)" : "var(--ok-green)"}">
+                ${errCount} エラー / ${warnCount} 警告
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="lang-map-card">
+          <div class="lang-map-card-hdr">
+            <span>🎨 シンタックス色分けガイド (${isErl ? "Erlang / BEAM" : "JavaScript / ESM"})</span>
+            <span style="font-size:11px;color:var(--text-dim)">Ctrl+/ で ${isErl ? "% " : "// "} コメント切替</span>
+          </div>
+          <div class="lang-legend-grid">${legendHTML}</div>
+        </div>
+
+        <div class="lang-map-card">
+          <div class="lang-map-card-hdr">
+            <span>🛡 文法チェック &amp; Lint 診断 (${diags.length})</span>
+            ${diags.length > 0 ? `<span style="font-size:11px;color:var(--text-muted)">ワンクリックで修正または該当行へ移動</span>` : ""}
+          </div>
+          ${diagsHTML}
+        </div>
+
+        ${ffiHTML}
+
+        <div class="lang-map-card">
+          <div class="lang-map-card-hdr">
+            <span>🧭 モジュール構造・シンボル一覧 (${symbols.length})</span>
+            <span style="font-size:11px;color:var(--text-muted)">行クリックでジャンプ</span>
+          </div>
+          ${symRowsHTML}
+        </div>
+      </div>
+    `;
+
+    const closeBtn = container.querySelector("#btnCloseLangMap");
+    if (closeBtn) {
+      closeBtn.onclick = () => {
+        state.splitOpen = false;
+        state.secondaryMode = "file";
+        renderFileModeBar(tab);
+        renderSecondarySplit();
+      };
+    }
+
+    container.querySelectorAll("[data-map-jump-ln]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const ln = parseInt(el.dataset.mapJumpLn, 10) || 1;
+        const col = parseInt(el.dataset.mapJumpCol, 10) || 1;
+        jumpToLineCol(ln, col);
+      });
+    });
+
+    container.querySelectorAll("[data-map-open-file]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const f = el.dataset.mapOpenFile;
+        const ln = parseInt(el.dataset.mapOpenLn, 10) || 1;
+        if (f) openFile(f, ln, 1);
+      });
+    });
+
+    container.querySelectorAll("[data-map-qf-diag]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const dIdx = parseInt(btn.dataset.mapQfDiag, 10);
+        const qIdx = parseInt(btn.dataset.mapQfIdx, 10);
+        const fix = diags[dIdx]?.quickFixes?.[qIdx];
+        if (fix) applyQuickFix(fix, tab.path);
+      });
+    });
   }
 
   function switchCsvMode(tab, nextMode) {

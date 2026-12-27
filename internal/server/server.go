@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gleam-ide/internal/gleam"
+	"gleam-ide/internal/langsupport"
 	"gleam-ide/internal/procutil"
 	"gleam-ide/internal/toolchain"
 	"gleam-ide/internal/workspace"
@@ -217,8 +218,9 @@ func (s *IDEServer) registerRoutes() {
 	s.mux.HandleFunc("/api/files/duplicate", s.handleFileDuplicate)
 	s.mux.HandleFunc("/api/files/delete", s.handleFileDelete)
 
-	// Language Intelligence & Live Target Output Preview
+	// Language Intelligence & Live Target Output Preview (Gleam + JavaScript + Erlang)
 	s.mux.HandleFunc("/api/intel/analyze", s.handleAnalyze)
+	s.mux.HandleFunc("/api/lang/analyze", s.handleLangAnalyze)
 	s.mux.HandleFunc("/api/intel/hover", s.handleHover)
 	s.mux.HandleFunc("/api/intel/complete", s.handleComplete)
 	s.mux.HandleFunc("/api/intel/definition", s.handleDefinition)
@@ -976,6 +978,53 @@ func (s *IDEServer) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *IDEServer) handleLangAnalyze(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path    string            `json:"path"`
+		Content string            `json:"content"`
+		Unsaved map[string]string `json:"unsaved"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+
+	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(req.Path), "./"))
+	lower := strings.ToLower(rel)
+
+	s.mu.Lock()
+	ws := s.ws
+	pa, _ := s.analyzeLocked(req.Unsaved, "")
+	nodeBin := s.tc.ResolveNode()
+	erlcBin := s.tc.ResolveErlc()
+	s.mu.Unlock()
+
+	src := req.Content
+	if src == "" && req.Unsaved != nil {
+		if u, ok := req.Unsaved[rel]; ok {
+			src = u
+		}
+	}
+	if src == "" && rel != "" {
+		if diskSrc, err := ws.ReadFile(rel); err == nil {
+			src = diskSrc
+		}
+	}
+
+	var result langsupport.FileAnalysis
+	switch {
+	case strings.HasSuffix(lower, ".erl") || strings.HasSuffix(lower, ".hrl") || strings.HasSuffix(lower, ".app") || strings.HasSuffix(lower, ".app.src"):
+		result = langsupport.AnalyzeErlang(rel, src, pa, erlcBin)
+	case strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".cjs") || strings.HasSuffix(lower, ".ts") || strings.HasSuffix(lower, ".tsx"):
+		result = langsupport.AnalyzeJavaScript(rel, src, pa, nodeBin)
+	default:
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("unsupported language analysis path: %s", rel))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s *IDEServer) handleHover(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		File    string            `json:"file"`
@@ -1139,6 +1188,10 @@ func (s *IDEServer) handleFormat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		formatted = prettyBuf.String() + "\n"
+	} else if strings.HasSuffix(lowerPath, ".js") || strings.HasSuffix(lowerPath, ".mjs") || strings.HasSuffix(lowerPath, ".cjs") || strings.HasSuffix(lowerPath, ".ts") {
+		formatted = langsupport.FormatJavaScript(req.Content)
+	} else if strings.HasSuffix(lowerPath, ".erl") || strings.HasSuffix(lowerPath, ".hrl") {
+		formatted = langsupport.FormatErlang(req.Content)
 	} else if gleamBin != "" && strings.HasSuffix(lowerPath, ".gleam") {
 		// Prefer external `gleam format --stdin` if installed, otherwise built-in AST formatter
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

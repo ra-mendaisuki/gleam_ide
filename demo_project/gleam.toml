@@ -1,7 +1,7 @@
 name = "gleam_showcase"
 version = "0.1.0"
 description = "Cross-target Gleam application built with Gleam Studio IDE"
-target = "erlang"
+target = "javascript"
 
 [javascript]
 typescript_declarations = true
