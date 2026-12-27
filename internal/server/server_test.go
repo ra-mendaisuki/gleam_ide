@@ -1,7 +1,9 @@
 package server
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -639,5 +641,364 @@ func TestGitFullWorkflowHistoryDiffBranchesRemotesPushPull(t *testing.T) {
 	featRead := doJSONReq(t, ide, http.MethodGet, "/api/files/read?path=src/feature_mod.gleam", nil)
 	if !strings.Contains(featRead["content"].(string), "pub fn feature_flag()") {
 		t.Fatalf("expected merged feature_mod.gleam present in cloned repository")
+	}
+}
+
+func TestWorkspaceBrowseAndOpenFromIDEBaseDir(t *testing.T) {
+	ideHome := t.TempDir()
+	initialWS := filepath.Join(ideHome, "demo_project")
+	siblingGleam := filepath.Join(ideHome, "another_gleam_app")
+	plainDocsDir := filepath.Join(ideHome, "plain_json_folder")
+
+	if err := os.MkdirAll(filepath.Join(siblingGleam, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingGleam, "gleam.toml"), []byte("name = \"another_gleam_app\"\nversion = \"0.1.0\"\ntarget = \"javascript\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingGleam, "src", "another_gleam_app.gleam"), []byte("pub fn greet() -> String {\n  \"hi\"\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(plainDocsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDocsDir, "config.json"), []byte("{\n  \"ok\": true\n}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ide, err := NewIDEServer(initialWS)
+	if err != nil {
+		t.Fatalf("NewIDEServer failed: %v", err)
+	}
+	// Simulate gleam-ide.exe being stored in ideHome
+	ide.IDEBaseDir = ideHome
+
+	// 1. Native desktop PickFolder must receive ide.IDEBaseDir as its starting directory (not initialWS)!
+	var capturedStartDir string
+	ide.Desktop.IsNativeDesktop = true
+	ide.Desktop.PickFolder = func(initialDir string) (string, error) {
+		capturedStartDir = initialDir
+		return siblingGleam, nil
+	}
+
+	pickRes := doJSONReq(t, ide, http.MethodPost, "/api/desktop/pick-folder", map[string]any{})
+	if !strings.EqualFold(filepath.Clean(capturedStartDir), filepath.Clean(ideHome)) {
+		t.Fatalf("expected PickFolder to start at IDEBaseDir %q, got %q", ideHome, capturedStartDir)
+	}
+	if !strings.EqualFold(filepath.Clean(pickRes["path"].(string)), filepath.Clean(siblingGleam)) {
+		t.Fatalf("unexpected picked path: %v", pickRes["path"])
+	}
+
+	// 2. /api/workspace/browse with empty path must browse starting from IDEBaseDir
+	browseRes := doJSONReq(t, ide, http.MethodPost, "/api/workspace/browse", map[string]any{})
+	if !strings.EqualFold(filepath.Clean(browseRes["currentDir"].(string)), filepath.Clean(ideHome)) {
+		t.Fatalf("expected /api/workspace/browse default currentDir=%q, got %q", ideHome, browseRes["currentDir"])
+	}
+	dirs := browseRes["directories"].([]any)
+	foundSibling := false
+	for _, rawD := range dirs {
+		dm := rawD.(map[string]any)
+		if dm["name"] == "another_gleam_app" && dm["hasGleamToml"] == true {
+			foundSibling = true
+		}
+	}
+	if !foundSibling {
+		t.Fatalf("expected another_gleam_app with hasGleamToml=true in browse list: %+v", dirs)
+	}
+
+	// 3. /api/workspace/open switches cleanly to siblingGleam
+	openGleam := doJSONReq(t, ide, http.MethodPost, "/api/workspace/open", map[string]any{"path": siblingGleam})
+	if !strings.EqualFold(filepath.Clean(openGleam["workspaceDir"].(string)), filepath.Clean(siblingGleam)) {
+		t.Fatalf("expected workspaceDir=%q, got %q", siblingGleam, openGleam["workspaceDir"])
+	}
+	if openGleam["defaultFile"] != "src/another_gleam_app.gleam" {
+		t.Fatalf("expected defaultFile='src/another_gleam_app.gleam', got %v", openGleam["defaultFile"])
+	}
+
+	// 4. Opening an existing non-Gleam folder must NOT pollute it with demo gleam.toml / src/gleam_showcase.gleam
+	openPlain := doJSONReq(t, ide, http.MethodPost, "/api/workspace/open", map[string]any{"path": plainDocsDir})
+	if _, statErr := os.Stat(filepath.Join(plainDocsDir, "gleam.toml")); statErr == nil {
+		t.Fatalf("expected plain non-Gleam directory NOT to have demo gleam.toml injected")
+	}
+	if openPlain["defaultFile"] != "config.json" {
+		t.Fatalf("expected existing 'config.json' selected as defaultFile, got %v", openPlain["defaultFile"])
+	}
+
+	// 5. Creating a new project without specifying parent creates it inside IDEBaseDir
+	newProj := doJSONReq(t, ide, http.MethodPost, "/api/project/new", map[string]any{
+		"name":     "created_in_ide_dir",
+		"template": "cross_platform",
+	})
+	expectedNewDir := filepath.Join(ideHome, "created_in_ide_dir")
+	if !strings.EqualFold(filepath.Clean(newProj["workspaceDir"].(string)), filepath.Clean(expectedNewDir)) {
+		t.Fatalf("expected new project created in IDEBaseDir (%q), got %q", expectedNewDir, newProj["workspaceDir"])
+	}
+}
+
+func TestNoUnhiddenExecCommandsInProductionCode(t *testing.T) {
+	repoRoot := filepath.Clean(filepath.Join("..", ".."))
+	err := filepath.Walk(repoRoot, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel, rErr := filepath.Rel(repoRoot, path)
+		if rErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if strings.HasPrefix(relSlash, "internal/procutil/") || strings.HasPrefix(relSlash, "tools/") {
+			return nil
+		}
+
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		for idx, ln := range lines {
+			if !strings.Contains(ln, "exec.Command") {
+				continue
+			}
+			// Intentional OS GUI window launches (Explorer / browser fallback) are GUI apps, not CLI terminals
+			if strings.Contains(ln, `"explorer.exe"`) || strings.Contains(ln, `"rundll32"`) || strings.Contains(ln, `"open"`) || strings.Contains(ln, `"xdg-open"`) {
+				continue
+			}
+			// Any CLI exec.Command/CommandContext must call procutil.HideWindow within the next 4 lines!
+			hasHide := false
+			end := idx + 5
+			if end > len(lines) {
+				end = len(lines)
+			}
+			for j := idx; j < end; j++ {
+				if strings.Contains(lines[j], "procutil.HideWindow(") {
+					hasHide = true
+					break
+				}
+			}
+			if !hasHide {
+				t.Fatalf("unhidden CLI subprocess found at %s:%d (%s) — use procutil.CommandContext or procutil.HideWindow to prevent terminal window flicker on Windows", relSlash, idx+1, strings.TrimSpace(ln))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildMockHexTarball(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var innerGz bytes.Buffer
+	gzw := gzip.NewWriter(&innerGz)
+	innerTw := tar.NewWriter(gzw)
+	for name, content := range files {
+		data := []byte(content)
+		if err := innerTw.WriteHeader(&tar.Header{
+			Name: name,
+			Mode: 0644,
+			Size: int64(len(data)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := innerTw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := innerTw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var outer bytes.Buffer
+	outerTw := tar.NewWriter(&outer)
+	verBytes := []byte("3")
+	_ = outerTw.WriteHeader(&tar.Header{Name: "VERSION", Mode: 0644, Size: int64(len(verBytes))})
+	_, _ = outerTw.Write(verBytes)
+
+	gzBytes := innerGz.Bytes()
+	if err := outerTw.WriteHeader(&tar.Header{
+		Name: "contents.tar.gz",
+		Mode: 0644,
+		Size: int64(len(gzBytes)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outerTw.Write(gzBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := outerTw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return outer.Bytes()
+}
+
+func TestHexPackageSyncAndDynamicExternalLibraryAdaptation(t *testing.T) {
+	stdlibTar := buildMockHexTarball(t, map[string]string{
+		"gleam.toml": "name = \"gleam_stdlib\"\nversion = \"0.99.0\"\n",
+		"src/gleam/list.gleam": `//// Latest gleam_stdlib v0.99.0 list module
+@external(
+  javascript,
+  "../gleam_stdlib.mjs",
+  "map",
+)
+pub fn map(list: List(a), with fun: fn(a) -> b) -> List(b)
+
+/// Newly added future gleam_stdlib API
+pub fn sliding_pairs_2027(items: List(a)) -> List(#(a, a)) {
+  case items {
+    [a, b, ..] -> [#(a, b)]
+    _ -> []
+  }
+}
+`,
+	})
+
+	futureUITar := buildMockHexTarball(t, map[string]string{
+		"gleam.toml": "name = \"future_ui\"\nversion = \"2.4.0\"\n\n[dependencies]\ngleam_stdlib = \">= 0.60.0 and < 2.0.0\"\n",
+		"src/future_ui/island.gleam": `//// Modern external UI package using latest Gleam v1.17+ syntax
+pub type Island {
+  Island(id: String, hydrate: Bool)
+}
+
+pub fn mount(id: String) -> Island {
+  let hydrate = True
+  let node = Island(id:, hydrate:)
+  node |> echo as "mounted-island"
+}
+
+pub fn decode_header(raw: BitArray) -> Result(String, Nil) {
+  case raw {
+    <<"UI":utf8, _ver:8, _rest:bits>> -> Ok("valid")
+    _ -> Error(Nil)
+  }
+}
+`,
+	})
+
+	hexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/packages/gleam_stdlib":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"gleam_stdlib","releases":[{"version":"0.60.0"},{"version":"0.99.0"}]}`))
+		case "/api/packages/future_ui":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"future_ui","releases":[{"version":"2.1.0"},{"version":"2.4.0"}]}`))
+		case "/tarballs/gleam_stdlib-0.99.0.tar":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(stdlibTar)
+		case "/tarballs/future_ui-2.4.0.tar":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(futureUITar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer hexSrv.Close()
+
+	sharedHexCache := t.TempDir()
+	wsDir := t.TempDir()
+	ide, err := NewIDEServer(wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ide.tc.HexAPIBaseURL = hexSrv.URL
+	ide.tc.HexRepoBaseURL = hexSrv.URL
+	ide.tc.HexCacheDir = sharedHexCache
+	ide.ws.ExternalCacheDir = sharedHexCache
+
+	// Add external dependency future_ui to gleam.toml and write code using brand-new APIs from both gleam_stdlib v0.99.0 & future_ui v2.4.0
+	doJSONReq(t, ide, http.MethodPost, "/api/packages/update", map[string]any{
+		"name":       "future_ui",
+		"constraint": ">= 2.0.0 and < 3.0.0",
+		"dev":        false,
+		"remove":     false,
+	})
+
+	appSrc := `import future_ui/island
+import gleam/list
+
+pub fn render_app() -> Bool {
+  let pairs = list.sliding_pairs_2027([10, 20, 30])
+  let widget = island.mount("hero")
+  let _ = pairs
+  widget.hydrate
+}
+`
+	preWrite := doJSONReq(t, ide, http.MethodPost, "/api/files/write", map[string]any{
+		"path":    "src/app.gleam",
+		"content": appSrc,
+	})
+	if len(preWrite["diagnostics"].([]any)) == 0 {
+		t.Fatalf("expected missing module/member diagnostics before Hex sync")
+	}
+
+	// Sync latest external libraries via POST /api/packages/sync
+	syncRes := doJSONReq(t, ide, http.MethodPost, "/api/packages/sync", map[string]any{
+		"upgradeLatest": true,
+	})
+	if syncRes["ok"] != true {
+		t.Fatalf("expected /api/packages/sync ok=true, got: %+v", syncRes)
+	}
+	if diags, _ := syncRes["diagnostics"].([]any); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics immediately after Hex sync adapted latest gleam_stdlib & future_ui, got: %+v", diags)
+	}
+
+	// Verify import path autocomplete now includes `future_ui/island`
+	compRes := doJSONReq(t, ide, http.MethodPost, "/api/intel/complete", map[string]any{
+		"file": "src/app.gleam",
+		"line": 1,
+		"col":  14,
+	})
+	foundImportComp := false
+	for _, rawIt := range compRes["items"].([]any) {
+		it := rawIt.(map[string]any)
+		if it["label"] == "future_ui/island" {
+			foundImportComp = true
+		}
+	}
+	if !foundImportComp {
+		t.Fatalf("expected import completion to suggest synced external module future_ui/island, got: %+v", compRes["items"])
+	}
+
+	// Verify Go-To-Definition jumps directly into the synced external library source
+	defRes := doJSONReq(t, ide, http.MethodPost, "/api/intel/definition", map[string]any{
+		"file": "src/app.gleam",
+		"line": 6,
+		"col":  23,
+	})
+	loc, _ := defRes["location"].(map[string]any)
+	if loc == nil || loc["file"] != "build/packages/future_ui/src/future_ui/island.gleam" {
+		t.Fatalf("expected definition jump to synced package file, got: %+v", defRes)
+	}
+
+	// Verify second brand-new workspace automatically inherits cached gleam_stdlib v0.99.0 & future_ui v2.4.0 offline in 0ms!
+	wsDir2 := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(wsDir2, "src"), 0755)
+	_ = os.WriteFile(filepath.Join(wsDir2, "gleam.toml"), []byte("name = \"second_ws\"\nversion = \"0.1.0\"\n\n[dependencies]\ngleam_stdlib = \">= 0.44.0 and < 2.0.0\"\nfuture_ui = \">= 2.0.0 and < 3.0.0\"\n"), 0644)
+	_ = os.WriteFile(filepath.Join(wsDir2, "src", "second_ws.gleam"), []byte(appSrc), 0644)
+
+	ide2, err := NewIDEServer(wsDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ide2.ws.ExternalCacheDir = sharedHexCache
+	ide2.ws.InvalidatePackageCache()
+
+	an2 := doJSONReq(t, ide2, http.MethodPost, "/api/intel/analyze", map[string]any{
+		"activeFile": "src/second_ws.gleam",
+	})
+	if diags2 := an2["diagnostics"].([]any); len(diags2) != 0 {
+		t.Fatalf("expected second workspace to auto-adapt from global Hex cache with 0 diagnostics, got: %+v", diags2)
+	}
+	// Reading the virtual cached external library file via /api/files/read must succeed even without build/packages in wsDir2!
+	virtRead := doJSONReq(t, ide2, http.MethodGet, "/api/files/read?path=build/packages/future_ui/src/future_ui/island.gleam", nil)
+	if !strings.Contains(virtRead["content"].(string), "pub fn mount") {
+		t.Fatalf("expected virtual global cache read of island.gleam to succeed, got: %+v", virtRead)
 	}
 }

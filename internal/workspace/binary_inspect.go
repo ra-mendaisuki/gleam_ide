@@ -72,7 +72,12 @@ func (m *Manager) InspectAndReadFile(rel string) (*FileReadResult, error) {
 	}
 	f, err := os.Open(full)
 	if err != nil {
-		return nil, err
+		if virt := m.ResolveVirtualPackageFile(rel); virt != "" {
+			f, err = os.Open(virt)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer f.Close()
 

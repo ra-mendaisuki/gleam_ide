@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // FileNode represents a file or directory in the IDE Project Explorer.
@@ -40,7 +42,23 @@ type SearchOptions struct {
 
 // Manager manages the active Gleam project directory on disk.
 type Manager struct {
-	RootDir string
+	RootDir          string
+	ExternalCacheDir string
+
+	pkgCacheMu  sync.Mutex
+	pkgStampKey string
+	pkgSources  map[string]string
+	pkgVirtual  map[string]string // virtual rel ("build/packages/...") -> abs path in ExternalCacheDir
+}
+
+func defaultGlobalHexCacheDir() string {
+	if base, err := os.UserCacheDir(); err == nil && base != "" {
+		return filepath.Join(base, "GleamStudioIDE", "hex_cache")
+	}
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		return filepath.Join(local, "GleamStudioIDE", "hex_cache")
+	}
+	return filepath.Join(os.TempDir(), "GleamStudioIDE", "hex_cache")
 }
 
 func NewManager(rootDir string) (*Manager, error) {
@@ -51,7 +69,31 @@ func NewManager(rootDir string) (*Manager, error) {
 	if err := os.MkdirAll(abs, 0755); err != nil {
 		return nil, err
 	}
-	return &Manager{RootDir: abs}, nil
+	return &Manager{
+		RootDir:          abs,
+		ExternalCacheDir: defaultGlobalHexCacheDir(),
+	}, nil
+}
+
+// InvalidatePackageCache forces the next workspace analysis to reload build/packages & global Hex cache sources.
+func (m *Manager) InvalidatePackageCache() {
+	m.pkgCacheMu.Lock()
+	m.pkgStampKey = ""
+	m.pkgSources = nil
+	m.pkgVirtual = nil
+	m.pkgCacheMu.Unlock()
+}
+
+// ResolveVirtualPackageFile maps a virtual "build/packages/<pkg>/..." path to a cached file in ExternalCacheDir if present.
+func (m *Manager) ResolveVirtualPackageFile(rel string) string {
+	norm := filepath.ToSlash(strings.TrimPrefix(rel, "./"))
+	m.pkgCacheMu.Lock()
+	abs := m.pkgVirtual[norm]
+	m.pkgCacheMu.Unlock()
+	if abs != "" {
+		return abs
+	}
+	return ""
 }
 
 func (m *Manager) SafePath(rel string) (string, error) {
@@ -131,11 +173,184 @@ func (m *Manager) buildNode(absPath, relPath string, includeBuild bool, gitStatu
 	return node, nil
 }
 
-// LoadGleamSources reads all .gleam files under src/ and test/ (plus installed packages under build/packages/*/src/)
+// loadCachedPackageSources returns build/packages/*/src/**/*.gleam (plus global Hex cache fallback for gleam.toml deps)
+// cached by packages.toml, gleam.toml, & directory mtime.
+func (m *Manager) loadCachedPackageSources() map[string]string {
+	pkgDir := filepath.Join(m.RootDir, "build", "packages")
+	var stampParts []string
+	if dirInfo, err := os.Stat(pkgDir); err == nil && dirInfo.IsDir() {
+		stampParts = append(stampParts, fmt.Sprintf("d:%d", dirInfo.ModTime().UnixNano()))
+		if tomlInfo, tErr := os.Stat(filepath.Join(pkgDir, "packages.toml")); tErr == nil {
+			stampParts = append(stampParts, fmt.Sprintf("pt:%d:%d", tomlInfo.Size(), tomlInfo.ModTime().UnixNano()))
+		}
+	}
+	gleamTomlPath := filepath.Join(m.RootDir, "gleam.toml")
+	if gtInfo, gErr := os.Stat(gleamTomlPath); gErr == nil {
+		stampParts = append(stampParts, fmt.Sprintf("gt:%d:%d", gtInfo.Size(), gtInfo.ModTime().UnixNano()))
+	}
+	cacheDir := m.ExternalCacheDir
+	if cacheDir != "" {
+		if cInfo, cErr := os.Stat(cacheDir); cErr == nil && cInfo.IsDir() {
+			stampParts = append(stampParts, fmt.Sprintf("hc:%d", cInfo.ModTime().UnixNano()))
+		}
+	}
+	stamp := strings.Join(stampParts, "|")
+
+	m.pkgCacheMu.Lock()
+	if m.pkgSources != nil && m.pkgStampKey == stamp && stamp != "" {
+		cached := m.pkgSources
+		m.pkgCacheMu.Unlock()
+		return cached
+	}
+	m.pkgCacheMu.Unlock()
+
+	loaded := map[string]string{}
+	virtualPaths := map[string]string{}
+	foundLocalPkgs := map[string]bool{}
+
+	if dirInfo, err := os.Stat(pkgDir); err == nil && dirInfo.IsDir() {
+		_ = filepath.Walk(pkgDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return nil
+			}
+			rel, rErr := filepath.Rel(m.RootDir, path)
+			if rErr != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if strings.HasSuffix(relSlash, ".gleam") && strings.Contains(relSlash, "/src/") {
+				if data, err := os.ReadFile(path); err == nil {
+					loaded[relSlash] = string(data)
+					rest := strings.TrimPrefix(relSlash, "build/packages/")
+					if slashIdx := strings.IndexByte(rest, '/'); slashIdx > 0 {
+						foundLocalPkgs[rest[:slashIdx]] = true
+					}
+				}
+			}
+			return nil
+		})
+	}
+
+	// Zero-latency global Hex cache fallback for dependencies declared in gleam.toml (including gleam_stdlib)
+	if cacheDir != "" {
+		wantedPkgs := extractDeclaredDepNames(gleamTomlPath)
+		for _, pkgName := range wantedPkgs {
+			if foundLocalPkgs[pkgName] {
+				continue
+			}
+			cachedPkgDir := pickLatestCachedPkgDir(cacheDir, pkgName)
+			if cachedPkgDir == "" {
+				continue
+			}
+			srcRoot := filepath.Join(cachedPkgDir, "src")
+			_ = filepath.Walk(srcRoot, func(path string, info os.FileInfo, err error) error {
+				if err != nil || info.IsDir() || !strings.HasSuffix(path, ".gleam") {
+					return nil
+				}
+				relSub, rErr := filepath.Rel(srcRoot, path)
+				if rErr != nil {
+					return nil
+				}
+				virtRel := "build/packages/" + pkgName + "/src/" + filepath.ToSlash(relSub)
+				if data, readErr := os.ReadFile(path); readErr == nil {
+					loaded[virtRel] = string(data)
+					virtualPaths[virtRel] = path
+				}
+				return nil
+			})
+		}
+	}
+
+	m.pkgCacheMu.Lock()
+	m.pkgStampKey = stamp
+	m.pkgSources = loaded
+	m.pkgVirtual = virtualPaths
+	m.pkgCacheMu.Unlock()
+	return loaded
+}
+
+var simpleDepKeyRe = regexp.MustCompile(`^([A-Za-z0-9_-]+)\s*=`)
+
+func extractDeclaredDepNames(gleamTomlPath string) []string {
+	raw, err := os.ReadFile(gleamTomlPath)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{"gleam_stdlib": true}
+	var out []string
+	out = append(out, "gleam_stdlib")
+	section := ""
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			continue
+		}
+		if section == "dependencies" || section == "dev-dependencies" || section == "dev_dependencies" {
+			if m := simpleDepKeyRe.FindStringSubmatch(trimmed); len(m) == 2 && !seen[m[1]] {
+				seen[m[1]] = true
+				out = append(out, m[1])
+			}
+		}
+	}
+	return out
+}
+
+func pickLatestCachedPkgDir(cacheDir, pkgName string) string {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return ""
+	}
+	prefix := pkgName + "-"
+	type cand struct {
+		dir string
+		ver [3]int
+		raw string
+	}
+	var dirs []cand
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
+			full := filepath.Join(cacheDir, e.Name())
+			if st, sErr := os.Stat(filepath.Join(full, "src")); sErr == nil && st.IsDir() {
+				verStr := strings.TrimPrefix(e.Name(), prefix)
+				if idx := strings.IndexAny(verStr, "-+"); idx >= 0 {
+					verStr = verStr[:idx]
+				}
+				parts := strings.Split(strings.TrimPrefix(verStr, "v"), ".")
+				var nums [3]int
+				for i := 0; i < 3 && i < len(parts); i++ {
+					nums[i], _ = strconv.Atoi(parts[i])
+				}
+				dirs = append(dirs, cand{dir: full, ver: nums, raw: e.Name()})
+			}
+		}
+	}
+	if len(dirs) == 0 {
+		return ""
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		for k := 0; k < 3; k++ {
+			if dirs[i].ver[k] != dirs[j].ver[k] {
+				return dirs[i].ver[k] < dirs[j].ver[k]
+			}
+		}
+		return dirs[i].raw < dirs[j].raw
+	})
+	return dirs[len(dirs)-1].dir
+}
+
+// LoadGleamSources reads all .gleam files under src/ and test/ (plus cached installed packages under build/packages/*/src/)
 // and tracks all workspace files.
 func (m *Manager) LoadGleamSources(unsavedBuffers map[string]string) (map[string]string, map[string]bool) {
 	gleamFiles := map[string]string{}
 	allFiles := map[string]bool{}
+
+	for k, v := range m.loadCachedPackageSources() {
+		gleamFiles[k] = v
+	}
 
 	_ = filepath.Walk(m.RootDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -147,29 +362,15 @@ func (m *Manager) LoadGleamSources(unsavedBuffers map[string]string) (map[string
 		}
 		relSlash := filepath.ToSlash(rel)
 		if info.IsDir() {
-			if relSlash == ".git" || relSlash == "node_modules" {
-				return filepath.SkipDir
-			}
-			if relSlash == "build" {
-				return nil
-			}
-			if strings.HasPrefix(relSlash, "build/") && relSlash != "build/packages" && !strings.HasPrefix(relSlash, "build/packages/") {
+			if relSlash == ".git" || relSlash == "node_modules" || relSlash == "build" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasPrefix(relSlash, "build/") {
-			allFiles[relSlash] = true
-		}
-		if strings.HasSuffix(relSlash, ".gleam") {
-			if strings.HasPrefix(relSlash, "src/") || strings.HasPrefix(relSlash, "test/") {
-				if data, err := os.ReadFile(path); err == nil {
-					gleamFiles[relSlash] = string(data)
-				}
-			} else if strings.HasPrefix(relSlash, "build/packages/") && strings.Contains(relSlash, "/src/") {
-				if data, err := os.ReadFile(path); err == nil {
-					gleamFiles[relSlash] = string(data)
-				}
+		allFiles[relSlash] = true
+		if strings.HasSuffix(relSlash, ".gleam") && (strings.HasPrefix(relSlash, "src/") || strings.HasPrefix(relSlash, "test/")) {
+			if data, err := os.ReadFile(path); err == nil {
+				gleamFiles[relSlash] = string(data)
 			}
 		}
 		return nil
@@ -193,6 +394,11 @@ func (m *Manager) ReadFile(rel string) (string, error) {
 	}
 	b, err := os.ReadFile(full)
 	if err != nil {
+		if virt := m.ResolveVirtualPackageFile(rel); virt != "" {
+			if vb, vErr := os.ReadFile(virt); vErr == nil {
+				return string(vb), nil
+			}
+		}
 		return "", err
 	}
 	return string(b), nil

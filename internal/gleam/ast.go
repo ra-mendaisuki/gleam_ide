@@ -162,11 +162,13 @@ func (*BlockExpr) exprNode()          {}
 func (e *BlockExpr) GetSpan() Span    { return e.Span }
 
 type LetExpr struct {
-	Assert  bool      `json:"assert"`
-	Pattern Pattern   `json:"pattern"`
-	Type    *TypeExpr `json:"type,omitempty"`
-	Value   Expr      `json:"value"`
-	Span    Span      `json:"span"`
+	Assert          bool      `json:"assert"`
+	ShorthandAssert bool      `json:"shorthandAssert,omitempty"`
+	Pattern         Pattern   `json:"pattern"`
+	Type            *TypeExpr `json:"type,omitempty"`
+	Value           Expr      `json:"value"`
+	Message         Expr      `json:"message,omitempty"`
+	Span            Span      `json:"span"`
 }
 
 func (*LetExpr) exprNode()       {}
@@ -341,9 +343,21 @@ type ListExpr struct {
 func (*ListExpr) exprNode()       {}
 func (e *ListExpr) GetSpan() Span { return e.Span }
 
+type BitArrayOption struct {
+	Name string `json:"name"`          // e.g. "utf8", "bytes", "bits", "int", "unsigned", "big", "size", "unit", or size literal "8"
+	Arg  Expr   `json:"arg,omitempty"` // non-nil for size(expr) or unit(n)
+	Span Span   `json:"span"`
+}
+
+type BitArraySegment struct {
+	Value   Expr             `json:"value"`
+	Options []BitArrayOption `json:"options,omitempty"`
+	Span    Span             `json:"span"`
+}
+
 type BitArrayExpr struct {
-	Segments []Expr `json:"segments"`
-	Span     Span   `json:"span"`
+	Segments []BitArraySegment `json:"segments"`
+	Span     Span              `json:"span"`
 }
 
 func (*BitArrayExpr) exprNode()       {}
@@ -382,33 +396,55 @@ func (*PanicExpr) exprNode()       {}
 func (e *PanicExpr) GetSpan() Span { return e.Span }
 
 type EchoExpr struct {
-	Value Expr `json:"value"`
-	Span  Span `json:"span"`
+	Value   Expr `json:"value,omitempty"`
+	Message Expr `json:"message,omitempty"`
+	Span    Span `json:"span"`
 }
 
 func (*EchoExpr) exprNode()       {}
 func (e *EchoExpr) GetSpan() Span { return e.Span }
 
+type BitArrayPatternSegment struct {
+	Pattern Pattern          `json:"pattern"`
+	Options []BitArrayOption `json:"options,omitempty"`
+	Span    Span             `json:"span"`
+}
+
 // Pattern represents a Gleam pattern in `let` or `case`.
 type Pattern struct {
-	Kind       string         `json:"kind"` // "wildcard", "var", "int", "float", "string", "bool", "nil", "tuple", "list", "constructor", "concat"
-	Name       string         `json:"name,omitempty"`
-	Module     string         `json:"module,omitempty"`
-	Literal    string         `json:"literal,omitempty"`
-	IntVal     int64          `json:"intVal,omitempty"`
-	FloatVal   float64        `json:"floatVal,omitempty"`
-	BoolVal    bool           `json:"boolVal,omitempty"`
-	Elements   []Pattern      `json:"elements,omitempty"`
-	Tail       *Pattern       `json:"tail,omitempty"`
-	Fields     []PatternField `json:"fields,omitempty"`
-	HasSpread  bool           `json:"hasSpread,omitempty"`
-	Prefix     string         `json:"prefix,omitempty"` // "prefix" <> rest
-	Alias      string         `json:"alias,omitempty"`  // pat as alias
-	Span       Span           `json:"span"`
+	Kind         string                   `json:"kind"` // "wildcard", "var", "int", "float", "string", "bool", "nil", "tuple", "list", "constructor", "concat", "bit_array", "const_ref"
+	Name         string                   `json:"name,omitempty"`
+	Module       string                   `json:"module,omitempty"`
+	Literal      string                   `json:"literal,omitempty"`
+	IntVal       int64                    `json:"intVal,omitempty"`
+	FloatVal     float64                  `json:"floatVal,omitempty"`
+	BoolVal      bool                     `json:"boolVal,omitempty"`
+	Elements     []Pattern                `json:"elements,omitempty"`
+	Tail         *Pattern                 `json:"tail,omitempty"`
+	Fields       []PatternField           `json:"fields,omitempty"`
+	HasSpread    bool                     `json:"hasSpread,omitempty"`
+	Prefix       string                   `json:"prefix,omitempty"`       // "prefix" <> rest
+	PrefixVar    string                   `json:"prefixVar,omitempty"`    // prefix_const <> rest
+	PrefixModule string                   `json:"prefixModule,omitempty"` // mod.prefix_const <> rest
+	PrefixAlias  string                   `json:"prefixAlias,omitempty"`  // "prefix" as p <> rest
+	BitSegments  []BitArrayPatternSegment `json:"bitSegments,omitempty"`  // <<a:8, rest:bytes>>
+	Alias        string                   `json:"alias,omitempty"`        // pat as alias
+	Span         Span                     `json:"span"`
 }
 
 type PatternField struct {
 	Label   string  `json:"label,omitempty"`
 	Pattern Pattern `json:"pattern"`
 	Span    Span    `json:"span"`
+}
+
+func hasBitOpt(opts []BitArrayOption, names ...string) bool {
+	for _, opt := range opts {
+		for _, want := range names {
+			if opt.Name == want {
+				return true
+			}
+		}
+	}
+	return false
 }

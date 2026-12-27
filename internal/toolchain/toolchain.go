@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gleam-ide/internal/gleam"
@@ -57,12 +58,29 @@ type DualTestComparison struct {
 
 // Manager orchestrates external Gleam/Node/Erlang CLIs alongside the built-in Go Gleam Engine.
 type Manager struct {
-	Custom       CustomPaths
-	WorkspaceDir string
+	Custom         CustomPaths
+	WorkspaceDir   string
+	HexAPIBaseURL  string
+	HexRepoBaseURL string
+	HexCacheDir    string
+
+	cacheMu      sync.Mutex
+	cacheValid   bool
+	cacheFastKey string
+	cacheKey     string
+	cacheAt      time.Time
+	cachedTool   ToolStatus
 }
 
 func NewManager() *Manager {
 	return &Manager{}
+}
+
+// InvalidateCache clears cached CLI version probes when settings or paths change.
+func (m *Manager) InvalidateCache() {
+	m.cacheMu.Lock()
+	m.cacheValid = false
+	m.cacheMu.Unlock()
 }
 
 // ResolveGleam locates gleam CLI from CustomPaths, workspace-local .tools/gleam(.exe), or system PATH.
@@ -123,8 +141,17 @@ func quickVersion(bin string, args ...string) string {
 	return strings.TrimSpace(line)
 }
 
-// Detect probes available system toolchains.
+// Detect probes available system toolchains concurrently and caches results so UI state loads instantaneously.
 func (m *Manager) Detect() ToolStatus {
+	fastKey := strings.Join([]string{m.WorkspaceDir, m.Custom.GleamPath, m.Custom.ErlangPath, m.Custom.NodePath}, "|")
+	m.cacheMu.Lock()
+	if m.cacheValid && m.cacheFastKey == fastKey && time.Since(m.cacheAt) < 60*time.Second {
+		res := m.cachedTool
+		m.cacheMu.Unlock()
+		return res
+	}
+	m.cacheMu.Unlock()
+
 	gleamBin := m.resolveBin(m.Custom.GleamPath, "gleam")
 	erlBin := m.resolveBin(m.Custom.ErlangPath, "erl")
 	nodeBin := m.resolveBin(m.Custom.NodePath, "node")
@@ -132,19 +159,57 @@ func (m *Manager) Detect() ToolStatus {
 	bunBin := m.resolveBin("", "bun")
 	gitBin := m.resolveBin("", "git")
 
-	return ToolStatus{
+	key := strings.Join([]string{gleamBin, erlBin, nodeBin, denoBin, bunBin, gitBin}, "|")
+	m.cacheMu.Lock()
+	if m.cacheValid && m.cacheKey == key {
+		m.cacheFastKey = fastKey
+		m.cacheAt = time.Now()
+		res := m.cachedTool
+		m.cacheMu.Unlock()
+		return res
+	}
+	m.cacheMu.Unlock()
+
+	var gleamVer, erlVer, nodeVer, gitVer string
+	var wg sync.WaitGroup
+	probe := func(dst *string, bin string, args ...string) {
+		if bin == "" {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			*dst = quickVersion(bin, args...)
+		}()
+	}
+	probe(&gleamVer, gleamBin, "--version")
+	probe(&erlVer, erlBin, "-eval", "erlang:display(erlang:system_info(otp_release)), halt().", "-noshell")
+	probe(&nodeVer, nodeBin, "--version")
+	probe(&gitVer, gitBin, "--version")
+	wg.Wait()
+
+	status := ToolStatus{
 		GleamCLI:      gleamBin,
-		GleamVersion:  quickVersion(gleamBin, "--version"),
+		GleamVersion:  gleamVer,
 		ErlangCLI:     erlBin,
-		ErlangVersion: quickVersion(erlBin, "-eval", "erlang:display(erlang:system_info(otp_release)), halt().", "-noshell"),
+		ErlangVersion: erlVer,
 		NodeCLI:       nodeBin,
-		NodeVersion:   quickVersion(nodeBin, "--version"),
+		NodeVersion:   nodeVer,
 		DenoCLI:       denoBin,
 		BunCLI:        bunBin,
 		GitCLI:        gitBin,
-		GitVersion:    quickVersion(gitBin, "--version"),
+		GitVersion:    gitVer,
 		BuiltinEngine: "Gleam Studio Native Go Engine v1.0 (JS ESM + BEAM Actor VM)",
 	}
+
+	m.cacheMu.Lock()
+	m.cacheFastKey = fastKey
+	m.cacheKey = key
+	m.cacheAt = time.Now()
+	m.cachedTool = status
+	m.cacheValid = true
+	m.cacheMu.Unlock()
+	return status
 }
 
 // Build compiles the workspace into build/dev/<target>/<pkg>/ for the active target mode.

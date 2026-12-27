@@ -18,156 +18,96 @@
 </head>
 <body>
   <div id="app" class="ide-shell">
-    <!-- ==================== TOP MENU & TARGET SWITCHER BAR ==================== -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand" title="Gleam Studio IDE (Native Go Engine)">
-          <img src="/icon.svg" class="brand-logo" alt="Gleam IDE" width="22" height="22" />
-          <span class="brand-name">Gleam Studio</span>
+    <!-- ==================== VS CODE MENU BAR, COMMAND CENTER & TARGET TOOLBAR ==================== -->
+    <header class="topbar-shell">
+      <!-- ROW 1: AUTHENTIC VS CODE TITLE & MENU BAR -->
+      <div class="vscode-titlebar">
+        <div class="vsc-title-left">
+          <div class="brand" id="brandLogoBtn" title="Gleam Studio IDE (クリックでバージョン情報)">
+            <img src="/icon.svg" class="brand-logo" alt="Gleam IDE" width="19" height="19" />
+          </div>
+          <nav class="menubar" id="menubar" role="menubar" aria-label="メインメニュー"></nav>
         </div>
 
-        <nav class="menubar" id="menubar">
-          <div class="menu-item" data-menu="file">
-            <span>ファイル</span>
-            <div class="menu-dropdown">
-              <button data-cmd="project.new">新規プロジェクト... <kbd>Ctrl+Alt+N</kbd></button>
-              <button data-cmd="workspace.open">フォルダーを開く... <kbd>Ctrl+O</kbd></button>
-              <button data-cmd="desktop.reveal">エクスプローラーで表示 <kbd>Shift+Alt+R</kbd></button>
-              <hr />
-              <button data-cmd="file.new">新規ファイル <kbd>Ctrl+N</kbd></button>
-              <button data-cmd="folder.new">新規フォルダ</button>
-              <hr />
-              <button data-cmd="file.save">保存 <kbd>Ctrl+S</kbd></button>
-              <button data-cmd="file.saveAll">すべて保存 <kbd>Ctrl+Shift+S</kbd></button>
-              <hr />
-              <button data-cmd="settings.open">設定... <kbd>Ctrl+,</kbd></button>
-              <hr />
-              <button data-cmd="desktop.quit">IDE を終了 <kbd>Alt+F4</kbd></button>
-            </div>
-          </div>
-
-          <div class="menu-item" data-menu="edit">
-            <span>編集</span>
-            <div class="menu-dropdown">
-              <button data-cmd="edit.find">ファイル内検索 / 置換 <kbd>Ctrl+F</kbd></button>
-              <button data-cmd="sidebar.search">ワークスペース全文検索 <kbd>Ctrl+Shift+F</kbd></button>
-              <hr />
-              <button data-cmd="edit.comment">行コメント切替 <kbd>Ctrl+/</kbd></button>
-              <button data-cmd="edit.format">ドキュメントの整形 <kbd>Shift+Alt+F</kbd></button>
-              <button data-cmd="symbol.rename">シンボルの名前変更 <kbd>F2</kbd></button>
-            </div>
-          </div>
-
-          <div class="menu-item" data-menu="view">
-            <span>表示</span>
-            <div class="menu-dropdown">
-              <button data-cmd="palette.open">コマンドパレット... <kbd>Ctrl+Shift+P</kbd></button>
-              <button data-cmd="quickopen.open">ファイルへ移動... <kbd>Ctrl+P</kbd></button>
-              <hr />
-              <button data-cmd="view.split">分割エディタの切替 <kbd>Ctrl+\</kbd></button>
-              <button data-cmd="view.inspector">ターゲット出力インスペクタ切替</button>
-              <button data-cmd="view.minimap">ミニマップ表示切替</button>
-              <button data-cmd="view.bottom">ボトムパネル切替 <kbd>Ctrl+J</kbd></button>
-              <hr />
-              <button data-cmd="theme.cycle">カラーテーマ切替</button>
-              <button data-cmd="desktop.fullscreen">全画面表示の切替 <kbd>F11</kbd></button>
-            </div>
-          </div>
-
-          <div class="menu-item" data-menu="go">
-            <span>移動</span>
-            <div class="menu-dropdown">
-              <button data-cmd="go.definition">定義へ移動 <kbd>F12</kbd></button>
-              <button data-cmd="go.references">すべての参照を検索 <kbd>Shift+F12</kbd></button>
-              <button data-cmd="go.symbol">シンボルへ移動... <kbd>Ctrl+Shift+O</kbd></button>
-              <button data-cmd="go.line">指定行へ移動... <kbd>Ctrl+G</kbd></button>
-            </div>
-          </div>
-
-          <div class="menu-item" data-menu="git">
-            <span>Git</span>
-            <div class="menu-dropdown">
-              <button data-cmd="git.history">変更履歴 &amp; コード差分インスペクタ <kbd>Ctrl+Shift+H</kbd></button>
-              <button data-cmd="git.panel">ソース管理サイドバーを表示 <kbd>Ctrl+Shift+G</kbd></button>
-              <hr />
-              <button data-cmd="git.push">⬆ Push (リモートへ送信)</button>
-              <button data-cmd="git.pull">⬇ Pull (リモートから取得・統合)</button>
-              <button data-cmd="git.fetch">↻ Fetch (リモート最新情報を取得)</button>
-              <hr />
-              <button data-cmd="git.branches">🌿 ブランチ管理・切替・マージ...</button>
-              <button data-cmd="git.remotes">🌐 リモート管理 (origin 等)...</button>
-              <button data-cmd="git.repo">🏛 レポジトリ設定・Stash・タグ...</button>
-              <hr />
-              <button data-cmd="git.clone">📥 リポジトリを Clone して開く...</button>
-            </div>
-          </div>
-
-          <div class="menu-item" data-menu="run">
-            <span>実行・ビルド</span>
-            <div class="menu-dropdown">
-              <button data-cmd="run.project">現在のモードで実行 <kbd>F5</kbd></button>
-              <button data-cmd="debug.start">ステップデバッグ開始 <kbd>F9</kbd></button>
-              <button data-cmd="build.project">プロジェクトをビルド <kbd>Ctrl+Shift+B</kbd></button>
-              <hr />
-              <button data-cmd="test.run">テストを実行 (現在のターゲット)</button>
-              <button data-cmd="test.compare">両ターゲット比較テスト (JS vs BEAM)</button>
-              <hr />
-              <button data-cmd="target.beam">BEAM (Erlang/OTP) モードへ切替</button>
-              <button data-cmd="target.js">JavaScript (ESM) モードへ切替</button>
-            </div>
-          </div>
-        </nav>
-      </div>
-
-      <!-- DUAL-TARGET MODE SWITCHER (CORE FEATURE) -->
-      <div class="topbar-center">
-        <div class="target-switcher" id="targetSwitcher" role="group" aria-label="Target Mode Switcher">
-          <button id="btnModeBeam" class="target-btn active" data-target="erlang" title="BEAM (Erlang/OTP) モード — 軽量プロセス・OTPアクター・.erl生成">
-            <span class="target-dot beam-dot"></span>
-            <span class="target-icon">⚡</span>
-            <span>BEAM Mode</span>
-            <small>Erlang/OTP</small>
-          </button>
-          <button id="btnModeJS" class="target-btn" data-target="javascript" title="JavaScript (ES Modules) モード — Node.js/Deno/Bun・.mjs/.d.ts生成">
-            <span class="target-dot js-dot"></span>
-            <span class="target-icon">🟨</span>
-            <span>JavaScript Mode</span>
-            <small>ESM / Node</small>
+        <div class="vsc-title-center">
+          <button class="vsc-nav-btn" id="btnNavBack" title="前の位置へ戻る (Alt+←)" disabled>←</button>
+          <button class="vsc-nav-btn" id="btnNavForward" title="次の位置へ進む (Alt+→)" disabled>→</button>
+          <button class="vsc-command-center" id="btnCommandCenter" title="ファイル検索 (Ctrl+P) / コマンドパレット (Ctrl+Shift+P)">
+            <span class="vsc-cc-icon">🔍</span>
+            <span class="vsc-cc-label" id="cmdCenterLabel">Gleam Studio — ファイル・シンボル・コマンド検索</span>
+            <kbd>Ctrl+P</kbd>
           </button>
         </div>
 
-        <div id="jsRuntimeControls" class="js-runtime-bar hidden" title="JavaScript ランタイムと TypeScript 型定義設定">
-          <select id="jsRuntimeSelect" aria-label="JavaScript Runtime">
-            <option value="nodejs">Node.js</option>
-            <option value="deno">Deno</option>
-            <option value="bun">Bun</option>
-          </select>
-          <label class="dts-toggle" title="TypeScript .d.ts 型定義ファイルを同時生成">
-            <input type="checkbox" id="chkTsDecls" checked />
-            <span>.d.ts</span>
-          </label>
+        <div class="vsc-title-right">
+          <button class="vsc-layout-btn active" id="btnLayoutLeft" title="プライマリ サイド バーの表示切替 (Ctrl+B)">◧</button>
+          <button class="vsc-layout-btn active" id="btnLayoutBottom" title="ボトム パネルの表示切替 (Ctrl+J)">⬓</button>
+          <button class="vsc-layout-btn active" id="btnLayoutRight" title="ターゲット出力インスペクタの表示切替 (Ctrl+Alt+B)">◨</button>
+          <span class="vsc-divider"></span>
+          <button class="icon-btn" id="btnPalette" title="コマンド パレット... (Ctrl+Shift+P)">⌘</button>
+          <button class="icon-btn" id="btnSettings" title="設定... (Ctrl+,)">⚙</button>
         </div>
       </div>
 
-      <!-- ACTION TOOLBAR -->
-      <div class="topbar-right">
-        <button class="action-btn primary-run" id="btnRun" title="現在のターゲットモードで実行 (F5)">
-          <span>▶</span> 実行
-        </button>
-        <button class="action-btn debug-btn" id="btnDebug" title="ブレークポイント / ステップデバッグ開始">
-          <span>🐞</span> デバッグ
-        </button>
-        <button class="action-btn" id="btnBuild" title="ビルド (Ctrl+Shift+B)">
-          <span>🔨</span> ビルド
-        </button>
-        <button class="action-btn" id="btnTest" title="ユニットテスト実行">
-          <span>🧪</span> テスト
-        </button>
-        <button class="action-btn" id="btnFormat" title="Gleam / JSON / CSV ドキュメント整形 (Shift+Alt+F)">
-          <span>✨</span> 整形
-        </button>
-        <button class="icon-btn" id="btnPalette" title="コマンドパレット (Ctrl+Shift+P)">⌘</button>
-        <button class="icon-btn" id="btnSettings" title="IDE 設定 (Ctrl+,)">⚙</button>
+      <!-- ROW 2: WORKSPACE PILL, DUAL-TARGET MODE SWITCHER & EXECUTION TOOLBAR -->
+      <div class="topbar" id="ideActionToolbar">
+        <div class="topbar-left">
+          <button class="ws-folder-pill" id="btnWorkspaceFolderPill" title="フォルダーを開く (IDE格納場所からディレクトリを選択) — Ctrl+O">
+            <span>📂</span>
+            <span id="wsFolderPillName">Workspace</span>
+            <span class="ws-pill-caret">▾</span>
+          </button>
+          <button class="mini-btn" id="btnBrowseIdeFolders" title="IDE内ディレクトリブラウザでIDE格納場所のフォルダー一覧から開く (Ctrl+K Ctrl+O)">🗂 一覧選択</button>
+        </div>
+
+        <!-- DUAL-TARGET MODE SWITCHER (CORE FEATURE) -->
+        <div class="topbar-center">
+          <div class="target-switcher" id="targetSwitcher" role="group" aria-label="Target Mode Switcher">
+            <button id="btnModeBeam" class="target-btn active" data-target="erlang" title="BEAM (Erlang/OTP) モード — 軽量プロセス・OTPアクター・.erl生成">
+              <span class="target-dot beam-dot"></span>
+              <span class="target-icon">⚡</span>
+              <span>BEAM Mode</span>
+              <small>Erlang/OTP</small>
+            </button>
+            <button id="btnModeJS" class="target-btn" data-target="javascript" title="JavaScript (ES Modules) モード — Node.js/Deno/Bun・.mjs/.d.ts生成">
+              <span class="target-dot js-dot"></span>
+              <span class="target-icon">🟨</span>
+              <span>JavaScript Mode</span>
+              <small>ESM / Node</small>
+            </button>
+          </div>
+
+          <div id="jsRuntimeControls" class="js-runtime-bar hidden" title="JavaScript ランタイムと TypeScript 型定義設定">
+            <select id="jsRuntimeSelect" aria-label="JavaScript Runtime">
+              <option value="nodejs">Node.js</option>
+              <option value="deno">Deno</option>
+              <option value="bun">Bun</option>
+            </select>
+            <label class="dts-toggle" title="TypeScript .d.ts 型定義ファイルを同時生成">
+              <input type="checkbox" id="chkTsDecls" checked />
+              <span>.d.ts</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- ACTION TOOLBAR -->
+        <div class="topbar-right">
+          <button class="action-btn primary-run" id="btnRun" title="現在のターゲットモードで実行 (F5)">
+            <span>▶</span> 実行
+          </button>
+          <button class="action-btn debug-btn" id="btnDebug" title="ブレークポイント / ステップデバッグ開始 (F9)">
+            <span>🐞</span> デバッグ
+          </button>
+          <button class="action-btn" id="btnBuild" title="ビルド (Ctrl+Shift+B)">
+            <span>🔨</span> ビルド
+          </button>
+          <button class="action-btn" id="btnTest" title="ユニットテスト実行">
+            <span>🧪</span> テスト
+          </button>
+          <button class="action-btn" id="btnFormat" title="Gleam / JSON / CSV ドキュメント整形 (Shift+Alt+F)">
+            <span>✨</span> 整形
+          </button>
+        </div>
       </div>
     </header>
 
@@ -319,10 +259,12 @@
           <div class="side-header">
             <span>拡張機能: HEX パッケージ</span>
             <div class="side-actions">
+              <button class="mini-btn" id="btnSyncHexPackages" title="Hex.pm から gleam_stdlib・外部ライブラリの最新ソースと文法定義を取得して適応します">🔄 最新同期</button>
               <button class="mini-btn" id="btnOpenGleamToml" title="gleam.toml を開く">⚙ toml</button>
             </div>
           </div>
           <div class="side-body ext-sidebar-body">
+            <div id="pkgSyncStatusBox" class="compat-card hidden" style="margin-bottom:6px;padding:7px 9px;font-size:11.5px"></div>
             <input type="text" id="pkgSearchInput" class="ide-input small" placeholder="パッケージ名・タグ・機能で検索..." />
             <div class="pkg-filter-row">
               <button class="toggle-chip active" data-pkg-filter="all">すべて</button>
@@ -575,21 +517,33 @@
 
   <!-- ==================== NEW PROJECT WIZARD MODAL ==================== -->
   <div id="newProjectModal" class="modal-overlay hidden">
-    <div class="dialog-modal">
+    <div class="dialog-modal wide">
       <div class="dialog-header">
         <h3>✦ 新規 Gleam プロジェクト作成</h3>
         <button class="mini-btn" data-close-modal="newProjectModal">✕</button>
       </div>
       <div class="dialog-body">
-        <label class="form-label">パッケージ名 (lower_snake_case)</label>
-        <input type="text" id="newProjName" class="ide-input" value="my_gleam_app" />
+        <div>
+          <label class="form-label">作成先の親ディレクトリ (既定: IDEが格納されている場所)</label>
+          <div style="display:flex;gap:6px">
+            <input type="text" id="newProjParent" class="ide-input" style="flex:1" placeholder="IDE格納ディレクトリ" />
+            <button class="small-btn" id="btnPickNewProjParent" type="button">📂 参照...</button>
+          </div>
+        </div>
 
-        <label class="form-label">プロジェクトテンプレート</label>
-        <select id="newProjTemplate" class="ide-select full">
-          <option value="cross_platform">🌐 Cross-Platform App (JavaScript &amp; BEAM 両対応 FFI 付き推奨)</option>
-          <option value="beam_actor">⚡ BEAM Actor / OTP Concurrency App (軽量プロセス・Subject)</option>
-          <option value="js_fullstack">🟨 JavaScript ESM / Node.js FFI App (V8 ネイティブ連携)</option>
-        </select>
+        <div>
+          <label class="form-label">パッケージ名 (lower_snake_case)</label>
+          <input type="text" id="newProjName" class="ide-input" value="my_gleam_app" />
+        </div>
+
+        <div>
+          <label class="form-label">プロジェクトテンプレート</label>
+          <select id="newProjTemplate" class="ide-select full">
+            <option value="cross_platform">🌐 Cross-Platform App (JavaScript &amp; BEAM 両対応 FFI 付き推奨)</option>
+            <option value="beam_actor">⚡ BEAM Actor / OTP Concurrency App (軽量プロセス・Subject)</option>
+            <option value="js_fullstack">🟨 JavaScript ESM / Node.js FFI App (V8 ネイティブ連携)</option>
+          </select>
+        </div>
       </div>
       <div class="dialog-footer">
         <button class="small-btn" data-close-modal="newProjectModal">キャンセル</button>
@@ -631,6 +585,10 @@
         <label class="checkbox-row">
           <input type="checkbox" id="setMinimap" checked />
           <span>右端にコードミニマップを表示する</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="setWordWrap" />
+          <span>長い行を折り返して表示する (Word Wrap — Alt+Z)</span>
         </label>
         <label class="checkbox-row">
           <input type="checkbox" id="setIncludeBuild" />
@@ -686,6 +644,76 @@
       <div class="dialog-footer">
         <button class="small-btn" id="qcCancelBtn">キャンセル</button>
         <button class="small-primary-btn" id="qcOkBtn">確認</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== DIRECTORY BROWSER MODAL (STARTS AT IDE DIRECTORY) ==================== -->
+  <div id="folderBrowserModal" class="modal-overlay hidden">
+    <div class="dialog-modal wide" style="width:660px">
+      <div class="dialog-header">
+        <h3 id="fbModalTitle">📂 フォルダーを開く (IDE格納場所から選択)</h3>
+        <button class="mini-btn" id="fbCloseBtn">✕</button>
+      </div>
+      <div class="dialog-body" style="gap:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+            <button class="fmb-btn" id="fbBtnIdeHome" title="IDE実行ファイル (gleam-ide.exe) が格納されているディレクトリへ移動">🏠 IDE格納場所へ移動</button>
+            <button class="fmb-btn" id="fbBtnParent" title="1つ上の親ディレクトリへ移動">⬆ 上の階層へ</button>
+            <div id="fbDriveBar" style="display:flex;gap:3px"></div>
+          </div>
+          <div style="display:flex;gap:5px">
+            <button class="fmb-btn" id="fbBtnNewFolder" title="現在のディレクトリ内に新しいフォルダーを作成">+ 新規フォルダ</button>
+            <button class="fmb-btn" id="fbBtnNativeDialog" title="Windows エクスプローラーのフォルダー選択ダイアログで開く">🪟 エクスプローラーで選択</button>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:6px">
+          <input type="text" id="fbPathInput" class="ide-input" style="flex:1;font-family:var(--editor-font);font-size:12px" placeholder="ディレクトリパスを入力して Enter..." />
+          <button class="small-btn" id="fbBtnGoPath">移動</button>
+        </div>
+
+        <div id="fbCurrentMeta" class="fb-current-meta"></div>
+        <div id="fbDirList" class="fb-dir-list"></div>
+      </div>
+      <div class="dialog-footer" style="justify-content:space-between">
+        <span id="fbSelectedHint" style="font-size:11.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:390px"></span>
+        <div style="display:flex;gap:8px">
+          <button class="small-btn" id="fbCancelBtn">キャンセル</button>
+          <button class="small-primary-btn" id="fbOpenBtn">このフォルダーを選択</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== KEYBOARD SHORTCUTS REFERENCE MODAL (VS CODE Ctrl+K Ctrl+S) ==================== -->
+  <div id="shortcutsModal" class="modal-overlay hidden">
+    <div class="dialog-modal wide" style="width:680px">
+      <div class="dialog-header">
+        <h3>⌨ キーボード ショートカット一覧</h3>
+        <button class="mini-btn" data-close-modal="shortcutsModal">✕</button>
+      </div>
+      <div class="dialog-body" style="gap:10px">
+        <input type="text" id="shortcutsFilterInput" class="ide-input" placeholder="コマンド名またはキーバインドで絞り込み (例: 保存, Ctrl+P, Git, 行)..." />
+        <div id="shortcutsTableWrap" class="shortcuts-table-wrap"></div>
+      </div>
+      <div class="dialog-footer">
+        <button class="small-primary-btn" data-close-modal="shortcutsModal">閉じる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== ABOUT / WELCOME / TOOLCHAIN DIAGNOSTICS MODAL ==================== -->
+  <div id="infoModal" class="modal-overlay hidden">
+    <div class="dialog-modal wide" style="width:600px">
+      <div class="dialog-header">
+        <h3 id="infoModalTitle">Gleam Studio IDE について</h3>
+        <button class="mini-btn" data-close-modal="infoModal">✕</button>
+      </div>
+      <div class="dialog-body" id="infoModalBody" style="max-height:70vh;overflow-y:auto"></div>
+      <div class="dialog-footer">
+        <button class="small-btn" id="btnCopyInfoModal">📋 診断情報をコピー</button>
+        <button class="small-primary-btn" data-close-modal="infoModal">閉じる</button>
       </div>
     </div>
   </div>

@@ -1,6 +1,7 @@
 package gleam
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -300,10 +301,37 @@ func (l *Lexer) readString(start Position) Token {
 				sb.WriteByte('\r')
 			case 't':
 				sb.WriteByte('\t')
+			case 'e':
+				sb.WriteByte(0x1b)
+			case 'f':
+				sb.WriteByte('\f')
 			case '\\':
 				sb.WriteByte('\\')
 			case '"':
 				sb.WriteByte('"')
+			case 'u':
+				if l.peek() == '{' {
+					l.advance() // consume '{'
+					var hexDigits strings.Builder
+					closed := false
+					for l.offset < len(l.src) {
+						ch := l.advance()
+						if ch == '}' {
+							closed = true
+							break
+						}
+						hexDigits.WriteRune(ch)
+					}
+					if closed && hexDigits.Len() > 0 {
+						if cp, err := parseHexRune(hexDigits.String()); err == nil {
+							sb.WriteRune(cp)
+							continue
+						}
+					}
+					sb.WriteString(`\u{` + hexDigits.String() + `}`)
+				} else {
+					sb.WriteString(`\u`)
+				}
 			default:
 				sb.WriteRune('\\')
 				sb.WriteRune(esc)
@@ -419,4 +447,12 @@ func (l *Lexer) readIdentifier(start Position) Token {
 		return Token{Kind: kw, Literal: lit, Span: span}
 	}
 	return Token{Kind: TokenIdent, Literal: lit, Span: span}
+}
+
+func parseHexRune(hexStr string) (rune, error) {
+	v, err := strconv.ParseUint(strings.ReplaceAll(hexStr, "_", ""), 16, 32)
+	if err != nil || v > unicode.MaxRune {
+		return 0, strconv.ErrSyntax
+	}
+	return rune(v), nil
 }

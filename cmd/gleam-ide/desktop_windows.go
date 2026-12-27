@@ -30,6 +30,7 @@ var (
 	dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
 
 	procCoInitializeEx               = ole32.NewProc("CoInitializeEx")
+	procCoCreateInstance             = ole32.NewProc("CoCreateInstance")
 	procCoTaskMemFree                = ole32.NewProc("CoTaskMemFree")
 	procSetProcessDpiAwarenessCtx    = user32.NewProc("SetProcessDpiAwarenessContext")
 	procRegisterClassExW             = user32.NewProc("RegisterClassExW")
@@ -60,6 +61,7 @@ var (
 	procDwmSetWindowAttribute        = dwmapi.NewProc("DwmSetWindowAttribute")
 	procSHBrowseForFolderW           = shell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW         = shell32.NewProc("SHGetPathFromIDListW")
+	procSHCreateItemFromParsingName  = shell32.NewProc("SHCreateItemFromParsingName")
 )
 
 const (
@@ -91,6 +93,27 @@ const (
 
 	bifReturnOnlyFSDirs = 0x0001
 	bifNewDialogStyle   = 0x0040
+	bffmInitialized     = 1
+	bffmSetSelectionW   = 0x0467 // WM_USER + 103
+
+	fosNoChangeDir     = 0x00000008
+	fosPickFolders     = 0x00000020
+	fosForceFileSystem = 0x00000040
+	fosPathMustExist   = 0x00000800
+	sigdnFileSysPath   = 0x80058000
+)
+
+type winGUID struct {
+	Data1 uint32
+	Data2 uint16
+	Data3 uint16
+	Data4 [8]byte
+}
+
+var (
+	clsidFileOpenDialog = winGUID{0xDC1C5A9C, 0xE88A, 0x4DDE, [8]byte{0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}}
+	iidIFileOpenDialog  = winGUID{0xD57C7288, 0xD4AD, 0x4768, [8]byte{0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60}}
+	iidIShellItem       = winGUID{0x43826D1E, 0xE718, 0x42EE, [8]byte{0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE}}
 )
 
 type wndClassExW struct {
@@ -321,6 +344,115 @@ func createHIcon(frame []byte, width, height int) uintptr {
 	return h
 }
 
+func releaseCOM(obj uintptr) {
+	if obj == 0 {
+		return
+	}
+	vtbl := *(*[3]uintptr)(unsafe.Pointer(*(*uintptr)(unsafe.Pointer(obj))))
+	syscall.SyscallN(vtbl[2], obj)
+}
+
+func utf16PtrToString(ptr uintptr) string {
+	if ptr == 0 {
+		return ""
+	}
+	base := unsafe.Pointer(ptr)
+	n := 0
+	for n < 32768 {
+		ch := *(*uint16)(unsafe.Add(base, uintptr(n)*2))
+		if ch == 0 {
+			break
+		}
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(unsafe.Slice((*uint16)(base), n))
+}
+
+// pickFolderModernCOM opens the modern Windows Explorer IFileOpenDialog (FOS_PICKFOLDERS)
+// starting directly inside initialDir (the directory where gleam-ide.exe is stored), matching VS Code.
+func pickFolderModernCOM(hwndOwner uintptr, initialDir string) (chosen string, handled bool) {
+	if procCoCreateInstance.Find() != nil {
+		return "", false
+	}
+	var dlg uintptr
+	hr, _, _ := procCoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidFileOpenDialog)),
+		0,
+		0x17, // CLSCTX_ALL
+		uintptr(unsafe.Pointer(&iidIFileOpenDialog)),
+		uintptr(unsafe.Pointer(&dlg)),
+	)
+	if hr != 0 || dlg == 0 {
+		return "", false
+	}
+	defer releaseCOM(dlg)
+
+	dlgVtbl := *(*[28]uintptr)(unsafe.Pointer(*(*uintptr)(unsafe.Pointer(dlg))))
+
+	var opts uint32
+	syscall.SyscallN(dlgVtbl[10], dlg, uintptr(unsafe.Pointer(&opts))) // GetOptions
+	opts |= fosPickFolders | fosForceFileSystem | fosPathMustExist | fosNoChangeDir
+	syscall.SyscallN(dlgVtbl[9], dlg, uintptr(opts)) // SetOptions
+
+	titlePtr, _ := syscall.UTF16PtrFromString("フォルダーを開く — Gleam Studio IDE (IDE格納場所から選択)")
+	syscall.SyscallN(dlgVtbl[17], dlg, uintptr(unsafe.Pointer(titlePtr))) // SetTitle
+	okLabelPtr, _ := syscall.UTF16PtrFromString("フォルダーを開く")
+	syscall.SyscallN(dlgVtbl[18], dlg, uintptr(unsafe.Pointer(okLabelPtr))) // SetOkButtonLabel
+
+	if initialDir != "" && procSHCreateItemFromParsingName.Find() == nil {
+		cleanDir := filepath.Clean(initialDir)
+		if st, err := os.Stat(cleanDir); err == nil && st.IsDir() {
+			dirPtr, _ := syscall.UTF16PtrFromString(cleanDir)
+			var folderItem uintptr
+			hrItem, _, _ := procSHCreateItemFromParsingName.Call(
+				uintptr(unsafe.Pointer(dirPtr)),
+				0,
+				uintptr(unsafe.Pointer(&iidIShellItem)),
+				uintptr(unsafe.Pointer(&folderItem)),
+			)
+			if hrItem == 0 && folderItem != 0 {
+				syscall.SyscallN(dlgVtbl[11], dlg, folderItem)    // SetDefaultFolder
+				syscall.SyscallN(dlgVtbl[12], dlg, folderItem)    // SetFolder (always starts inside IDEBaseDir!)
+				syscall.SyscallN(dlgVtbl[21], dlg, folderItem, 1) // AddPlace (pins IDEBaseDir at top of left sidebar)
+				releaseCOM(folderItem)
+			}
+		}
+	}
+
+	hrShow, _, _ := syscall.SyscallN(dlgVtbl[3], dlg, hwndOwner) // IModalWindow::Show
+	if hrShow != 0 {
+		// User cancelled dialog (ERROR_CANCELLED = 0x800704C7)
+		return "", true
+	}
+
+	var resultItem uintptr
+	hrRes, _, _ := syscall.SyscallN(dlgVtbl[20], dlg, uintptr(unsafe.Pointer(&resultItem))) // GetResult
+	if hrRes != 0 || resultItem == 0 {
+		return "", true
+	}
+	defer releaseCOM(resultItem)
+
+	itemVtbl := *(*[10]uintptr)(unsafe.Pointer(*(*uintptr)(unsafe.Pointer(resultItem))))
+	var pszPath uintptr
+	hrName, _, _ := syscall.SyscallN(itemVtbl[5], resultItem, sigdnFileSysPath, uintptr(unsafe.Pointer(&pszPath))) // GetDisplayName
+	if hrName != 0 || pszPath == 0 {
+		return "", true
+	}
+	defer procCoTaskMemFree.Call(pszPath)
+
+	return utf16PtrToString(pszPath), true
+}
+
+var browseFolderInitCallback = syscall.NewCallback(func(hwnd uintptr, uMsg uint32, lParam, lpData uintptr) uintptr {
+	if uMsg == bffmInitialized && lpData != 0 {
+		procSendMessageW.Call(hwnd, bffmSetSelectionW, 1, lpData)
+	}
+	return 0
+})
+
 func resizeWebViewToClient(hwnd uintptr) {
 	if wvController == 0 || hwnd == 0 {
 		return
@@ -377,20 +509,33 @@ func attachDesktopHooks(ideServer *server.IDEServer) {
 			})
 			return <-done
 		},
-		PickFolder: func(_ string) (string, error) {
+		PickFolder: func(initialDir string) (string, error) {
 			type res struct {
 				path string
 				err  error
 			}
 			ch := make(chan res, 1)
 			enqueueUITask(func() {
+				// 1. Prefer modern VS Code-style Windows Explorer Folder Picker (IFileOpenDialog) opened at initialDir (IDE directory)
+				if chosen, handled := pickFolderModernCOM(mainHWND, initialDir); handled {
+					ch <- res{path: chosen}
+					return
+				}
+
+				// 2. Fallback: SHBrowseForFolderW pre-selected to initialDir via BFFM_SETSELECTIONW
 				var dispBuf [260]uint16
+				var initDirPtr *uint16
+				if initialDir != "" {
+					initDirPtr, _ = syscall.UTF16PtrFromString(filepath.Clean(initialDir))
+				}
 				caption, _ := syscall.UTF16PtrFromString("Gleam プロジェクト / ワークスペースのフォルダーを選択してください")
 				bi := browseInfoW{
 					hwndOwner:      mainHWND,
 					pszDisplayName: &dispBuf[0],
 					lpszTitle:      caption,
 					ulFlags:        bifReturnOnlyFSDirs | bifNewDialogStyle,
+					lpfn:           browseFolderInitCallback,
+					lParam:         uintptr(unsafe.Pointer(initDirPtr)),
 				}
 				pidl, _, _ := procSHBrowseForFolderW.Call(uintptr(unsafe.Pointer(&bi)))
 				if pidl == 0 {

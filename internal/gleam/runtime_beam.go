@@ -88,6 +88,17 @@ func (v ListVal) Inspect() string {
 	return "[" + strings.Join(es, ", ") + "]"
 }
 
+type BitArrayVal struct{ Bytes []byte }
+
+func (BitArrayVal) TypeString() string { return "BitArray" }
+func (v BitArrayVal) Inspect() string {
+	var parts []string
+	for _, b := range v.Bytes {
+		parts = append(parts, strconv.Itoa(int(b)))
+	}
+	return "<<" + strings.Join(parts, ", ") + ">>"
+}
+
 type ADTVal struct {
 	TypeName string
 	Variant  string
@@ -198,6 +209,17 @@ func valuesEqual(a, b Value) bool {
 		}
 		for i := range x.Elements {
 			if !valuesEqual(x.Elements[i], y.Elements[i]) {
+				return false
+			}
+		}
+		return true
+	case BitArrayVal:
+		y, ok := b.(BitArrayVal)
+		if !ok || len(x.Bytes) != len(y.Bytes) {
+			return false
+		}
+		for i := range x.Bytes {
+			if x.Bytes[i] != y.Bytes[i] {
 				return false
 			}
 		}
@@ -542,8 +564,18 @@ func (vm *BeamVM) evalBlockStmts(pid string, mod *Module, stmts []Expr, env *eva
 			if err != nil {
 				return nil, err
 			}
-			if !matchAndBindPattern(letE.Pattern, val, env) {
-				return nil, fmt.Errorf("let assert pattern match failed at %s:%d for value %s", mod.File, letE.Span.Start.Line, val.Inspect())
+			if !matchAndBindPatternWithMod(letE.Pattern, val, env, mod) {
+				customMsg := ""
+				if letE.Message != nil {
+					if mv, mErr := vm.evalExpr(pid, mod, letE.Message, env); mErr == nil {
+						if sv, ok := mv.(StringVal); ok {
+							customMsg = ": " + sv.V
+						} else {
+							customMsg = ": " + mv.Inspect()
+						}
+					}
+				}
+				return nil, fmt.Errorf("let assert pattern match failed at %s:%d for value %s%s", mod.File, letE.Span.Start.Line, val.Inspect(), customMsg)
 			}
 			last = val
 			continue
@@ -667,17 +699,18 @@ func (vm *BeamVM) evalExpr(pid string, mod *Module, expr Expr, env *evalEnv) (Va
 			}
 			return BoolVal{V: !b.V}, nil
 		case "-":
-			iv, ok := v.(IntVal)
-			if !ok {
-				return nil, fmt.Errorf("'-' expects Int")
+			if iv, ok := v.(IntVal); ok {
+				return IntVal{V: -iv.V}, nil
 			}
-			return IntVal{V: -iv.V}, nil
+			if fv, ok := v.(FloatVal); ok {
+				return FloatVal{V: -fv.V}, nil
+			}
+			return nil, fmt.Errorf("'-' expects Int or Float")
 		case "-.":
-			fv, ok := v.(FloatVal)
-			if !ok {
-				return nil, fmt.Errorf("'-.' expects Float")
+			if fv, ok := v.(FloatVal); ok {
+				return FloatVal{V: -fv.V}, nil
 			}
-			return FloatVal{V: -fv.V}, nil
+			return nil, fmt.Errorf("'-.' expects Float")
 		}
 
 	case *BinaryExpr:
@@ -715,6 +748,20 @@ func (vm *BeamVM) evalExpr(pid string, mod *Module, expr Expr, env *evalEnv) (Va
 		lhs, err := vm.evalExpr(pid, mod, x.Left, env)
 		if err != nil {
 			return nil, err
+		}
+		if ec, ok := x.Right.(*EchoExpr); ok && ec.Value == nil {
+			header := fmt.Sprintf("[%s:%d]", mod.File, ec.Span.Start.Line)
+			if ec.Message != nil {
+				if mv, mErr := vm.evalExpr(pid, mod, ec.Message, env); mErr == nil {
+					if sv, isStr := mv.(StringVal); isStr {
+						header = fmt.Sprintf("[%s:%d %s]", mod.File, ec.Span.Start.Line, sv.V)
+					} else {
+						header = fmt.Sprintf("[%s:%d %s]", mod.File, ec.Span.Start.Line, mv.Inspect())
+					}
+				}
+			}
+			vm.printLine(fmt.Sprintf("%s %s", header, lhs.Inspect()))
+			return lhs, nil
 		}
 		if call, ok := x.Right.(*CallExpr); ok {
 			var args []Value
@@ -871,15 +918,48 @@ func (vm *BeamVM) evalExpr(pid string, mod *Module, expr Expr, env *evalEnv) (Va
 		return ListVal{Elements: els}, nil
 
 	case *BitArrayExpr:
-		var els []Value
+		var buf []byte
 		for _, seg := range x.Segments {
-			v, err := vm.evalExpr(pid, mod, seg, env)
+			v, err := vm.evalExpr(pid, mod, seg.Value, env)
 			if err != nil {
 				return nil, err
 			}
-			els = append(els, v)
+			switch sv := v.(type) {
+			case IntVal:
+				bitWidth := 8
+				for _, opt := range seg.Options {
+					if n, err := strconv.Atoi(opt.Name); err == nil && n > 0 {
+						bitWidth = n
+					} else if opt.Name == "size" && opt.Arg != nil {
+						if av, aErr := vm.evalExpr(pid, mod, opt.Arg, env); aErr == nil {
+							if iv, ok := av.(IntVal); ok && iv.V > 0 {
+								bitWidth = int(iv.V)
+							}
+						}
+					}
+				}
+				byteCount := (bitWidth + 7) / 8
+				isLittle := hasBitOpt(seg.Options, "little")
+				for bi := 0; bi < byteCount; bi++ {
+					shift := uint((byteCount - 1 - bi) * 8)
+					if isLittle {
+						shift = uint(bi * 8)
+					}
+					buf = append(buf, byte((sv.V>>shift)&0xff))
+				}
+			case StringVal:
+				buf = append(buf, []byte(sv.V)...)
+			case BitArrayVal:
+				buf = append(buf, sv.Bytes...)
+			case ListVal:
+				for _, el := range sv.Elements {
+					if iv, ok := el.(IntVal); ok {
+						buf = append(buf, byte(iv.V&0xff))
+					}
+				}
+			}
 		}
-		return ListVal{Elements: els}, nil
+		return BitArrayVal{Bytes: buf}, nil
 
 	case *FnLitExpr:
 		captured := env
@@ -918,7 +998,7 @@ func (vm *BeamVM) evalExpr(pid string, mod *Module, expr Expr, env *evalEnv) (Va
 				clEnv := newEvalEnv(env)
 				matched := true
 				for j := range alt {
-					if !matchAndBindPattern(alt[j], subjs[j], clEnv) {
+					if !matchAndBindPatternWithMod(alt[j], subjs[j], clEnv, mod) {
 						matched = false
 						break
 					}
@@ -963,11 +1043,25 @@ func (vm *BeamVM) evalExpr(pid string, mod *Module, expr Expr, env *evalEnv) (Va
 		return nil, fmt.Errorf("panic at %s:%d: %s", mod.File, x.Span.Start.Line, msg)
 
 	case *EchoExpr:
-		v, err := vm.evalExpr(pid, mod, x.Value, env)
-		if err != nil {
-			return nil, err
+		var v Value = NilVal{}
+		if x.Value != nil {
+			var err error
+			v, err = vm.evalExpr(pid, mod, x.Value, env)
+			if err != nil {
+				return nil, err
+			}
 		}
-		vm.printLine(fmt.Sprintf("[%s:%d] %s", mod.File, x.Span.Start.Line, v.Inspect()))
+		header := fmt.Sprintf("[%s:%d]", mod.File, x.Span.Start.Line)
+		if x.Message != nil {
+			if mv, mErr := vm.evalExpr(pid, mod, x.Message, env); mErr == nil {
+				if sv, isStr := mv.(StringVal); isStr {
+					header = fmt.Sprintf("[%s:%d %s]", mod.File, x.Span.Start.Line, sv.V)
+				} else {
+					header = fmt.Sprintf("[%s:%d %s]", mod.File, x.Span.Start.Line, mv.Inspect())
+				}
+			}
+		}
+		vm.printLine(fmt.Sprintf("%s %s", header, v.Inspect()))
 		return v, nil
 	}
 
@@ -1149,14 +1243,13 @@ func (vm *BeamVM) resolveRemoteValue(pid, modPath, member string) (Value, error)
 			},
 		}, nil
 	}
-	if _, isStd := stdlibRegistry[modPath]; isStd {
-		return ClosureVal{
-			Name: modPath + "." + member,
-			CallFn: func(args []Value) (Value, error) {
-				return vm.callStdlib(pid, modPath, member, args)
-			},
-		}, nil
+	if modPath == "gleam/dynamic/decode" {
+		switch member {
+		case "string", "int", "float", "bool", "bit_array", "dynamic":
+			return ADTVal{TypeName: "Decoder", Variant: "Decoder", Fields: []Value{StringVal{V: member}}}, nil
+		}
 	}
+	// External-First runtime resolution: if workspace or synced package provides a Gleam constant, constructor, or pure-Gleam body, run it directly!
 	if tMod, ok := vm.lookupModule(modPath); ok {
 		for _, cd := range tMod.Consts {
 			if cd.Name == member {
@@ -1165,13 +1258,24 @@ func (vm *BeamVM) resolveRemoteValue(pid, modPath, member string) (Value, error)
 		}
 		for _, fd := range tMod.Functions {
 			if fd.Name == member {
-				decl := fd
-				return ClosureVal{
-					Name: modPath + "." + member,
-					CallFn: func(args []Value) (Value, error) {
-						return vm.invokeFnDecl(pid, tMod, decl, args)
-					},
-				}, nil
+				if fd.Body != nil {
+					decl := fd
+					return ClosureVal{
+						Name: modPath + "." + member,
+						CallFn: func(args []Value) (Value, error) {
+							return vm.invokeFnDecl(pid, tMod, decl, args)
+						},
+					}, nil
+				}
+				if _, isStd := stdlibRegistry[modPath]; !isStd {
+					decl := fd
+					return ClosureVal{
+						Name: modPath + "." + member,
+						CallFn: func(args []Value) (Value, error) {
+							return vm.invokeFnDecl(pid, tMod, decl, args)
+						},
+					}, nil
+				}
 			}
 		}
 		for _, td := range tMod.Types {
@@ -1191,19 +1295,32 @@ func (vm *BeamVM) resolveRemoteValue(pid, modPath, member string) (Value, error)
 			}
 		}
 	}
+	if _, isStd := stdlibRegistry[modPath]; isStd {
+		return ClosureVal{
+			Name: modPath + "." + member,
+			CallFn: func(args []Value) (Value, error) {
+				return vm.callStdlib(pid, modPath, member, args)
+			},
+		}, nil
+	}
 	return nil, fmt.Errorf("unknown symbol '%s.%s'", modPath, member)
 }
 
 func (vm *BeamVM) callModuleFunction(pid, modPath, fnName string, args []Value) (Value, error) {
-	if _, isStd := stdlibRegistry[modPath]; isStd {
-		return vm.callStdlib(pid, modPath, fnName, args)
-	}
 	if tMod, ok := vm.lookupModule(modPath); ok {
 		for _, fd := range tMod.Functions {
 			if fd.Name == fnName {
-				return vm.invokeFnDecl(pid, tMod, fd, args)
+				if fd.Body != nil {
+					return vm.invokeFnDecl(pid, tMod, fd, args)
+				}
+				if _, isStd := stdlibRegistry[modPath]; !isStd {
+					return vm.invokeFnDecl(pid, tMod, fd, args)
+				}
 			}
 		}
+	}
+	if _, isStd := stdlibRegistry[modPath]; isStd {
+		return vm.callStdlib(pid, modPath, fnName, args)
 	}
 	return nil, fmt.Errorf("unknown function '%s.%s'", modPath, fnName)
 }
@@ -2346,6 +2463,129 @@ func (vm *BeamVM) callStdlib(pid, modPath, fn string, args []Value) (Value, erro
 			return NilVal{}, nil
 		}
 
+	case "gleam/yielder":
+		switch fn {
+		case "from_list":
+			return args[0], nil
+		case "to_list":
+			return args[0], nil
+		case "empty":
+			return ListVal{}, nil
+		case "single":
+			return ListVal{Elements: []Value{args[0]}}, nil
+		case "range":
+			from, to := args[0].(IntVal).V, args[1].(IntVal).V
+			var els []Value
+			step := int64(1)
+			if from > to {
+				step = -1
+			}
+			for cur := from; ; cur += step {
+				els = append(els, IntVal{V: cur})
+				if cur == to {
+					break
+				}
+			}
+			return ListVal{Elements: els}, nil
+		case "map":
+			lv := args[0].(ListVal)
+			cb := args[1].(ClosureVal)
+			var out []Value
+			for _, el := range lv.Elements {
+				mv, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, mv)
+			}
+			return ListVal{Elements: out}, nil
+		case "filter":
+			lv := args[0].(ListVal)
+			cb := args[1].(ClosureVal)
+			var out []Value
+			for _, el := range lv.Elements {
+				keep, err := cb.CallFn([]Value{el})
+				if err != nil {
+					return nil, err
+				}
+				if b, ok := keep.(BoolVal); ok && b.V {
+					out = append(out, el)
+				}
+			}
+			return ListVal{Elements: out}, nil
+		case "take":
+			lv := args[0].(ListVal)
+			n := int(args[1].(IntVal).V)
+			if n <= 0 {
+				return ListVal{}, nil
+			}
+			if n > len(lv.Elements) {
+				n = len(lv.Elements)
+			}
+			return ListVal{Elements: lv.Elements[:n]}, nil
+		case "drop":
+			lv := args[0].(ListVal)
+			n := int(args[1].(IntVal).V)
+			if n <= 0 {
+				return lv, nil
+			}
+			if n >= len(lv.Elements) {
+				return ListVal{}, nil
+			}
+			return ListVal{Elements: lv.Elements[n:]}, nil
+		case "fold":
+			lv := args[0].(ListVal)
+			acc := args[1]
+			cb := args[2].(ClosureVal)
+			var err error
+			for _, el := range lv.Elements {
+				acc, err = cb.CallFn([]Value{acc, el})
+				if err != nil {
+					return nil, err
+				}
+			}
+			return acc, nil
+		case "length":
+			return IntVal{V: int64(len(args[0].(ListVal).Elements))}, nil
+		case "first":
+			lv := args[0].(ListVal)
+			if len(lv.Elements) == 0 {
+				return errNil(), nil
+			}
+			return okVal(lv.Elements[0]), nil
+		}
+
+	case "gleam/dynamic/decode":
+		switch fn {
+		case "success":
+			return ADTVal{TypeName: "Decoder", Variant: "Decoder", Fields: []Value{args[0]}}, nil
+		case "failure":
+			return ADTVal{TypeName: "Decoder", Variant: "DecoderFailure", Fields: args}, nil
+		case "field", "subfield":
+			if len(args) >= 3 {
+				if cb, ok := args[2].(ClosureVal); ok {
+					return cb.CallFn([]Value{NilVal{}})
+				}
+			}
+			return ADTVal{TypeName: "Decoder", Variant: "Decoder"}, nil
+		case "optional_field":
+			if len(args) >= 4 {
+				if cb, ok := args[3].(ClosureVal); ok {
+					return cb.CallFn([]Value{args[1]})
+				}
+			}
+			return ADTVal{TypeName: "Decoder", Variant: "Decoder"}, nil
+		case "map", "then", "list", "optional", "at", "optionally_at", "one_of", "collapse_errors", "into":
+			return ADTVal{TypeName: "Decoder", Variant: "Decoder"}, nil
+		case "run":
+			if len(args) >= 2 {
+				if dec, ok := args[1].(ADTVal); ok && len(dec.Fields) > 0 {
+					return okVal(dec.Fields[0]), nil
+				}
+			}
+			return okVal(args[0]), nil
+		}
+
 	case "gleeunit":
 		if fn == "main" {
 			return NilVal{}, nil
@@ -2484,6 +2724,10 @@ func evalBinaryValues(op string, lv, rv Value) (Value, error) {
 }
 
 func matchAndBindPattern(pat Pattern, val Value, env *evalEnv) bool {
+	return matchAndBindPatternWithMod(pat, val, env, nil)
+}
+
+func matchAndBindPatternWithMod(pat Pattern, val Value, env *evalEnv, mod *Module) bool {
 	if pat.Alias != "" {
 		env.set(pat.Alias, val)
 	}
@@ -2510,13 +2754,128 @@ func matchAndBindPattern(pat Pattern, val Value, env *evalEnv) bool {
 		return ok && sv.V == pat.Literal
 	case "concat":
 		sv, ok := val.(StringVal)
-		if !ok || !strings.HasPrefix(sv.V, pat.Prefix) {
+		if !ok {
 			return false
 		}
+		prefixStr := pat.Prefix
+		if pat.PrefixVar != "" {
+			resolved := false
+			if v, exists := env.get(pat.PrefixVar); exists {
+				if psv, isStr := v.(StringVal); isStr {
+					prefixStr = psv.V
+					resolved = true
+				}
+			}
+			if !resolved && mod != nil {
+				for _, cd := range mod.Consts {
+					if cd.Name == pat.PrefixVar {
+						if sl, ok := cd.Value.(*StringLit); ok {
+							prefixStr = sl.Value
+						}
+					}
+				}
+			}
+		}
+		if !strings.HasPrefix(sv.V, prefixStr) {
+			return false
+		}
+		if pat.PrefixAlias != "" {
+			env.set(pat.PrefixAlias, StringVal{V: prefixStr})
+		}
 		if pat.Tail != nil {
-			return matchAndBindPattern(*pat.Tail, StringVal{V: strings.TrimPrefix(sv.V, pat.Prefix)}, env)
+			return matchAndBindPatternWithMod(*pat.Tail, StringVal{V: strings.TrimPrefix(sv.V, prefixStr)}, env, mod)
 		}
 		return true
+	case "bit_array":
+		bv, ok := val.(BitArrayVal)
+		if !ok {
+			return false
+		}
+		offset := 0
+		for _, seg := range pat.BitSegments {
+			isBytesSlice := hasBitOpt(seg.Options, "bytes", "binary", "bits", "bit_string")
+			isUtf8 := hasBitOpt(seg.Options, "utf8") || seg.Pattern.Kind == "string"
+			byteLen := -1
+			for _, opt := range seg.Options {
+				if n, err := strconv.Atoi(opt.Name); err == nil && n > 0 {
+					byteLen = (n + 7) / 8
+				} else if opt.Name == "size" && opt.Arg != nil {
+					switch a := opt.Arg.(type) {
+					case *IntLit:
+						if isBytesSlice {
+							byteLen = int(a.Value)
+						} else {
+							byteLen = (int(a.Value) + 7) / 8
+						}
+					case *VarExpr:
+						if lv, exists := env.get(a.Name); exists {
+							if iv, isInt := lv.(IntVal); isInt {
+								if isBytesSlice {
+									byteLen = int(iv.V)
+								} else {
+									byteLen = (int(iv.V) + 7) / 8
+								}
+							}
+						}
+					}
+				}
+			}
+			if isUtf8 && seg.Pattern.Kind == "string" {
+				want := []byte(seg.Pattern.Literal)
+				if offset+len(want) > len(bv.Bytes) {
+					return false
+				}
+				for i, wb := range want {
+					if bv.Bytes[offset+i] != wb {
+						return false
+					}
+				}
+				if seg.Pattern.Alias != "" {
+					env.set(seg.Pattern.Alias, StringVal{V: seg.Pattern.Literal})
+				}
+				offset += len(want)
+			} else if isBytesSlice {
+				if byteLen < 0 {
+					// consumes remaining bytes
+					sub := BitArrayVal{Bytes: bv.Bytes[offset:]}
+					if !matchAndBindPatternWithMod(seg.Pattern, sub, env, mod) {
+						return false
+					}
+					offset = len(bv.Bytes)
+				} else {
+					if offset+byteLen > len(bv.Bytes) {
+						return false
+					}
+					sub := BitArrayVal{Bytes: bv.Bytes[offset : offset+byteLen]}
+					if !matchAndBindPatternWithMod(seg.Pattern, sub, env, mod) {
+						return false
+					}
+					offset += byteLen
+				}
+			} else {
+				if byteLen <= 0 {
+					byteLen = 1
+				}
+				if offset+byteLen > len(bv.Bytes) {
+					return false
+				}
+				var num int64
+				isLittle := hasBitOpt(seg.Options, "little")
+				for i := 0; i < byteLen; i++ {
+					idx := offset + i
+					if isLittle {
+						num |= int64(bv.Bytes[idx]) << uint(i*8)
+					} else {
+						num = (num << 8) | int64(bv.Bytes[idx])
+					}
+				}
+				if !matchAndBindPatternWithMod(seg.Pattern, IntVal{V: num}, env, mod) {
+					return false
+				}
+				offset += byteLen
+			}
+		}
+		return offset == len(bv.Bytes)
 	case "tuple":
 		tv, ok := val.(TupleVal)
 		if !ok || len(tv.Elements) != len(pat.Elements) {

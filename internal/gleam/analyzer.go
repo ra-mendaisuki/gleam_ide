@@ -2,10 +2,50 @@ package gleam
 
 import (
 	"fmt"
+	"hash/fnv"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
+
+type parsedModCacheEntry struct {
+	src   string
+	mod   *Module
+	diags []Diagnostic
+}
+
+var (
+	astParseCacheMu sync.RWMutex
+	astParseCache   = map[string]parsedModCacheEntry{}
+)
+
+func cachedParseModule(modName, relPath, src string) (*Module, []Diagnostic) {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(src))
+	key := fmt.Sprintf("%s\x00%d:%x", relPath, len(src), h.Sum64())
+
+	astParseCacheMu.RLock()
+	if hit, ok := astParseCache[key]; ok && hit.src == src {
+		astParseCacheMu.RUnlock()
+		diagsCopy := make([]Diagnostic, len(hit.diags))
+		copy(diagsCopy, hit.diags)
+		return hit.mod, diagsCopy
+	}
+	astParseCacheMu.RUnlock()
+
+	mod, diags := ParseModule(modName, relPath, src)
+	diagsStored := make([]Diagnostic, len(diags))
+	copy(diagsStored, diags)
+
+	astParseCacheMu.Lock()
+	if len(astParseCache) > 512 {
+		astParseCache = map[string]parsedModCacheEntry{}
+	}
+	astParseCache[key] = parsedModCacheEntry{src: src, mod: mod, diags: diagsStored}
+	astParseCacheMu.Unlock()
+	return mod, diags
+}
 
 // SymbolKind classifies symbols for Outline, Completion, and Workspace Symbol Search.
 type SymbolKind string
@@ -512,6 +552,153 @@ func buildStdlibRegistry() map[string]*StdlibModule {
 	addFn(decMod, "map", "pub fn map(decoder: Decoder(a), transformer: fn(a) -> b) -> Decoder(b)", "Decoder(b)", "Transforms decoded value.")
 	addFn(decMod, "then", "pub fn then(decoder: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b)", "Decoder(b)", "Chains dependent decoders.")
 	addFn(decMod, "one_of", "pub fn one_of(first: Decoder(a), or alternatives: List(Decoder(a))) -> Decoder(a)", "Decoder(a)", "Tries decoders in order.")
+	addFn(decMod, "bit_array", "pub const bit_array: Decoder(BitArray)", "Decoder(BitArray)", "Decodes a BitArray.")
+	addFn(decMod, "optional_field", "pub fn optional_field(name: k, default: t, inner: Decoder(t), next: fn(t) -> Decoder(final)) -> Decoder(final)", "Decoder(final)", "Decodes an optional field, using default when missing.")
+	addFn(decMod, "optionally_at", "pub fn optionally_at(path: List(k), default: a, inner: Decoder(a)) -> Decoder(a)", "Decoder(a)", "Decodes nested path or returns default when missing.")
+	addFn(decMod, "recursive", "pub fn recursive(inner: fn() -> Decoder(a)) -> Decoder(a)", "Decoder(a)", "Creates a recursive decoder for tree/recursive types.")
+	addFn(decMod, "collapse_errors", "pub fn collapse_errors(decoder: Decoder(a), named: String) -> Decoder(a)", "Decoder(a)", "Replaces decode errors with a single named expectation.")
+	addFn(decMod, "new_primitive_decoder", "pub fn new_primitive_decoder(name: String, decoding: fn(Dynamic) -> Result(t, t)) -> Decoder(t)", "Decoder(t)", "Creates a custom primitive Dynamic decoder.")
+	addFn(decMod, "into", "pub fn into(constructor: t) -> Decoder(t)", "Decoder(t)", "Starts an applicative parameter decoder pipeline.")
+	addFn(decMod, "parameter", "pub fn parameter(body: fn(a) -> b) -> fn(a) -> b", "fn(a) -> b", "Defines a parameter slot for decode.into.")
+
+	yielderMod := addMod("gleam/yielder", "universal", "Lazy streaming sequence (Yielder) operations in modern gleam_stdlib.")
+	yielderMod.Types["Yielder"] = SymbolInfo{Name: "Yielder", Kind: SymbolType, Module: "gleam/yielder", Signature: "pub opaque type Yielder(element)", TargetSupport: "universal"}
+	yielderMod.Types["Step"] = SymbolInfo{Name: "Step", Kind: SymbolType, Module: "gleam/yielder", Signature: "pub type Step(element, accumulator) { Next(element: element, accumulator: accumulator) Done }", TargetSupport: "universal"}
+	addFn(yielderMod, "unfold", "pub fn unfold(from initial: acc, with f: fn(acc) -> Step(el, acc)) -> Yielder(el)", "Yielder(el)", "Creates a Yielder from an accumulator step function.")
+	addFn(yielderMod, "repeatedly", "pub fn repeatedly(f: fn() -> el) -> Yielder(el)", "Yielder(el)", "Creates an infinite Yielder calling f().")
+	addFn(yielderMod, "repeat", "pub fn repeat(x: el) -> Yielder(el)", "Yielder(el)", "Creates an infinite Yielder repeating x.")
+	addFn(yielderMod, "from_list", "pub fn from_list(list: List(el)) -> Yielder(el)", "Yielder(el)", "Creates a Yielder from a List.")
+	addFn(yielderMod, "to_list", "pub fn to_list(yielder: Yielder(el)) -> List(el)", "List(el)", "Evaluates a Yielder into a List.")
+	addFn(yielderMod, "empty", "pub fn empty() -> Yielder(el)", "Yielder(el)", "Creates an empty Yielder.")
+	addFn(yielderMod, "once", "pub fn once(f: fn() -> el) -> Yielder(el)", "Yielder(el)", "Creates a single-element lazy Yielder.")
+	addFn(yielderMod, "single", "pub fn single(elem: el) -> Yielder(el)", "Yielder(el)", "Creates a single-element Yielder.")
+	addFn(yielderMod, "range", "pub fn range(from start: Int, to stop: Int) -> Yielder(Int)", "Yielder(Int)", "Creates a Yielder over an integer range.")
+	addFn(yielderMod, "map", "pub fn map(over yielder: Yielder(a), with f: fn(a) -> b) -> Yielder(b)", "Yielder(b)", "Lazily maps elements.")
+	addFn(yielderMod, "map2", "pub fn map2(first: Yielder(a), second: Yielder(b), with fun: fn(a, b) -> c) -> Yielder(c)", "Yielder(c)", "Maps over two Yielders in lockstep.")
+	addFn(yielderMod, "flat_map", "pub fn flat_map(over yielder: Yielder(a), with f: fn(a) -> Yielder(b)) -> Yielder(b)", "Yielder(b)", "Lazily maps and flattens Yielders.")
+	addFn(yielderMod, "filter", "pub fn filter(yielder: Yielder(a), keeping predicate: fn(a) -> Bool) -> Yielder(a)", "Yielder(a)", "Lazily filters elements.")
+	addFn(yielderMod, "filter_map", "pub fn filter_map(over yielder: Yielder(a), with f: fn(a) -> Result(b, e)) -> Yielder(b)", "Yielder(b)", "Lazily maps keeping Ok values.")
+	addFn(yielderMod, "take", "pub fn take(from yielder: Yielder(e), up_to desired: Int) -> Yielder(e)", "Yielder(e)", "Takes up to desired elements.")
+	addFn(yielderMod, "take_while", "pub fn take_while(in yielder: Yielder(e), satisfying predicate: fn(e) -> Bool) -> Yielder(e)", "Yielder(e)", "Takes elements while predicate holds.")
+	addFn(yielderMod, "drop", "pub fn drop(from yielder: Yielder(e), up_to desired: Int) -> Yielder(e)", "Yielder(e)", "Drops up to desired elements.")
+	addFn(yielderMod, "drop_while", "pub fn drop_while(in yielder: Yielder(e), satisfying predicate: fn(e) -> Bool) -> Yielder(e)", "Yielder(e)", "Drops elements while predicate holds.")
+	addFn(yielderMod, "fold", "pub fn fold(over yielder: Yielder(e), from initial: acc, with f: fn(acc, e) -> acc) -> acc", "acc", "Eagerly folds over a Yielder.")
+	addFn(yielderMod, "fold_until", "pub fn fold_until(over yielder: Yielder(e), from initial: acc, with f: fn(acc, e) -> ContinueOrStop(acc)) -> acc", "acc", "Folds until Stop is returned.")
+	addFn(yielderMod, "each", "pub fn each(yielder: Yielder(a), f: fn(a) -> b) -> Nil", "Nil", "Evaluates f on each yielded element.")
+	addFn(yielderMod, "run", "pub fn run(yielder: Yielder(e)) -> Nil", "Nil", "Evaluates all elements for side effects.")
+	addFn(yielderMod, "append", "pub fn append(to first: Yielder(a), suffix second: Yielder(a)) -> Yielder(a)", "Yielder(a)", "Appends two Yielders.")
+	addFn(yielderMod, "flatten", "pub fn flatten(yielders: Yielder(Yielder(a))) -> Yielder(a)", "Yielder(a)", "Flattens nested Yielders.")
+	addFn(yielderMod, "concat", "pub fn concat(yielders: List(Yielder(a))) -> Yielder(a)", "Yielder(a)", "Concatenates a List of Yielders.")
+	addFn(yielderMod, "find", "pub fn find(in haystack: Yielder(a), one_that is_desired: fn(a) -> Bool) -> Result(a, Nil)", "Result(a, Nil)", "Finds first matching element.")
+	addFn(yielderMod, "find_map", "pub fn find_map(in haystack: Yielder(a), with is_desired: fn(a) -> Result(b, c)) -> Result(b, Nil)", "Result(b, Nil)", "Finds first Ok mapped element.")
+	addFn(yielderMod, "first", "pub fn first(from yielder: Yielder(e)) -> Result(e, Nil)", "Result(e, Nil)", "Gets first element.")
+	addFn(yielderMod, "last", "pub fn last(yielder: Yielder(e)) -> Result(e, Nil)", "Result(e, Nil)", "Gets last element.")
+	addFn(yielderMod, "at", "pub fn at(in yielder: Yielder(e), get index: Int) -> Result(e, Nil)", "Result(e, Nil)", "Gets element at 0-based index.")
+	addFn(yielderMod, "length", "pub fn length(over yielder: Yielder(e)) -> Int", "Int", "Counts elements in Yielder.")
+	addFn(yielderMod, "index", "pub fn index(over yielder: Yielder(e)) -> Yielder(#(e, Int))", "Yielder(#(e, Int))", "Pairs each element with its 0-based index.")
+	addFn(yielderMod, "zip", "pub fn zip(left: Yielder(a), right: Yielder(b)) -> Yielder(#(a, b))", "Yielder(#(a, b))", "Zips two Yielders.")
+	addFn(yielderMod, "cycle", "pub fn cycle(yielder: Yielder(a)) -> Yielder(a)", "Yielder(a)", "Infinitely cycles through Yielder.")
+	addFn(yielderMod, "iterate", "pub fn iterate(from initial: e, with f: fn(e) -> e) -> Yielder(e)", "Yielder(e)", "Generates x, f(x), f(f(x)), ...")
+	addFn(yielderMod, "yield", "pub fn yield(element: a, next: fn() -> Yielder(a)) -> Yielder(a)", "Yielder(a)", "Yields an element followed by a lazy tail.")
+	addFn(yielderMod, "all", "pub fn all(in yielder: Yielder(a), satisfying predicate: fn(a) -> Bool) -> Bool", "Bool", "Returns True if all elements satisfy predicate.")
+	addFn(yielderMod, "any", "pub fn any(in yielder: Yielder(a), satisfying predicate: fn(a) -> Bool) -> Bool", "Bool", "Returns True if any element satisfies predicate.")
+
+	jsonMod := addMod("gleam/json", "universal", "Official gleam_json encoder and decoder module.")
+	jsonMod.Types["Json"] = SymbolInfo{Name: "Json", Kind: SymbolType, Module: "gleam/json", Signature: "pub type Json", TargetSupport: "universal"}
+	jsonMod.Types["DecodeError"] = SymbolInfo{Name: "DecodeError", Kind: SymbolType, Module: "gleam/json", Signature: "pub type DecodeError", TargetSupport: "universal"}
+	addFn(jsonMod, "parse", "pub fn parse(from json: String, using decoder: Decoder(t)) -> Result(t, DecodeError)", "Result(t, DecodeError)", "Parses a JSON string using a gleam/dynamic/decode Decoder.")
+	addFn(jsonMod, "parse_bits", "pub fn parse_bits(from json: BitArray, using decoder: Decoder(t)) -> Result(t, DecodeError)", "Result(t, DecodeError)", "Parses UTF-8 JSON BitArray using a Decoder.")
+	addFn(jsonMod, "to_string", "pub fn to_string(json: Json) -> String", "String", "Serializes a Json value into a String.")
+	addFn(jsonMod, "to_string_tree", "pub fn to_string_tree(json: Json) -> StringTree", "StringTree", "Serializes a Json value into a StringTree.")
+	addFn(jsonMod, "string", "pub fn string(input: String) -> Json", "Json", "Encodes a String as Json.")
+	addFn(jsonMod, "bool", "pub fn bool(input: Bool) -> Json", "Json", "Encodes a Bool as Json.")
+	addFn(jsonMod, "int", "pub fn int(input: Int) -> Json", "Json", "Encodes an Int as Json.")
+	addFn(jsonMod, "float", "pub fn float(input: Float) -> Json", "Json", "Encodes a Float as Json.")
+	addFn(jsonMod, "null", "pub fn null() -> Json", "Json", "Returns JSON null.")
+	addFn(jsonMod, "nullable", "pub fn nullable(from input: Option(a), of inner_type: fn(a) -> Json) -> Json", "Json", "Encodes Some(v) with inner_type or None as null.")
+	addFn(jsonMod, "object", "pub fn object(entries: List(#(String, Json))) -> Json", "Json", "Encodes a JSON object.")
+	addFn(jsonMod, "array", "pub fn array(from entries: List(a), of inner_type: fn(a) -> Json) -> Json", "Json", "Encodes a List as a JSON array.")
+	addFn(jsonMod, "preprocessed_array", "pub fn preprocessed_array(from: List(Json)) -> Json", "Json", "Encodes a list of already-encoded Json values.")
+	addFn(jsonMod, "dict", "pub fn dict(dict: Dict(k, v), keys: fn(k) -> String, values: fn(v) -> Json) -> Json", "Json", "Encodes a Dict as a JSON object.")
+
+	reMod := addMod("gleam/regexp", "universal", "Official gleam_regexp cross-target regular expressions.")
+	reMod.Types["Regexp"] = SymbolInfo{Name: "Regexp", Kind: SymbolType, Module: "gleam/regexp", Signature: "pub opaque type Regexp", TargetSupport: "universal"}
+	reMod.Types["Match"] = SymbolInfo{Name: "Match", Kind: SymbolType, Module: "gleam/regexp", Signature: "pub type Match { Match(content: String, submatches: List(Option(String))) }", TargetSupport: "universal"}
+	reMod.Types["Options"] = SymbolInfo{Name: "Options", Kind: SymbolType, Module: "gleam/regexp", Signature: "pub type Options { Options(case_insensitive: Bool, multi_line: Bool) }", TargetSupport: "universal"}
+	reMod.Types["CompileError"] = SymbolInfo{Name: "CompileError", Kind: SymbolType, Module: "gleam/regexp", Signature: "pub type CompileError { CompileError(error: String, byte_index: Int) }", TargetSupport: "universal"}
+	addFn(reMod, "from_string", "pub fn from_string(pattern: String) -> Result(Regexp, CompileError)", "Result(Regexp, CompileError)", "Compiles a regular expression with default options.")
+	addFn(reMod, "compile", "pub fn compile(pattern: String, with options: Options) -> Result(Regexp, CompileError)", "Result(Regexp, CompileError)", "Compiles a regular expression with Options.")
+	addFn(reMod, "check", "pub fn check(with regexp: Regexp, content: String) -> Bool", "Bool", "Returns True if regexp matches anywhere in content.")
+	addFn(reMod, "split", "pub fn split(with regexp: Regexp, content: String) -> List(String)", "List(String)", "Splits content on regexp matches.")
+	addFn(reMod, "scan", "pub fn scan(with regexp: Regexp, content: String) -> List(Match)", "List(Match)", "Finds all matches in content.")
+	addFn(reMod, "replace", "pub fn replace(each pattern: Regexp, in string: String, with substitute: String) -> String", "String", "Replaces all matches of pattern in string.")
+
+	tsMod := addMod("gleam/time/timestamp", "universal", "Official gleam_time UTC wall-clock timestamps.")
+	tsMod.Types["Timestamp"] = SymbolInfo{Name: "Timestamp", Kind: SymbolType, Module: "gleam/time/timestamp", Signature: "pub opaque type Timestamp", TargetSupport: "universal"}
+	addFn(tsMod, "system_time", "pub fn system_time() -> Timestamp", "Timestamp", "Returns current system UTC Timestamp.")
+	addFn(tsMod, "from_unix_seconds", "pub fn from_unix_seconds(seconds: Int) -> Timestamp", "Timestamp", "Creates Timestamp from Unix epoch seconds.")
+	addFn(tsMod, "from_unix_seconds_and_nanoseconds", "pub fn from_unix_seconds_and_nanoseconds(seconds seconds: Int, nanoseconds nanoseconds: Int) -> Timestamp", "Timestamp", "Creates Timestamp from seconds and nanoseconds.")
+	addFn(tsMod, "to_unix_seconds", "pub fn to_unix_seconds(timestamp: Timestamp) -> Float", "Float", "Converts Timestamp to Unix epoch seconds.")
+	addFn(tsMod, "to_unix_seconds_and_nanoseconds", "pub fn to_unix_seconds_and_nanoseconds(timestamp: Timestamp) -> #(Int, Int)", "#(Int, Int)", "Returns #(seconds, nanoseconds).")
+	addFn(tsMod, "to_rfc3339", "pub fn to_rfc3339(timestamp: Timestamp, offset: Duration) -> String", "String", "Formats Timestamp as RFC 3339 string.")
+	addFn(tsMod, "parse_rfc3339", "pub fn parse_rfc3339(bytes: String) -> Result(Timestamp, Nil)", "Result(Timestamp, Nil)", "Parses RFC 3339 timestamp string.")
+	addFn(tsMod, "add", "pub fn add(timestamp: Timestamp, duration: Duration) -> Timestamp", "Timestamp", "Adds Duration to Timestamp.")
+	addFn(tsMod, "difference", "pub fn difference(left: Timestamp, right: Timestamp) -> Duration", "Duration", "Duration between two Timestamps.")
+	addFn(tsMod, "compare", "pub fn compare(left: Timestamp, right: Timestamp) -> Order", "Order", "Compares two Timestamps.")
+
+	durMod := addMod("gleam/time/duration", "universal", "Official gleam_time time span durations.")
+	durMod.Types["Duration"] = SymbolInfo{Name: "Duration", Kind: SymbolType, Module: "gleam/time/duration", Signature: "pub opaque type Duration", TargetSupport: "universal"}
+	addFn(durMod, "seconds", "pub fn seconds(amount: Int) -> Duration", "Duration", "Duration of N seconds.")
+	addFn(durMod, "milliseconds", "pub fn milliseconds(amount: Int) -> Duration", "Duration", "Duration of N milliseconds.")
+	addFn(durMod, "nanoseconds", "pub fn nanoseconds(amount: Int) -> Duration", "Duration", "Duration of N nanoseconds.")
+	addFn(durMod, "minutes", "pub fn minutes(amount: Int) -> Duration", "Duration", "Duration of N minutes.")
+	addFn(durMod, "hours", "pub fn hours(amount: Int) -> Duration", "Duration", "Duration of N hours.")
+	addFn(durMod, "add", "pub fn add(a: Duration, b: Duration) -> Duration", "Duration", "Adds two Durations.")
+	addFn(durMod, "difference", "pub fn difference(a: Duration, b: Duration) -> Duration", "Duration", "Difference between two Durations.")
+	addFn(durMod, "compare", "pub fn compare(a: Duration, b: Duration) -> Order", "Order", "Compares two Durations.")
+	addFn(durMod, "to_seconds", "pub fn to_seconds(duration: Duration) -> Float", "Float", "Converts Duration to float seconds.")
+	addFn(durMod, "to_seconds_and_nanoseconds", "pub fn to_seconds_and_nanoseconds(duration: Duration) -> #(Int, Int)", "#(Int, Int)", "Returns #(seconds, nanoseconds).")
+
+	calMod := addMod("gleam/time/calendar", "universal", "Official gleam_time calendar dates, times, and offsets.")
+	calMod.Types["Date"] = SymbolInfo{Name: "Date", Kind: SymbolType, Module: "gleam/time/calendar", Signature: "pub type Date { Date(year: Int, month: Month, day: Int) }", TargetSupport: "universal"}
+	calMod.Types["TimeOfDay"] = SymbolInfo{Name: "TimeOfDay", Kind: SymbolType, Module: "gleam/time/calendar", Signature: "pub type TimeOfDay { TimeOfDay(hours: Int, minutes: Int, seconds: Int, nanoseconds: Int) }", TargetSupport: "universal"}
+	calMod.Types["Month"] = SymbolInfo{Name: "Month", Kind: SymbolType, Module: "gleam/time/calendar", Signature: "pub type Month", TargetSupport: "universal"}
+	addFn(calMod, "utc_offset", "pub const utc_offset: Duration", "Duration", "Zero UTC offset duration.")
+	addFn(calMod, "local_offset", "pub fn local_offset() -> Duration", "Duration", "Local system timezone UTC offset.")
+
+	httpMod := addMod("gleam/http", "universal", "Official gleam_http shared HTTP methods, schemes, and headers.")
+	httpMod.Types["Method"] = SymbolInfo{Name: "Method", Kind: SymbolType, Module: "gleam/http", Signature: "pub type Method { Get Post Head Put Delete Trace Connect Options Patch Other(String) }", TargetSupport: "universal"}
+	httpMod.Types["Scheme"] = SymbolInfo{Name: "Scheme", Kind: SymbolType, Module: "gleam/http", Signature: "pub type Scheme { Http Https }", TargetSupport: "universal"}
+	addFn(httpMod, "parse_method", "pub fn parse_method(s: String) -> Result(Method, Nil)", "Result(Method, Nil)", "Parses HTTP method string.")
+	addFn(httpMod, "method_to_string", "pub fn method_to_string(method: Method) -> String", "String", "Converts Method to lowercase/uppercase HTTP verb.")
+	addFn(httpMod, "scheme_to_string", "pub fn scheme_to_string(scheme: Scheme) -> String", "String", "Converts Scheme to http or https.")
+
+	reqMod := addMod("gleam/http/request", "universal", "Official gleam_http Request builder and parser.")
+	reqMod.Types["Request"] = SymbolInfo{Name: "Request", Kind: SymbolType, Module: "gleam/http/request", Signature: "pub type Request(body)", TargetSupport: "universal"}
+	addFn(reqMod, "new", "pub fn new() -> Request(String)", "Request(String)", "Creates a default HTTP Request.")
+	addFn(reqMod, "to", "pub fn to(url: String) -> Result(Request(String), Nil)", "Result(Request(String), Nil)", "Creates a Request from a URL string.")
+	addFn(reqMod, "from_uri", "pub fn from_uri(uri: Uri) -> Result(Request(String), Nil)", "Result(Request(String), Nil)", "Creates a Request from a Uri.")
+	addFn(reqMod, "to_uri", "pub fn to_uri(request: Request(a)) -> Uri", "Uri", "Converts Request to Uri.")
+	addFn(reqMod, "get_header", "pub fn get_header(request: Request(a), key: String) -> Result(String, Nil)", "Result(String, Nil)", "Looks up an HTTP header.")
+	addFn(reqMod, "set_header", "pub fn set_header(request: Request(a), key: String, value: String) -> Request(a)", "Request(a)", "Sets an HTTP header.")
+	addFn(reqMod, "prepend_header", "pub fn prepend_header(request: Request(a), key: String, value: String) -> Request(a)", "Request(a)", "Prepends an HTTP header.")
+	addFn(reqMod, "set_body", "pub fn set_body(request: Request(old), body: new) -> Request(new)", "Request(new)", "Replaces Request body.")
+	addFn(reqMod, "set_method", "pub fn set_method(request: Request(a), method: Method) -> Request(a)", "Request(a)", "Sets Request HTTP method.")
+	addFn(reqMod, "set_path", "pub fn set_path(request: Request(a), path: String) -> Request(a)", "Request(a)", "Sets Request path.")
+	addFn(reqMod, "path_segments", "pub fn path_segments(request: Request(a)) -> List(String)", "List(String)", "Returns decoded path segments.")
+	addFn(reqMod, "get_query", "pub fn get_query(request: Request(a)) -> Result(List(#(String, String)), Nil)", "Result(List(#(String, String)), Nil)", "Parses query parameters.")
+	addFn(reqMod, "set_query", "pub fn set_query(request: Request(a), query: List(#(String, String))) -> Request(a)", "Request(a)", "Sets query parameters.")
+	addFn(reqMod, "map", "pub fn map(request: Request(old), transformer: fn(old) -> new) -> Request(new)", "Request(new)", "Transforms Request body.")
+
+	respMod := addMod("gleam/http/response", "universal", "Official gleam_http Response builder.")
+	respMod.Types["Response"] = SymbolInfo{Name: "Response", Kind: SymbolType, Module: "gleam/http/response", Signature: "pub type Response(body)", TargetSupport: "universal"}
+	addFn(respMod, "new", "pub fn new(status: Int) -> Response(String)", "Response(String)", "Creates an HTTP Response with status code.")
+	addFn(respMod, "get_header", "pub fn get_header(response: Response(a), key: String) -> Result(String, Nil)", "Result(String, Nil)", "Gets a Response header.")
+	addFn(respMod, "set_header", "pub fn set_header(response: Response(a), key: String, value: String) -> Response(a)", "Response(a)", "Sets a Response header.")
+	addFn(respMod, "prepend_header", "pub fn prepend_header(response: Response(a), key: String, value: String) -> Response(a)", "Response(a)", "Prepends a Response header.")
+	addFn(respMod, "set_body", "pub fn set_body(response: Response(old), body: new) -> Response(new)", "Response(new)", "Sets Response body.")
+	addFn(respMod, "map", "pub fn map(response: Response(old), transformer: fn(old) -> new) -> Response(new)", "Response(new)", "Maps Response body.")
+	addFn(respMod, "try_map", "pub fn try_map(response: Response(old), transformer: fn(old) -> Result(new, err)) -> Result(Response(new), err)", "Result(Response(new), err)", "Fallibly maps Response body.")
 
 	gleeunit := addMod("gleeunit", "universal", "Gleam test runner entry module.")
 	addFn(gleeunit, "main", "pub fn main() -> Nil", "Nil", "Discovers and executes all *_test functions.")
@@ -612,6 +799,7 @@ func AnalyzeWorkspace(gleamFiles map[string]string, allFiles map[string]bool, ta
 		FileSources:     map[string]string{},
 		FileToMod:       map[string]string{},
 		Diagnostics:     map[string][]Diagnostic{},
+		AllDiags:        []Diagnostic{},
 		SymbolsByMod:    map[string][]SymbolInfo{},
 		Constructors:    map[string]ctorMeta{},
 		LocalTypes:      map[string]map[int]map[string]string{},
@@ -636,22 +824,25 @@ func AnalyzeWorkspace(gleamFiles map[string]string, allFiles map[string]bool, ta
 	sort.Strings(depPaths)
 	sort.Strings(projectPaths)
 
-	// Pass 0: Index public symbols from installed packages under build/packages/*/src/ (no diagnostics emitted)
+	// Pass 0: Index public symbols from installed packages under build/packages/*/src/ (cached ASTs, zero re-parse!)
 	for _, rel := range depPaths {
 		src := gleamFiles[rel]
 		modName := ModuleNameFromPath(rel)
-		mod, _ := ParseModule(modName, rel, src)
+		mod, _ := cachedParseModule(modName, rel, src)
 		pa.ExternalModules[modName] = mod
 		pa.FileSources[rel] = src
 		pa.FileToMod[rel] = modName
 		pa.indexExternalModuleSymbols(mod)
 	}
 
-	// Pass 1: Parse all user project modules & index top-level declarations
+	// Pass 1: Parse user project modules (cached ASTs for unedited files!) & index top-level declarations
 	for _, rel := range projectPaths {
 		src := gleamFiles[rel]
 		modName := ModuleNameFromPath(rel)
-		mod, diags := ParseModule(modName, rel, src)
+		mod, diags := cachedParseModule(modName, rel, src)
+		for _, imp := range mod.Imports {
+			imp.Used = false
+		}
 		pa.Modules[modName] = mod
 		pa.FileSources[rel] = src
 		pa.FileToMod[rel] = modName
@@ -1012,7 +1203,12 @@ func (pa *ProjectAnalysis) analyzeModule(mod *Module, allFiles map[string]bool) 
 		}
 		importedAliases[imp.Alias] = imp
 
-		if stdMod, ok := stdlibRegistry[imp.ModulePath]; ok {
+		_, hasUserMod := pa.Modules[imp.ModulePath]
+		extSyms, hasExt := pa.ExternalSymbols[imp.ModulePath]
+		stdMod, hasStd := stdlibRegistry[imp.ModulePath]
+
+		// Enforce target-specific module checks (e.g. gleam/erlang/process in JS mode, gleam/javascript/promise in BEAM mode)
+		if hasStd {
 			if stdMod.TargetSupport == "erlang" && pa.Target == TargetJavaScript {
 				pa.TargetSummary.JavaScriptReady = false
 				pa.addDiag(Diagnostic{
@@ -1045,34 +1241,10 @@ func (pa *ProjectAnalysis) analyzeModule(mod *Module, allFiles map[string]bool) 
 					},
 				})
 			}
-			for _, uq := range imp.Unqual {
-				imp.Used = true
-				name := uq.Name
-				if uq.Alias != "" {
-					name = uq.Alias
-				}
-				if fn, ok := stdMod.Functions[uq.Name]; ok {
-					unqualFns[name] = fn
-				} else if extSyms, hasExt := pa.ExternalSymbols[imp.ModulePath]; hasExt {
-					for _, sym := range extSyms {
-						if sym.Name == uq.Name {
-							unqualFns[name] = sym
-						}
-						for _, ch := range sym.Children {
-							if ch.Name == uq.Name {
-								unqualFns[name] = ch
-								if cm, ok := pa.Constructors[imp.ModulePath+"."+uq.Name]; ok {
-									unqualCtors[name] = cm
-								}
-							}
-						}
-					}
-				}
-				if uq.Name == "Some" || uq.Name == "None" {
-					unqualCtors[name] = pa.Constructors[uq.Name]
-				}
-			}
-		} else if targetMod, ok := pa.Modules[imp.ModulePath]; ok {
+		}
+
+		if hasUserMod {
+			targetMod := pa.Modules[imp.ModulePath]
 			for _, uq := range imp.Unqual {
 				imp.Used = true
 				name := uq.Name
@@ -1093,25 +1265,39 @@ func (pa *ProjectAnalysis) analyzeModule(mod *Module, allFiles map[string]bool) 
 					}
 				}
 			}
-		} else if extSyms, hasExt := pa.ExternalSymbols[imp.ModulePath]; hasExt {
+		} else if hasExt || hasStd {
+			// External-First Resolution: prefer real parsed .gleam package definitions over static stdlibRegistry fallback!
 			for _, uq := range imp.Unqual {
 				imp.Used = true
 				name := uq.Name
 				if uq.Alias != "" {
 					name = uq.Alias
 				}
-				for _, sym := range extSyms {
-					if sym.Name == uq.Name {
-						unqualFns[name] = sym
-					}
-					for _, ch := range sym.Children {
-						if ch.Name == uq.Name {
-							unqualFns[name] = ch
-							if cm, ok := pa.Constructors[imp.ModulePath+"."+uq.Name]; ok {
-								unqualCtors[name] = cm
+				resolved := false
+				if hasExt {
+					for _, sym := range extSyms {
+						if sym.Name == uq.Name {
+							unqualFns[name] = sym
+							resolved = true
+						}
+						for _, ch := range sym.Children {
+							if ch.Name == uq.Name {
+								unqualFns[name] = ch
+								if cm, ok := pa.Constructors[imp.ModulePath+"."+uq.Name]; ok {
+									unqualCtors[name] = cm
+								}
+								resolved = true
 							}
 						}
 					}
+				}
+				if !resolved && hasStd {
+					if fn, ok := stdMod.Functions[uq.Name]; ok {
+						unqualFns[name] = fn
+					}
+				}
+				if uq.Name == "Some" || uq.Name == "None" {
+					unqualCtors[name] = pa.Constructors[uq.Name]
 				}
 			}
 		} else {
@@ -1120,7 +1306,7 @@ func (pa *ProjectAnalysis) analyzeModule(mod *Module, allFiles map[string]bool) 
 				Severity: SeverityError,
 				Code:     "E0200",
 				Message:  fmt.Sprintf("Unknown module '%s'", imp.ModulePath),
-				Hint:     "Check the module path under src/ or add the package to gleam.toml.",
+				Hint:     "Sync external Hex packages (🔄 最新同期) or check the module path in gleam.toml.",
 				Span:     imp.Span,
 			})
 		}
@@ -1394,6 +1580,12 @@ func (pa *ProjectAnalysis) inferExpr(
 		return "a"
 
 	case *EchoExpr:
+		if e.Message != nil {
+			pa.inferExpr(mod, e.Message, sc, imports, modFns, unqualFns, unqualCtors)
+		}
+		if e.Value == nil {
+			return "a"
+		}
 		return pa.inferExpr(mod, e.Value, sc, imports, modFns, unqualFns, unqualCtors)
 
 	case *BlockExpr:
@@ -1402,6 +1594,9 @@ func (pa *ProjectAnalysis) inferExpr(
 	case *LetExpr:
 		markTypeExprImports(e.Type, imports)
 		valType := pa.inferExpr(mod, e.Value, sc, imports, modFns, unqualFns, unqualCtors)
+		if e.Message != nil {
+			pa.inferExpr(mod, e.Message, sc, imports, modFns, unqualFns, unqualCtors)
+		}
 		if e.Type != nil {
 			ann := FormatTypeExpr(e.Type)
 			if !typesCompatible(ann, valType) {
@@ -1506,7 +1701,12 @@ func (pa *ProjectAnalysis) inferExpr(
 
 	case *BitArrayExpr:
 		for _, seg := range e.Segments {
-			pa.inferExpr(mod, seg, sc, imports, modFns, unqualFns, unqualCtors)
+			pa.inferExpr(mod, seg.Value, sc, imports, modFns, unqualFns, unqualCtors)
+			for _, opt := range seg.Options {
+				if opt.Arg != nil {
+					pa.inferExpr(mod, opt.Arg, sc, imports, modFns, unqualFns, unqualCtors)
+				}
+			}
 		}
 		return "BitArray"
 
@@ -1525,6 +1725,9 @@ func (pa *ProjectAnalysis) inferExpr(
 			}
 			return "Bool"
 		case "-":
+			if inner == "Float" {
+				return "Float"
+			}
 			return "Int"
 		case "-.":
 			return "Float"
@@ -1537,7 +1740,13 @@ func (pa *ProjectAnalysis) inferExpr(
 		return pa.checkBinaryOp(mod.File, e, lt, rt)
 
 	case *PipeExpr:
-		pa.inferExpr(mod, e.Left, sc, imports, modFns, unqualFns, unqualCtors)
+		lt := pa.inferExpr(mod, e.Left, sc, imports, modFns, unqualFns, unqualCtors)
+		if ec, ok := e.Right.(*EchoExpr); ok && ec.Value == nil {
+			if ec.Message != nil {
+				pa.inferExpr(mod, ec.Message, sc, imports, modFns, unqualFns, unqualCtors)
+			}
+			return lt
+		}
 		return pa.inferExpr(mod, e.Right, sc, imports, modFns, unqualFns, unqualCtors)
 
 	case *FieldAccessExpr:
@@ -1549,23 +1758,28 @@ func (pa *ProjectAnalysis) inferExpr(
 		}
 		targetType := pa.inferExpr(mod, e.Target, sc, imports, modFns, unqualFns, unqualCtors)
 		if e.IsTupleIndex && strings.HasPrefix(targetType, "#(") {
+			parts := splitTopLevelTypeArgs(targetType[2 : len(targetType)-1])
+			if e.TupleIndex >= 0 && e.TupleIndex < len(parts) {
+				return parts[e.TupleIndex]
+			}
 			return "a"
 		}
-		// Resolve ADT record field type if known
+		// Resolve ADT record field type across current module, workspace modules, and external packages!
 		baseType := strings.Split(targetType, "(")[0]
-		for _, sym := range pa.SymbolsByMod[mod.Name] {
-			if sym.Kind == SymbolType && sym.Name == baseType {
-				for _, td := range mod.Types {
-					if td.Name == baseType {
-						for _, v := range td.Variants {
-							for _, f := range v.Fields {
-								if f.Label == e.Field && f.Type != nil {
-									return FormatTypeExpr(f.Type)
-								}
-							}
-						}
-					}
-				}
+		if dotIdx := strings.LastIndex(baseType, "."); dotIdx >= 0 {
+			baseType = baseType[dotIdx+1:]
+		}
+		if ft := lookupRecordFieldType(mod, baseType, e.Field); ft != "" {
+			return ft
+		}
+		for _, otherMod := range pa.Modules {
+			if ft := lookupRecordFieldType(otherMod, baseType, e.Field); ft != "" {
+				return ft
+			}
+		}
+		for _, extMod := range pa.ExternalModules {
+			if ft := lookupRecordFieldType(extMod, baseType, e.Field); ft != "" {
+				return ft
 			}
 		}
 		return "a"
@@ -1654,42 +1868,26 @@ func (pa *ProjectAnalysis) inferExpr(
 	return "Unknown"
 }
 
-func (pa *ProjectAnalysis) resolveQualifiedMember(file, modPath string, fa *FieldAccessExpr) string {
-	if std, ok := stdlibRegistry[modPath]; ok {
-		if fn, ok := std.Functions[fa.Field]; ok {
-			return fn.Type
-		}
-		if tp, ok := std.Types[fa.Field]; ok {
-			return tp.Name
-		}
-		if modPath == "gleam/option" && (fa.Field == "Some" || fa.Field == "None") {
-			return "Option(a)"
-		}
-		if modPath == "gleam/order" && (fa.Field == "Lt" || fa.Field == "Eq" || fa.Field == "Gt") {
-			return "Order"
-		}
-		// Fallback to actual parsed stdlib module under build/packages/gleam_stdlib/src/ if present
-		if extSyms, hasExt := pa.ExternalSymbols[modPath]; hasExt {
-			for _, sym := range extSyms {
-				if sym.Name == fa.Field {
-					return sym.Type
-				}
-				for _, ch := range sym.Children {
-					if ch.Name == fa.Field {
-						return ch.Type
+func lookupRecordFieldType(m *Module, baseType, fieldName string) string {
+	if m == nil || baseType == "" || fieldName == "" {
+		return ""
+	}
+	for _, td := range m.Types {
+		if td.Name == baseType {
+			for _, v := range td.Variants {
+				for _, f := range v.Fields {
+					if f.Label == fieldName && f.Type != nil {
+						return FormatTypeExpr(f.Type)
 					}
 				}
 			}
 		}
-		pa.addDiag(Diagnostic{
-			File:     file,
-			Severity: SeverityError,
-			Code:     "E0208",
-			Message:  fmt.Sprintf("Module '%s' has no public member '%s'", modPath, fa.Field),
-			Span:     fa.FieldSpan,
-		})
-		return "Unknown"
 	}
+	return ""
+}
+
+func (pa *ProjectAnalysis) resolveQualifiedMember(file, modPath string, fa *FieldAccessExpr) string {
+	// 1. Workspace project modules take top priority
 	if targetMod, ok := pa.Modules[modPath]; ok {
 		for _, sym := range pa.SymbolsByMod[targetMod.Name] {
 			if sym.Name == fa.Field {
@@ -1719,9 +1917,21 @@ func (pa *ProjectAnalysis) resolveQualifiedMember(file, modPath string, fa *Fiel
 		})
 		return "Unknown"
 	}
-	if extSyms, hasExt := pa.ExternalSymbols[modPath]; hasExt {
+
+	// 2. External-First Resolution: real .gleam package sources under build/packages/*/src/ (always reflects latest installed stdlib/Hex API!)
+	extSyms, hasExt := pa.ExternalSymbols[modPath]
+	if hasExt {
 		for _, sym := range extSyms {
 			if sym.Name == fa.Field {
+				if sym.Deprecated != "" {
+					pa.addDiag(Diagnostic{
+						File:     file,
+						Severity: SeverityWarning,
+						Code:     "W0204",
+						Message:  fmt.Sprintf("'%s.%s' is deprecated: %s", modPath, fa.Field, sym.Deprecated),
+						Span:     fa.FieldSpan,
+					})
+				}
 				return sym.Type
 			}
 			for _, ch := range sym.Children {
@@ -1729,6 +1939,22 @@ func (pa *ProjectAnalysis) resolveQualifiedMember(file, modPath string, fa *Fiel
 					return ch.Type
 				}
 			}
+		}
+	}
+
+	// 3. Offline stdlib & ecosystem fallback registry
+	if std, hasStd := stdlibRegistry[modPath]; hasStd {
+		if fn, ok := std.Functions[fa.Field]; ok {
+			return fn.Type
+		}
+		if tp, ok := std.Types[fa.Field]; ok {
+			return tp.Name
+		}
+		if modPath == "gleam/option" && (fa.Field == "Some" || fa.Field == "None") {
+			return "Option(a)"
+		}
+		if modPath == "gleam/order" && (fa.Field == "Lt" || fa.Field == "Eq" || fa.Field == "Gt") {
+			return "Order"
 		}
 		pa.addDiag(Diagnostic{
 			File:     file,
@@ -1738,6 +1964,16 @@ func (pa *ProjectAnalysis) resolveQualifiedMember(file, modPath string, fa *Fiel
 			Span:     fa.FieldSpan,
 		})
 		return "Unknown"
+	}
+
+	if hasExt {
+		pa.addDiag(Diagnostic{
+			File:     file,
+			Severity: SeverityError,
+			Code:     "E0208",
+			Message:  fmt.Sprintf("Module '%s' has no public member '%s'", modPath, fa.Field),
+			Span:     fa.FieldSpan,
+		})
 	}
 	return "Unknown"
 }
@@ -1859,8 +2095,31 @@ func (pa *ProjectAnalysis) bindPatternVarsWithImports(mod *Module, pat Pattern, 
 			sc.define(pat.Name, expectedType, pat.Span, true)
 		}
 	case "concat":
+		if pat.PrefixModule != "" && imports != nil {
+			if imp, ok := imports[pat.PrefixModule]; ok {
+				imp.Used = true
+			}
+		} else if pat.PrefixVar != "" {
+			if lv := sc.lookup(pat.PrefixVar); lv != nil {
+				lv.used = true
+			}
+		}
+		if pat.PrefixAlias != "" {
+			sc.define(pat.PrefixAlias, "String", pat.Span, strings.HasPrefix(pat.PrefixAlias, "_"))
+			pa.recordLocalType(mod.File, pat.Span.Start.Line, pat.PrefixAlias, "String")
+		}
 		if pat.Tail != nil {
 			pa.bindPatternVarsWithImports(mod, *pat.Tail, "String", sc, imports)
+		}
+	case "bit_array":
+		for _, seg := range pat.BitSegments {
+			for _, opt := range seg.Options {
+				if opt.Arg != nil {
+					markExprVarsUsed(opt.Arg, sc, imports)
+				}
+			}
+			segType := inferBitSegmentPatternType(seg.Options)
+			pa.bindPatternVarsWithImports(mod, seg.Pattern, segType, sc, imports)
 		}
 	case "tuple":
 		var elemTypes []string
@@ -1888,6 +2147,54 @@ func (pa *ProjectAnalysis) bindPatternVarsWithImports(mod *Module, pat Pattern, 
 	case "constructor":
 		for _, f := range pat.Fields {
 			pa.bindPatternVarsWithImports(mod, f.Pattern, "a", sc, imports)
+		}
+	}
+}
+
+func inferBitSegmentPatternType(opts []BitArrayOption) string {
+	for _, opt := range opts {
+		switch opt.Name {
+		case "utf8", "utf16", "utf32":
+			return "String"
+		case "utf8_codepoint", "utf16_codepoint", "utf32_codepoint":
+			return "UtfCodepoint"
+		case "float":
+			return "Float"
+		case "bytes", "binary", "bits", "bit_string":
+			return "BitArray"
+		}
+	}
+	return "Int"
+}
+
+func markExprVarsUsed(e Expr, sc *scope, imports map[string]*Import) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *VarExpr:
+		if !x.IsConstructor && sc != nil {
+			if lv := sc.lookup(x.Name); lv != nil {
+				lv.used = true
+			}
+		}
+	case *UnaryExpr:
+		markExprVarsUsed(x.Expr, sc, imports)
+	case *BinaryExpr:
+		markExprVarsUsed(x.Left, sc, imports)
+		markExprVarsUsed(x.Right, sc, imports)
+	case *FieldAccessExpr:
+		if v, ok := x.Target.(*VarExpr); ok && !v.IsConstructor && imports != nil {
+			if imp, isImp := imports[v.Name]; isImp {
+				imp.Used = true
+				return
+			}
+		}
+		markExprVarsUsed(x.Target, sc, imports)
+	case *CallExpr:
+		markExprVarsUsed(x.Callee, sc, imports)
+		for _, a := range x.Args {
+			markExprVarsUsed(a.Value, sc, imports)
 		}
 	}
 }
@@ -2175,6 +2482,9 @@ func (pa *ProjectAnalysis) Hover(file string, line, col int) *HoverInfo {
 	modName := pa.FileToMod[file]
 	mod := pa.Modules[modName]
 	if mod == nil {
+		mod = pa.ExternalModules[modName]
+	}
+	if mod == nil {
 		return nil
 	}
 
@@ -2183,24 +2493,10 @@ func (pa *ProjectAnalysis) Hover(file string, line, col int) *HoverInfo {
 		return nil
 	}
 
-	// Qualified module access: `io.println` or `process.send`
+	// Qualified module access: `io.println` or `list.map` — External-First Resolution!
 	if qualMod != "" {
 		for _, imp := range mod.Imports {
 			if imp.Alias == qualMod {
-				if std, ok := stdlibRegistry[imp.ModulePath]; ok {
-					if fn, ok := std.Functions[word]; ok {
-						return &HoverInfo{
-							Symbol:        qualMod + "." + word,
-							Kind:          string(fn.Kind),
-							Signature:     fn.Signature,
-							InferredType:  fn.Type,
-							Documentation: fn.Docs,
-							TargetSupport: fn.TargetSupport,
-							DefinedIn:     imp.ModulePath + " (stdlib)",
-							Span:          wordSpan,
-						}
-					}
-				}
 				if targetMod, ok := pa.Modules[imp.ModulePath]; ok {
 					for _, sym := range pa.SymbolsByMod[targetMod.Name] {
 						if sym.Name == word {
@@ -2225,12 +2521,30 @@ func (pa *ProjectAnalysis) Hover(file string, line, col int) *HoverInfo {
 						}
 					}
 				}
+				if std, ok := stdlibRegistry[imp.ModulePath]; ok {
+					if fn, ok := std.Functions[word]; ok {
+						return &HoverInfo{
+							Symbol:        qualMod + "." + word,
+							Kind:          string(fn.Kind),
+							Signature:     fn.Signature,
+							InferredType:  fn.Type,
+							Documentation: fn.Docs,
+							TargetSupport: fn.TargetSupport,
+							DefinedIn:     imp.ModulePath + " (stdlib)",
+							Span:          wordSpan,
+						}
+					}
+				}
 			}
 		}
 	}
 
 	// Current module top-level declarations & constructors
-	for _, sym := range pa.SymbolsByMod[modName] {
+	curSyms := pa.SymbolsByMod[modName]
+	if len(curSyms) == 0 {
+		curSyms = pa.ExternalSymbols[modName]
+	}
+	for _, sym := range curSyms {
 		if sym.Name == word {
 			return symbolToHover(sym, wordSpan)
 		}
@@ -2241,20 +2555,9 @@ func (pa *ProjectAnalysis) Hover(file string, line, col int) *HoverInfo {
 		}
 	}
 
-	// Imported module alias itself
+	// Imported module alias itself (External-First!)
 	for _, imp := range mod.Imports {
 		if imp.Alias == word {
-			if std, ok := stdlibRegistry[imp.ModulePath]; ok {
-				return &HoverInfo{
-					Symbol:        imp.ModulePath,
-					Kind:          "module",
-					Signature:     "import " + imp.ModulePath,
-					Documentation: std.Docs,
-					TargetSupport: std.TargetSupport,
-					DefinedIn:     "Gleam Standard Library",
-					Span:          wordSpan,
-				}
-			}
 			if targetMod, ok := pa.Modules[imp.ModulePath]; ok {
 				return &HoverInfo{
 					Symbol:        imp.ModulePath,
@@ -2264,6 +2567,37 @@ func (pa *ProjectAnalysis) Hover(file string, line, col int) *HoverInfo {
 					TargetSupport: "universal",
 					DefinedIn:     targetMod.File,
 					DefLine:       1,
+					Span:          wordSpan,
+				}
+			}
+			if extMod, ok := pa.ExternalModules[imp.ModulePath]; ok {
+				docs := strings.Join(extMod.ModDocs, "\n")
+				support := "universal"
+				if std, hasStd := stdlibRegistry[imp.ModulePath]; hasStd {
+					support = std.TargetSupport
+					if docs == "" {
+						docs = std.Docs
+					}
+				}
+				return &HoverInfo{
+					Symbol:        imp.ModulePath,
+					Kind:          "module",
+					Signature:     "import " + imp.ModulePath,
+					Documentation: docs,
+					TargetSupport: support,
+					DefinedIn:     extMod.File,
+					DefLine:       1,
+					Span:          wordSpan,
+				}
+			}
+			if std, ok := stdlibRegistry[imp.ModulePath]; ok {
+				return &HoverInfo{
+					Symbol:        imp.ModulePath,
+					Kind:          "module",
+					Signature:     "import " + imp.ModulePath,
+					Documentation: std.Docs,
+					TargetSupport: std.TargetSupport,
+					DefinedIn:     "Gleam Standard Library",
 					Span:          wordSpan,
 				}
 			}
@@ -2350,32 +2684,84 @@ func (pa *ProjectAnalysis) Complete(file string, line, col int) []CompletionItem
 	src := pa.FileSources[file]
 	modName := pa.FileToMod[file]
 	mod := pa.Modules[modName]
+	if mod == nil {
+		mod = pa.ExternalModules[modName]
+	}
+
+	// Module import path completion: `import gleam/...` or `import lustre/...`
+	if isImportPath, impPrefix := extractImportPathPrefix(src, line, col); isImportPath {
+		var modItems []CompletionItem
+		seenMods := map[string]bool{}
+		for mPath, mObj := range pa.Modules {
+			if mPath == modName || seenMods[mPath] {
+				continue
+			}
+			seenMods[mPath] = true
+			modItems = append(modItems, CompletionItem{
+				Label:         mPath,
+				Kind:          SymbolModule,
+				Detail:        "workspace module (" + mObj.File + ")",
+				Documentation: strings.Join(mObj.ModDocs, "\n"),
+				InsertText:    mPath,
+				TargetSupport: "universal",
+				SortPriority:  1,
+			})
+		}
+		for mPath, extMod := range pa.ExternalModules {
+			if seenMods[mPath] {
+				continue
+			}
+			seenMods[mPath] = true
+			docs := strings.Join(extMod.ModDocs, "\n")
+			support := "universal"
+			if std, ok := stdlibRegistry[mPath]; ok {
+				support = std.TargetSupport
+				if docs == "" {
+					docs = std.Docs
+				}
+			}
+			modItems = append(modItems, CompletionItem{
+				Label:         mPath,
+				Kind:          SymbolModule,
+				Detail:        "package module (" + extMod.File + ")",
+				Documentation: docs,
+				InsertText:    mPath,
+				TargetSupport: support,
+				SortPriority:  2,
+			})
+		}
+		for mPath, std := range stdlibRegistry {
+			if seenMods[mPath] {
+				continue
+			}
+			seenMods[mPath] = true
+			modItems = append(modItems, CompletionItem{
+				Label:         mPath,
+				Kind:          SymbolModule,
+				Detail:        "stdlib / core module",
+				Documentation: std.Docs,
+				InsertText:    mPath,
+				TargetSupport: std.TargetSupport,
+				SortPriority:  3,
+			})
+		}
+		return filterAndSortCompletions(modItems, impPrefix)
+	}
 
 	qualMod, prefix := extractCompletionContext(src, line, col)
 	var items []CompletionItem
 
-	// Member access completion: `io.` or `list.` or `platform.`
+	// Member access completion: `io.` or `list.` or `platform.` (External-First!)
 	if qualMod != "" && mod != nil {
 		for _, imp := range mod.Imports {
 			if imp.Alias == qualMod {
-				if std, ok := stdlibRegistry[imp.ModulePath]; ok {
-					for _, fn := range std.Functions {
-						items = append(items, CompletionItem{
-							Label:         fn.Name,
-							Kind:          SymbolFunction,
-							Detail:        fn.Signature,
-							Documentation: fn.Docs,
-							InsertText:    fn.Name,
-							TargetSupport: fn.TargetSupport,
-							SortPriority:  1,
-						})
-					}
-				}
+				seenMember := map[string]bool{}
 				if targetMod, ok := pa.Modules[imp.ModulePath]; ok {
 					for _, sym := range pa.SymbolsByMod[targetMod.Name] {
 						if !sym.Public {
 							continue
 						}
+						seenMember[sym.Name] = true
 						items = append(items, CompletionItem{
 							Label:         sym.Name,
 							Kind:          sym.Kind,
@@ -2386,7 +2772,8 @@ func (pa *ProjectAnalysis) Complete(file string, line, col int) []CompletionItem
 							SortPriority:  1,
 						})
 						for _, ch := range sym.Children {
-							if ch.Public {
+							if ch.Public && !seenMember[ch.Name] {
+								seenMember[ch.Name] = true
 								items = append(items, CompletionItem{
 									Label:         ch.Name,
 									Kind:          ch.Kind,
@@ -2399,13 +2786,11 @@ func (pa *ProjectAnalysis) Complete(file string, line, col int) []CompletionItem
 							}
 						}
 					}
-				} else if extSyms, hasExt := pa.ExternalSymbols[imp.ModulePath]; hasExt {
-					seenStd := map[string]bool{}
-					for _, it := range items {
-						seenStd[it.Label] = true
-					}
+				}
+				if extSyms, hasExt := pa.ExternalSymbols[imp.ModulePath]; hasExt {
 					for _, sym := range extSyms {
-						if !seenStd[sym.Name] {
+						if !seenMember[sym.Name] {
+							seenMember[sym.Name] = true
 							items = append(items, CompletionItem{
 								Label:         sym.Name,
 								Kind:          sym.Kind,
@@ -2417,7 +2802,8 @@ func (pa *ProjectAnalysis) Complete(file string, line, col int) []CompletionItem
 							})
 						}
 						for _, ch := range sym.Children {
-							if !seenStd[ch.Name] {
+							if !seenMember[ch.Name] {
+								seenMember[ch.Name] = true
 								items = append(items, CompletionItem{
 									Label:         ch.Name,
 									Kind:          ch.Kind,
@@ -2428,6 +2814,22 @@ func (pa *ProjectAnalysis) Complete(file string, line, col int) []CompletionItem
 									SortPriority:  2,
 								})
 							}
+						}
+					}
+				}
+				if std, ok := stdlibRegistry[imp.ModulePath]; ok {
+					for _, fn := range std.Functions {
+						if !seenMember[fn.Name] {
+							seenMember[fn.Name] = true
+							items = append(items, CompletionItem{
+								Label:         fn.Name,
+								Kind:          SymbolFunction,
+								Detail:        fn.Signature,
+								Documentation: fn.Docs,
+								InsertText:    fn.Name,
+								TargetSupport: fn.TargetSupport,
+								SortPriority:  2,
+							})
 						}
 					}
 				}
@@ -2579,6 +2981,9 @@ func (pa *ProjectAnalysis) Definition(file string, line, col int) *Location {
 	modName := pa.FileToMod[file]
 	mod := pa.Modules[modName]
 	if mod == nil {
+		mod = pa.ExternalModules[modName]
+	}
+	if mod == nil {
 		return nil
 	}
 
@@ -2617,7 +3022,11 @@ func (pa *ProjectAnalysis) Definition(file string, line, col int) *Location {
 		}
 	}
 
-	for _, sym := range pa.SymbolsByMod[modName] {
+	curSyms := pa.SymbolsByMod[modName]
+	if len(curSyms) == 0 {
+		curSyms = pa.ExternalSymbols[modName]
+	}
+	for _, sym := range curSyms {
 		if sym.Name == word {
 			return &Location{File: sym.File, Span: sym.NameSpan}
 		}
@@ -2629,11 +3038,48 @@ func (pa *ProjectAnalysis) Definition(file string, line, col int) *Location {
 	}
 
 	for _, imp := range mod.Imports {
-		if imp.Alias == word {
+		if imp.Alias == word || strings.HasSuffix(imp.ModulePath, "/"+word) || imp.ModulePath == word {
 			if targetMod, ok := pa.Modules[imp.ModulePath]; ok {
 				return &Location{
 					File: targetMod.File,
 					Span: Span{Start: Position{Line: 1, Column: 1}, End: Position{Line: 1, Column: 1}},
+				}
+			}
+			if extMod, ok := pa.ExternalModules[imp.ModulePath]; ok {
+				return &Location{
+					File: extMod.File,
+					Span: Span{Start: Position{Line: 1, Column: 1}, End: Position{Line: 1, Column: 1}},
+				}
+			}
+		}
+		for _, uq := range imp.Unqual {
+			localName := uq.Name
+			if uq.Alias != "" {
+				localName = uq.Alias
+			}
+			if localName == word {
+				if targetMod, ok := pa.Modules[imp.ModulePath]; ok {
+					for _, sym := range pa.SymbolsByMod[targetMod.Name] {
+						if sym.Name == uq.Name {
+							return &Location{File: sym.File, Span: sym.NameSpan}
+						}
+						for _, ch := range sym.Children {
+							if ch.Name == uq.Name {
+								return &Location{File: ch.File, Span: ch.NameSpan}
+							}
+						}
+					}
+				} else if extSyms, hasExt := pa.ExternalSymbols[imp.ModulePath]; hasExt {
+					for _, sym := range extSyms {
+						if sym.Name == uq.Name {
+							return &Location{File: sym.File, Span: sym.NameSpan}
+						}
+						for _, ch := range sym.Children {
+							if ch.Name == uq.Name {
+								return &Location{File: ch.File, Span: ch.NameSpan}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -2842,7 +3288,10 @@ func formatVariantSig(typeName string, v Variant) string {
 }
 
 func quickLiteralType(e Expr) string {
-	switch e.(type) {
+	if e == nil {
+		return "Unknown"
+	}
+	switch x := e.(type) {
 	case *IntLit:
 		return "Int"
 	case *FloatLit:
@@ -2851,9 +3300,90 @@ func quickLiteralType(e Expr) string {
 		return "String"
 	case *BoolLit:
 		return "Bool"
-	default:
-		return "Unknown"
+	case *NilLit:
+		return "Nil"
+	case *BitArrayExpr:
+		return "BitArray"
+	case *UnaryExpr:
+		switch x.Op {
+		case "-":
+			if quickLiteralType(x.Expr) == "Float" {
+				return "Float"
+			}
+			return "Int"
+		case "-.":
+			return "Float"
+		case "!":
+			return "Bool"
+		}
+	case *BinaryExpr:
+		switch x.Op {
+		case "<>":
+			return "String"
+		case "+", "-", "*", "/", "%":
+			return "Int"
+		case "+.", "-.", "*.", "/.", "%.":
+			return "Float"
+		case "&&", "||", "==", "!=", "<", "<=", ">", ">=", "<.", "<=.", ">.", ">=.":
+			return "Bool"
+		}
+	case *ListExpr:
+		if len(x.Elements) > 0 {
+			return "List(" + quickLiteralType(x.Elements[0]) + ")"
+		}
+		return "List(a)"
+	case *TupleExpr:
+		var ts []string
+		for _, el := range x.Elements {
+			ts = append(ts, quickLiteralType(el))
+		}
+		return "#(" + strings.Join(ts, ", ") + ")"
+	case *VarExpr:
+		if x.IsConstructor {
+			if x.Name == "Ok" || x.Name == "Error" {
+				return "Result(a, e)"
+			}
+			if x.Name == "Some" || x.Name == "None" {
+				return "Option(a)"
+			}
+			return x.Name
+		}
+	case *CallExpr:
+		if v, ok := x.Callee.(*VarExpr); ok && v.IsConstructor {
+			if v.Name == "Ok" || v.Name == "Error" {
+				return "Result(a, e)"
+			}
+			if v.Name == "Some" || v.Name == "None" {
+				return "Option(a)"
+			}
+			return v.Name
+		}
 	}
+	return "a"
+}
+
+func extractImportPathPrefix(src string, line, col int) (bool, string) {
+	lines := strings.Split(src, "\n")
+	if line < 1 || line > len(lines) {
+		return false, ""
+	}
+	row := lines[line-1]
+	idx := col - 1
+	if idx > len(row) {
+		idx = len(row)
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	before := strings.TrimLeft(row[:idx], " \t")
+	if !strings.HasPrefix(before, "import ") {
+		return false, ""
+	}
+	rest := strings.TrimPrefix(before, "import ")
+	if strings.ContainsAny(rest, ".{ ") {
+		return false, ""
+	}
+	return true, rest
 }
 
 func extractSymbolAt(src string, line, col int) (qualMod, word string, span Span) {

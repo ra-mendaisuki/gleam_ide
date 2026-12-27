@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,7 @@ type DesktopHooks struct {
 type IDEServer struct {
 	mu            sync.Mutex
 	ws            *workspace.Manager
+	IDEBaseDir    string
 	tc            *toolchain.Manager
 	repl          *gleam.REPLSession
 	settings      IDESettings
@@ -69,6 +71,31 @@ type IDEServer struct {
 	termCwd       string
 	Desktop       DesktopHooks
 	mux           *http.ServeMux
+}
+
+// ResolveIDEBaseDir returns the directory where the Gleam Studio IDE executable is stored.
+// During `go test` or temporary `go run` builds in OS temp folders, it falls back to the current working directory.
+func ResolveIDEBaseDir() string {
+	cwd, _ := os.Getwd()
+	exePath, err := os.Executable()
+	if err == nil && exePath != "" {
+		if realPath, e := filepath.EvalSymlinks(exePath); e == nil && realPath != "" {
+			exePath = realPath
+		}
+		lowerExe := strings.ToLower(exePath)
+		lowerTmp := strings.ToLower(filepath.Clean(os.TempDir()))
+		isTempBuild := strings.HasSuffix(lowerExe, ".test.exe") ||
+			strings.HasSuffix(lowerExe, ".test") ||
+			strings.Contains(lowerExe, string(filepath.Separator)+"go-build") ||
+			(lowerTmp != "" && strings.HasPrefix(lowerExe, lowerTmp))
+		if !isTempBuild {
+			return filepath.Clean(filepath.Dir(exePath))
+		}
+	}
+	if cwd != "" {
+		return filepath.Clean(cwd)
+	}
+	return "."
 }
 
 // NewIDEServer initializes the IDE backend for workspaceDir.
@@ -81,11 +108,13 @@ func NewIDEServer(workspaceDir string) (*IDEServer, error) {
 		return nil, err
 	}
 
+	ideBaseDir := ResolveIDEBaseDir()
 	tc := toolchain.NewManager()
 	tc.WorkspaceDir = ws.RootDir
 	s := &IDEServer{
-		ws:   ws,
-		tc:   tc,
+		ws:         ws,
+		IDEBaseDir: ideBaseDir,
+		tc:         tc,
 		repl: gleam.NewREPLSession(),
 		settings: IDESettings{
 			Theme:        "vscode-dark",
@@ -174,6 +203,7 @@ func (s *IDEServer) registerRoutes() {
 	s.mux.HandleFunc("/api/settings", s.handleSettings)
 	s.mux.HandleFunc("/api/project/new", s.handleNewProject)
 	s.mux.HandleFunc("/api/workspace/open", s.handleOpenWorkspace)
+	s.mux.HandleFunc("/api/workspace/browse", s.handleBrowseDirectories)
 
 	// File Explorer CRUD + Binary / Hex / Raw Stream (PDF & Images)
 	s.mux.HandleFunc("/api/files/tree", s.handleFileTree)
@@ -242,6 +272,7 @@ func (s *IDEServer) registerRoutes() {
 	// Hex Package Manager
 	s.mux.HandleFunc("/api/packages/catalog", s.handlePackageCatalog)
 	s.mux.HandleFunc("/api/packages/update", s.handlePackageUpdate)
+	s.mux.HandleFunc("/api/packages/sync", s.handlePackageSync)
 
 	// Native Desktop Window & OS Shell Integration
 	s.mux.HandleFunc("/api/desktop/pick-folder", s.handleDesktopPickFolder)
@@ -269,24 +300,80 @@ func (s *IDEServer) handleState(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pa, cfg := s.analyzeLocked(nil, "")
-	gitSt := s.ws.GetGitStatus()
+	var (
+		pa    *gleam.ProjectAnalysis
+		cfg   toolchain.GleamConfig
+		gitSt workspace.GitStatus
+		tools toolchain.ToolStatus
+		wg    sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		pa, cfg = s.analyzeLocked(nil, "")
+	}()
+	go func() {
+		defer wg.Done()
+		gitSt = s.ws.GetGitStatus()
+	}()
+	go func() {
+		defer wg.Done()
+		tools = s.tc.Detect()
+	}()
+	wg.Wait()
+
 	tree, _ := s.ws.Tree(s.settings.IncludeBuild, gitSt.FileStatusMap)
-	tools := s.tc.Detect()
 	tests := gleam.DiscoverTests(pa)
 
 	entryFile := "src/" + cfg.Name + ".gleam"
 	if _, ok := pa.FileSources[entryFile]; !ok {
+		entryFile = ""
+		var srcFiles []string
 		for f := range pa.FileSources {
+			srcFiles = append(srcFiles, f)
+		}
+		sort.Strings(srcFiles)
+		for _, f := range srcFiles {
 			if strings.HasPrefix(f, "src/") {
 				entryFile = f
 				break
 			}
 		}
+		if entryFile == "" && len(srcFiles) > 0 {
+			entryFile = srcFiles[0]
+		}
+		if entryFile == "" && tree != nil {
+			for _, preferred := range []string{"gleam.toml", "README.md", "README.txt"} {
+				for _, ch := range tree.Children {
+					if !ch.IsDir && strings.EqualFold(ch.Name, preferred) {
+						entryFile = ch.Path
+						break
+					}
+				}
+				if entryFile != "" {
+					break
+				}
+			}
+			if entryFile == "" {
+				for _, ch := range tree.Children {
+					if !ch.IsDir {
+						entryFile = ch.Path
+						break
+					}
+				}
+			}
+		}
+	}
+
+	ideBase := s.IDEBaseDir
+	if ideBase == "" {
+		ideBase = ResolveIDEBaseDir()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspaceDir":    s.ws.RootDir,
+		"ideBaseDir":      ideBase,
+		"siblingDirs":     listQuickDirectories(ideBase),
 		"isNativeDesktop": s.Desktop.IsNativeDesktop,
 		"config":          cfg,
 		"toolchain":       tools,
@@ -369,6 +456,7 @@ func (s *IDEServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.settings = next
 	s.tc.Custom = next.CustomPaths
+	s.tc.InvalidateCache()
 	tools := s.tc.Detect()
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -393,9 +481,12 @@ func (s *IDEServer) handleNewProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	parentDir := filepath.Dir(s.ws.RootDir)
-	if req.Parent != "" {
-		parentDir = req.Parent
+	parentDir := s.IDEBaseDir
+	if parentDir == "" {
+		parentDir = filepath.Dir(s.ws.RootDir)
+	}
+	if strings.TrimSpace(req.Parent) != "" {
+		parentDir = strings.TrimSpace(req.Parent)
 	}
 	targetDir := filepath.Join(parentDir, name)
 	if err := workspace.ScaffoldProject(targetDir, name, req.Template); err != nil {
@@ -426,21 +517,198 @@ func (s *IDEServer) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	newWS, err := workspace.NewManager(req.Path)
+	targetPath := strings.TrimSpace(req.Path)
+	if targetPath == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("フォルダーパスが指定されていません"))
+		return
+	}
+	absTarget, err := filepath.Abs(targetPath)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	_ = workspace.EnsureDemoProject(newWS.RootDir)
+	info, statErr := os.Stat(absTarget)
+	if statErr != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("指定されたフォルダーが存在しません: %s", absTarget))
+		return
+	}
+	if !info.IsDir() {
+		absTarget = filepath.Dir(absTarget)
+	}
+
+	newWS, err := workspace.NewManager(absTarget)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	// Only seed demo files if explicitly opening the built-in demo_project directory
+	if strings.EqualFold(filepath.Base(newWS.RootDir), "demo_project") {
+		_ = workspace.EnsureDemoProject(newWS.RootDir)
+	}
 
 	s.mu.Lock()
 	s.ws = newWS
 	s.tc.WorkspaceDir = newWS.RootDir
+	s.tc.InvalidateCache()
 	s.termCwd = newWS.RootDir
 	s.repl.Reset()
 	s.mu.Unlock()
 
 	s.handleState(w, r)
+}
+
+type directoryBrowseEntry struct {
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	HasGleamToml bool   `json:"hasGleamToml"`
+	HasGit       bool   `json:"hasGit"`
+}
+
+func listQuickDirectories(baseDir string) []directoryBrowseEntry {
+	out := []directoryBrowseEntry{}
+	if baseDir == "" {
+		return out
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" || name == "build" {
+			continue
+		}
+		full := filepath.Join(baseDir, name)
+		_, errToml := os.Stat(filepath.Join(full, "gleam.toml"))
+		_, errGit := os.Stat(filepath.Join(full, ".git"))
+		out = append(out, directoryBrowseEntry{
+			Name:         name,
+			Path:         full,
+			HasGleamToml: errToml == nil,
+			HasGit:       errGit == nil,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].HasGleamToml != out[j].HasGleamToml {
+			return out[i].HasGleamToml
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+func listAvailableRoots() []string {
+	if runtime.GOOS != "windows" {
+		return []string{"/"}
+	}
+	var drives []string
+	for c := 'A'; c <= 'Z'; c++ {
+		root := fmt.Sprintf("%c:\\", c)
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			drives = append(drives, root)
+		}
+	}
+	return drives
+}
+
+func (s *IDEServer) handleBrowseDirectories(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path  string `json:"path"`
+		Mkdir string `json:"mkdir"`
+	}
+	if r.Method == http.MethodPost {
+		_ = decodeJSON(r, &req)
+	} else {
+		req.Path = r.URL.Query().Get("path")
+	}
+
+	s.mu.Lock()
+	ideBase := s.IDEBaseDir
+	curWS := s.ws.RootDir
+	s.mu.Unlock()
+	if ideBase == "" {
+		ideBase = ResolveIDEBaseDir()
+	}
+
+	target := strings.TrimSpace(req.Path)
+	if target == "" {
+		target = ideBase
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	info, err := os.Stat(absTarget)
+	if err != nil || !info.IsDir() {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("ディレクトリを開けません: %s", absTarget))
+		return
+	}
+
+	if newFolder := strings.TrimSpace(req.Mkdir); newFolder != "" {
+		cleanLeaf := filepath.Base(filepath.Clean(newFolder))
+		if cleanLeaf != "." && cleanLeaf != ".." && cleanLeaf != "" {
+			created := filepath.Join(absTarget, cleanLeaf)
+			if mkErr := os.MkdirAll(created, 0755); mkErr != nil {
+				writeErr(w, http.StatusBadRequest, mkErr)
+				return
+			}
+			absTarget = created
+		}
+	}
+
+	entries, err := os.ReadDir(absTarget)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+
+	dirs := make([]directoryBrowseEntry, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == "$RECYCLE.BIN" || name == "System Volume Information" {
+			continue
+		}
+		full := filepath.Join(absTarget, name)
+		_, errToml := os.Stat(filepath.Join(full, "gleam.toml"))
+		_, errGit := os.Stat(filepath.Join(full, ".git"))
+		dirs = append(dirs, directoryBrowseEntry{
+			Name:         name,
+			Path:         full,
+			HasGleamToml: errToml == nil,
+			HasGit:       errGit == nil,
+		})
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if dirs[i].HasGleamToml != dirs[j].HasGleamToml {
+			return dirs[i].HasGleamToml
+		}
+		return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name)
+	})
+
+	parent := filepath.Dir(absTarget)
+	if parent == absTarget {
+		parent = ""
+	}
+	_, curHasToml := os.Stat(filepath.Join(absTarget, "gleam.toml"))
+	_, curHasGit := os.Stat(filepath.Join(absTarget, ".git"))
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"currentDir":   absTarget,
+		"parentDir":    parent,
+		"ideBaseDir":   ideBase,
+		"workspaceDir": curWS,
+		"hasGleamToml": curHasToml == nil,
+		"hasGit":       curHasGit == nil,
+		"directories":  dirs,
+		"roots":        listAvailableRoots(),
+	})
 }
 
 func (s *IDEServer) handleFileTree(w http.ResponseWriter, r *http.Request) {
@@ -1275,6 +1543,18 @@ func (s *IDEServer) emulateGleamCLICommand(cmdLine string) (string, string, int)
 			code = 1
 		}
 		return sb.String(), "", code
+	case "deps", "update":
+		upgrade := sub == "update" || (len(fields) >= 3 && fields[2] == "update")
+		syncRes, err := s.tc.SyncDependencies(context.Background(), rootDir, toolchain.HexSyncOptions{
+			UpgradeLatest: upgrade,
+		})
+		s.mu.Lock()
+		s.ws.InvalidatePackageCache()
+		s.mu.Unlock()
+		if err != nil {
+			return "", err.Error() + "\n", 1
+		}
+		return syncRes.Logs, "", 0
 	case "format":
 		s.mu.Lock()
 		gleamFiles, _ := s.ws.LoadGleamSources(nil)
@@ -1760,10 +2040,79 @@ func (s *IDEServer) handleGitTag(w http.ResponseWriter, r *http.Request) {
 func (s *IDEServer) handlePackageCatalog(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	cfg := s.loadConfigLocked()
+	wsRoot := s.ws.RootDir
+	cacheDir := s.tc.HexCacheDir
 	s.mu.Unlock()
+	if cacheDir == "" {
+		cacheDir = toolchain.DefaultHexCacheDir()
+	}
+
+	cat := toolchain.BuiltinHexCatalog()
+	for i := range cat {
+		// Overlay real synced version if available in workspace build/packages or global Hex cache
+		wsToml := filepath.Join(wsRoot, "build", "packages", cat[i].Name, "gleam.toml")
+		if raw, err := os.ReadFile(wsToml); err == nil {
+			if pCfg := toolchain.ParseGleamToml(string(raw)); pCfg.Version != "" {
+				cat[i].Version = pCfg.Version
+				continue
+			}
+		}
+		if _, cachedVer := toolchain.FindCachedHexPackageDir(cacheDir, cat[i].Name, ""); cachedVer != "" {
+			if toolchain.CompareSemVer(cachedVer, cat[i].Version) > 0 {
+				cat[i].Version = cachedVer
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"catalog": toolchain.BuiltinHexCatalog(),
+		"catalog": cat,
 		"config":  cfg,
+	})
+}
+
+func (s *IDEServer) handlePackageSync(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		UpgradeLatest bool              `json:"upgradeLatest"`
+		Packages      []string          `json:"packages"`
+		Unsaved       map[string]string `json:"unsaved"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+
+	s.mu.Lock()
+	ws := s.ws
+	wsRoot := ws.RootDir
+	incBuild := s.settings.IncludeBuild
+	s.mu.Unlock()
+
+	syncRes, err := s.tc.SyncDependencies(r.Context(), wsRoot, toolchain.HexSyncOptions{
+		UpgradeLatest: req.UpgradeLatest,
+		OnlyPackages:  req.Packages,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+
+	s.mu.Lock()
+	if s.tc.HexCacheDir != "" {
+		s.ws.ExternalCacheDir = s.tc.HexCacheDir
+	}
+	s.ws.InvalidatePackageCache()
+	pa, cfg := s.analyzeLocked(req.Unsaved, "")
+	gitSt := s.ws.GetGitStatus()
+	tree, _ := s.ws.Tree(incBuild, gitSt.FileStatusMap)
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              syncRes.Success,
+		"sync":            syncRes,
+		"config":          cfg,
+		"tree":            tree,
+		"diagnostics":     pa.AllDiags,
+		"targetSummary":   pa.TargetSummary,
+		"symbolsByModule": pa.SymbolsByMod,
 	})
 }
 
@@ -1799,28 +2148,62 @@ func (s *IDEServer) handlePackageUpdate(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *IDEServer) handleDesktopPickFolder(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		StartDir string `json:"startDir"`
+	}
+	if r.Body != nil {
+		_ = decodeJSON(r, &req)
+	}
+
 	s.mu.Lock()
-	curRoot := s.ws.RootDir
+	ideBase := s.IDEBaseDir
 	picker := s.Desktop.PickFolder
 	s.mu.Unlock()
 
+	if ideBase == "" {
+		ideBase = ResolveIDEBaseDir()
+	}
+	startDir := strings.TrimSpace(req.StartDir)
+	if startDir == "" {
+		// Always start folder selection from the directory where the IDE itself is stored!
+		startDir = ideBase
+	}
+	if abs, err := filepath.Abs(startDir); err == nil {
+		if info, stErr := os.Stat(abs); stErr == nil && info.IsDir() {
+			startDir = abs
+		} else {
+			startDir = ideBase
+		}
+	}
+
 	if picker == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"supported": false})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"supported":  false,
+			"ideBaseDir": ideBase,
+			"startDir":   startDir,
+		})
 		return
 	}
-	chosen, err := picker(curRoot)
+	chosen, err := picker(startDir)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	if strings.TrimSpace(chosen) == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "cancelled": true})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"supported":  true,
+			"cancelled":  true,
+			"ideBaseDir": ideBase,
+			"startDir":   startDir,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"supported": true,
-		"cancelled": false,
-		"path":      chosen,
+		"supported":  true,
+		"cancelled":  false,
+		"path":       chosen,
+		"ideBaseDir": ideBase,
+		"startDir":   startDir,
 	})
 }
 

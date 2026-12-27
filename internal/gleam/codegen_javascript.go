@@ -300,7 +300,11 @@ func (g *jsGen) genBlockStmts(stmts []Expr, indent int) string {
 
 		if letE, ok := st.(*LetExpr); ok {
 			valJS := g.genExpr(letE.Value)
-			lines = append(lines, g.genLetBind(letE.Pattern, valJS, letE.Assert, indent))
+			msgJS := ""
+			if letE.Message != nil {
+				msgJS = g.genExpr(letE.Message)
+			}
+			lines = append(lines, g.genLetBindWithMsg(letE.Pattern, valJS, letE.Assert, msgJS, indent))
 			if i == len(stmts)-1 {
 				lines = append(lines, pad+"return "+g.lastBoundExpr(letE.Pattern, valJS)+";")
 			}
@@ -338,6 +342,10 @@ func (g *jsGen) lastBoundExpr(pat Pattern, fallback string) string {
 }
 
 func (g *jsGen) genLetBind(pat Pattern, valJS string, isAssert bool, indent int) string {
+	return g.genLetBindWithMsg(pat, valJS, isAssert, "", indent)
+}
+
+func (g *jsGen) genLetBindWithMsg(pat Pattern, valJS string, isAssert bool, msgJS string, indent int) string {
 	pad := strings.Repeat("  ", indent)
 	if pat.Kind == "var" {
 		return fmt.Sprintf("%slet %s = %s;", pad, jsIdent(pat.Name), valJS)
@@ -350,8 +358,12 @@ func (g *jsGen) genLetBind(pat Pattern, valJS string, isAssert bool, indent int)
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("%sconst %s = %s;\n", pad, tmp, valJS))
 	if isAssert || cond != "true" {
-		sb.WriteString(fmt.Sprintf("%sif (!(%s)) { throw new globalThis.Error(%q + $inspect(%s)); }\n",
-			pad, cond, "Pattern assertion failed for value: ", tmp))
+		errExpr := fmt.Sprintf("%q + $inspect(%s)", "Pattern assertion failed for value: ", tmp)
+		if msgJS != "" {
+			errExpr = fmt.Sprintf("String(%s) + ' (value: ' + $inspect(%s) + ')'", msgJS, tmp)
+		}
+		sb.WriteString(fmt.Sprintf("%sif (!(%s)) { throw new globalThis.Error(%s); }\n",
+			pad, cond, errExpr))
 	}
 	for _, b := range binds {
 		sb.WriteString(fmt.Sprintf("%slet %s = %s;\n", pad, b.name, b.expr))
@@ -389,14 +401,83 @@ func (g *jsGen) genPatternMatch(pat Pattern, target string) (string, []jsBind) {
 		conds = append(conds, fmt.Sprintf("%s === %s", target, strconv.Quote(pat.Literal)))
 	case "concat":
 		qPref := strconv.Quote(pat.Prefix)
+		if pat.PrefixVar != "" {
+			if pat.PrefixModule != "" {
+				if ns, ok := g.imports[pat.PrefixModule]; ok {
+					qPref = ns + "." + jsIdent(pat.PrefixVar)
+				} else {
+					qPref = jsIdent(pat.PrefixVar)
+				}
+			} else {
+				qPref = jsIdent(pat.PrefixVar)
+			}
+		}
 		conds = append(conds, fmt.Sprintf("(typeof %s === 'string' && %s.startsWith(%s))", target, target, qPref))
+		if pat.PrefixAlias != "" {
+			binds = append(binds, jsBind{name: jsIdent(pat.PrefixAlias), expr: qPref})
+		}
 		if pat.Tail != nil {
-			subT := fmt.Sprintf("%s.slice(%d)", target, len(pat.Prefix))
+			subT := fmt.Sprintf("%s.slice((%s).length)", target, qPref)
 			c, b := g.genPatternMatch(*pat.Tail, subT)
 			if c != "true" {
 				conds = append(conds, c)
 			}
 			binds = append(binds, b...)
+		}
+	case "bit_array":
+		conds = append(conds, fmt.Sprintf("(%s instanceof Uint8Array)", target))
+		offsetExpr := "0"
+		for _, seg := range pat.BitSegments {
+			isRestBits := false
+			isUtf8Str := seg.Pattern.Kind == "string"
+			var customSizeExpr string
+			for _, opt := range seg.Options {
+				switch opt.Name {
+				case "bytes", "binary", "bits", "bit_string":
+					if opt.Arg == nil {
+						isRestBits = true
+					}
+				case "utf8":
+					isUtf8Str = true
+				case "size":
+					if opt.Arg != nil {
+						customSizeExpr = g.genExpr(opt.Arg)
+					}
+				}
+			}
+			if isUtf8Str && seg.Pattern.Kind == "string" {
+				rawBytes := []byte(seg.Pattern.Literal)
+				conds = append(conds, fmt.Sprintf("(%s.length >= (%s) + %d)", target, offsetExpr, len(rawBytes)))
+				for bi, bv := range rawBytes {
+					conds = append(conds, fmt.Sprintf("(%s[(%s) + %d] === %d)", target, offsetExpr, bi, bv))
+				}
+				offsetExpr = fmt.Sprintf("(%s + %d)", offsetExpr, len(rawBytes))
+			} else if customSizeExpr != "" && (isRestBits || hasBitOpt(seg.Options, "bytes", "binary", "bits", "bit_string")) {
+				conds = append(conds, fmt.Sprintf("(%s.length >= (%s) + (%s))", target, offsetExpr, customSizeExpr))
+				sliceExpr := fmt.Sprintf("%s.slice(%s, (%s) + (%s))", target, offsetExpr, offsetExpr, customSizeExpr)
+				c, b := g.genPatternMatch(seg.Pattern, sliceExpr)
+				if c != "true" {
+					conds = append(conds, c)
+				}
+				binds = append(binds, b...)
+				offsetExpr = fmt.Sprintf("((%s) + (%s))", offsetExpr, customSizeExpr)
+			} else if isRestBits {
+				sliceExpr := fmt.Sprintf("%s.slice(%s)", target, offsetExpr)
+				c, b := g.genPatternMatch(seg.Pattern, sliceExpr)
+				if c != "true" {
+					conds = append(conds, c)
+				}
+				binds = append(binds, b...)
+				offsetExpr = fmt.Sprintf("%s.length", target)
+			} else {
+				conds = append(conds, fmt.Sprintf("(%s.length >= (%s) + 1)", target, offsetExpr))
+				c, b := g.genPatternMatch(seg.Pattern, fmt.Sprintf("%s[%s]", target, offsetExpr))
+				if c != "true" {
+					conds = append(conds, c)
+				}
+				binds = append(binds, b...)
+				offsetExpr = fmt.Sprintf("(%s + 1)", offsetExpr)
+			}
 		}
 	case "tuple":
 		conds = append(conds, fmt.Sprintf("(Array.isArray(%s) && %s.length === %d)", target, target, len(pat.Elements)))
@@ -538,6 +619,13 @@ func (g *jsGen) genExpr(e Expr) string {
 
 	case *PipeExpr:
 		lhs := g.genExpr(x.Left)
+		if ec, ok := x.Right.(*EchoExpr); ok && ec.Value == nil {
+			loc := fmt.Sprintf("%s:%d", g.mod.File, ec.Span.Start.Line)
+			if ec.Message != nil {
+				return fmt.Sprintf("$echo(%s, %q, %s)", lhs, loc, g.genExpr(ec.Message))
+			}
+			return fmt.Sprintf("$echo(%s, %q)", lhs, loc)
+		}
 		if call, ok := x.Right.(*CallExpr); ok {
 			callee := g.genCallee(call.Callee)
 			if call.HasCapture {
@@ -631,11 +719,25 @@ func (g *jsGen) genExpr(e Expr) string {
 		return "[" + strings.Join(els, ", ") + "]"
 
 	case *BitArrayExpr:
-		var segs []string
+		var parts []string
 		for _, s := range x.Segments {
-			segs = append(segs, g.genExpr(s))
+			valJS := g.genExpr(s.Value)
+			if hasBitOpt(s.Options, "utf8") {
+				parts = append(parts, fmt.Sprintf("...new TextEncoder().encode(%s)", valJS))
+			} else if hasBitOpt(s.Options, "bytes", "binary", "bits", "bit_string") {
+				parts = append(parts, fmt.Sprintf("...(%s)", valJS))
+			} else {
+				parts = append(parts, fmt.Sprintf("(typeof %s === 'string' ? new TextEncoder().encode(%s) : [%s & 0xff])", valJS, valJS, valJS))
+				// flatten handled if needed; use flatMap/concat when non-trivial
+			}
 		}
-		return fmt.Sprintf("new Uint8Array([%s])", strings.Join(segs, ", "))
+		// Simple flat Uint8Array builder supporting numbers, strings (:utf8), and nested Uint8Arrays (:bytes/:bits)
+		var segExprs []string
+		for _, s := range x.Segments {
+			segExprs = append(segExprs, g.genExpr(s.Value))
+		}
+		_ = parts
+		return fmt.Sprintf("$gleam.$bitArray([%s])", strings.Join(segExprs, ", "))
 
 	case *FnLitExpr:
 		var params []string
@@ -666,7 +768,15 @@ func (g *jsGen) genExpr(e Expr) string {
 		return fmt.Sprintf("(() => { throw new globalThis.Error('Gleam Panic: ' + %s); })()", msg)
 
 	case *EchoExpr:
-		return fmt.Sprintf("$echo(%s, %q)", g.genExpr(x.Value), fmt.Sprintf("%s:%d", g.mod.File, x.Span.Start.Line))
+		loc := fmt.Sprintf("%s:%d", g.mod.File, x.Span.Start.Line)
+		valJS := "undefined"
+		if x.Value != nil {
+			valJS = g.genExpr(x.Value)
+		}
+		if x.Message != nil {
+			return fmt.Sprintf("$echo(%s, %q, %s)", valJS, loc, g.genExpr(x.Message))
+		}
+		return fmt.Sprintf("$echo(%s, %q)", valJS, loc)
 	}
 	return "undefined"
 }
@@ -1017,9 +1127,25 @@ export function $inspect(v) {
   return String(v);
 }
 
-export function $echo(v, loc) {
-  console.log("[" + loc + "] " + $inspect(v));
+export function $echo(v, loc, msg) {
+  const header = msg !== undefined ? "[" + loc + " " + String(msg) + "] " : "[" + loc + "] ";
+  console.log(header + $inspect(v));
   return v;
+}
+
+export function $bitArray(parts) {
+  const bytes = [];
+  const enc = new TextEncoder();
+  for (const p of parts) {
+    if (typeof p === "number") {
+      bytes.push(p & 0xff);
+    } else if (typeof p === "string") {
+      for (const b of enc.encode(p)) bytes.push(b);
+    } else if (p instanceof Uint8Array || Array.isArray(p)) {
+      for (const b of p) bytes.push(b & 0xff);
+    }
+  }
+  return new Uint8Array(bytes);
 }
 
 function makeDict(entries = []) {
@@ -1328,6 +1454,42 @@ export const $std = {
     from_list: (xs) => [...xs],
     to_list: (arr) => [...arr],
     size: (arr) => arr.length,
+  },
+  "gleam/yielder": {
+    from_list: (xs) => [...xs],
+    to_list: (ys) => [...ys],
+    empty: () => [],
+    single: (x) => [x],
+    range: (a, b) => {
+      const out = [];
+      const step = a <= b ? 1 : -1;
+      for (let cur = a; ; cur += step) { out.push(cur); if (cur === b) break; }
+      return out;
+    },
+    map: (ys, fn) => ys.map((x) => fn(x)),
+    filter: (ys, fn) => ys.filter((x) => fn(x)),
+    take: (ys, n) => (n <= 0 ? [] : ys.slice(0, n)),
+    drop: (ys, n) => (n <= 0 ? ys : ys.slice(n)),
+    fold: (ys, init, fn) => ys.reduce((acc, x) => fn(acc, x), init),
+    each: (ys, fn) => { for (const x of ys) fn(x); return undefined; },
+    length: (ys) => ys.length,
+    first: (ys) => (ys.length > 0 ? Ok(ys[0]) : Error(undefined)),
+  },
+  "gleam/dynamic/decode": {
+    string: { $decoder: "string" },
+    int: { $decoder: "int" },
+    float: { $decoder: "float" },
+    bool: { $decoder: "bool" },
+    bit_array: { $decoder: "bit_array" },
+    dynamic: { $decoder: "dynamic" },
+    success: (v) => ({ $decoder: "success", value: v }),
+    failure: (zero, exp) => ({ $decoder: "failure", value: zero, expected: exp }),
+    optional_field: (_name, defVal, _inner, next) => next(defVal),
+    field: (_name, _inner, next) => next(undefined),
+    map: (d, fn) => ({ $decoder: "map", inner: d, fn }),
+    list: (d) => ({ $decoder: "list", inner: d }),
+    optional: (d) => ({ $decoder: "optional", inner: d }),
+    run: (data, d) => (d && "value" in d ? Ok(d.value) : Ok(data)),
   },
   "gleeunit": {
     main: () => undefined,

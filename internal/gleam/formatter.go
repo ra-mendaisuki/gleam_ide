@@ -347,6 +347,13 @@ func formatExpr(e Expr, indent int, cc *commentCursor) string {
 	case *BlockExpr:
 		return formatBlock(x, indent, cc)
 	case *LetExpr:
+		msgStr := ""
+		if x.Message != nil {
+			msgStr = " as " + formatExpr(x.Message, indent, cc)
+		}
+		if x.ShorthandAssert {
+			return fmt.Sprintf("assert %s%s", formatExpr(x.Value, indent, cc), msgStr)
+		}
 		kw := "let "
 		if x.Assert {
 			kw = "let assert "
@@ -359,9 +366,9 @@ func formatExpr(e Expr, indent int, cc *commentCursor) string {
 		if _, isPipe := x.Value.(*PipeExpr); isPipe {
 			pad := strings.Repeat("  ", indent+1)
 			pipeIndented := formatPipeChain(x.Value, indent+1, cc)
-			return fmt.Sprintf("%s%s%s =\n%s%s", kw, formatPattern(x.Pattern), ann, pad, pipeIndented)
+			return fmt.Sprintf("%s%s%s =\n%s%s%s", kw, formatPattern(x.Pattern), ann, pad, pipeIndented, msgStr)
 		}
-		return fmt.Sprintf("%s%s%s = %s", kw, formatPattern(x.Pattern), ann, valStr)
+		return fmt.Sprintf("%s%s%s = %s%s", kw, formatPattern(x.Pattern), ann, valStr, msgStr)
 	case *UseExpr:
 		var ps []string
 		for _, p := range x.Patterns {
@@ -436,7 +443,11 @@ func formatExpr(e Expr, indent int, cc *commentCursor) string {
 	case *BitArrayExpr:
 		var segs []string
 		for _, s := range x.Segments {
-			segs = append(segs, formatExpr(s, indent, cc))
+			segStr := formatExpr(s.Value, indent, cc)
+			if optStr := formatBitArrayOptions(s.Options, indent, cc); optStr != "" {
+				segStr += ":" + optStr
+			}
+			segs = append(segs, segStr)
 		}
 		return "<<" + strings.Join(segs, ", ") + ">>"
 	case *FnLitExpr:
@@ -502,7 +513,14 @@ func formatExpr(e Expr, indent int, cc *commentCursor) string {
 		}
 		return "panic"
 	case *EchoExpr:
-		return "echo " + formatExpr(x.Value, indent, cc)
+		msgStr := ""
+		if x.Message != nil {
+			msgStr = " as " + formatExpr(x.Message, indent, cc)
+		}
+		if x.Value == nil {
+			return "echo" + msgStr
+		}
+		return "echo " + formatExpr(x.Value, indent, cc) + msgStr
 	}
 	return ""
 }
@@ -545,7 +563,36 @@ func formatPattern(p Pattern) string {
 		if p.Tail != nil {
 			tailStr = formatPattern(*p.Tail)
 		}
-		base = quoteGleamString(p.Prefix) + " <> " + tailStr
+		prefStr := ""
+		if p.PrefixVar != "" {
+			if p.PrefixModule != "" {
+				prefStr = p.PrefixModule + "." + p.PrefixVar
+			} else {
+				prefStr = p.PrefixVar
+			}
+		} else {
+			prefStr = quoteGleamString(p.Prefix)
+		}
+		if p.PrefixAlias != "" {
+			prefStr += " as " + p.PrefixAlias
+		}
+		base = prefStr + " <> " + tailStr
+	case "const_ref":
+		if p.Module != "" {
+			base = p.Module + "." + p.Name
+		} else {
+			base = p.Name
+		}
+	case "bit_array":
+		var segs []string
+		for _, s := range p.BitSegments {
+			segStr := formatPattern(s.Pattern)
+			if optStr := formatBitArrayOptions(s.Options, 0, nil); optStr != "" {
+				segStr += ":" + optStr
+			}
+			segs = append(segs, segStr)
+		}
+		base = "<<" + strings.Join(segs, ", ") + ">>"
 	case "tuple":
 		var els []string
 		for _, el := range p.Elements {
@@ -587,6 +634,21 @@ func formatPattern(p Pattern) string {
 		return base + " as " + p.Alias
 	}
 	return base
+}
+
+func formatBitArrayOptions(opts []BitArrayOption, indent int, cc *commentCursor) string {
+	if len(opts) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, opt := range opts {
+		if opt.Arg != nil {
+			parts = append(parts, fmt.Sprintf("%s(%s)", opt.Name, formatExpr(opt.Arg, indent, cc)))
+		} else {
+			parts = append(parts, opt.Name)
+		}
+	}
+	return strings.Join(parts, "-")
 }
 
 func quoteGleamString(s string) string {

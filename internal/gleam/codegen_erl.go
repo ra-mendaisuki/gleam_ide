@@ -356,6 +356,9 @@ func (g *erlGen) genExpr(e Expr, indent int) string {
 
 	case *PipeExpr:
 		lhs := g.genExpr(x.Left, indent)
+		if ec, ok := x.Right.(*EchoExpr); ok && ec.Value == nil {
+			return fmt.Sprintf("begin io:format(\"~p~n\", [%s]), %s end", lhs, lhs)
+		}
 		if call, ok := x.Right.(*CallExpr); ok {
 			var args []string
 			if call.HasCapture {
@@ -470,7 +473,11 @@ func (g *erlGen) genExpr(e Expr, indent int) string {
 	case *BitArrayExpr:
 		var segs []string
 		for _, s := range x.Segments {
-			segs = append(segs, g.genExpr(s, indent))
+			segErl := g.genExpr(s.Value, indent)
+			if optErl := genErlBitOptions(s.Options, g, indent); optErl != "" {
+				segErl += "/" + optErl
+			}
+			segs = append(segs, segErl)
 		}
 		return "<<" + strings.Join(segs, ", ") + ">>"
 
@@ -530,7 +537,10 @@ func (g *erlGen) genExpr(e Expr, indent int) string {
 		return fmt.Sprintf("erlang:error(#{gleam_error => panic, message => %s})", msg)
 
 	case *EchoExpr:
-		vErl := g.genExpr(x.Value, indent)
+		vErl := "nil"
+		if x.Value != nil {
+			vErl = g.genExpr(x.Value, indent)
+		}
 		return fmt.Sprintf("begin io:format(\"~p~n\", [%s]), %s end", vErl, vErl)
 	}
 	return "nil"
@@ -560,7 +570,21 @@ func (g *erlGen) genPattern(p Pattern) string {
 		if p.Tail != nil {
 			tailErl = g.genPattern(*p.Tail)
 		}
-		base = fmt.Sprintf("<<%s/utf8, %s/binary>>", strconv.Quote(p.Prefix), tailErl)
+		prefErl := fmt.Sprintf("%s/utf8", strconv.Quote(p.Prefix))
+		if p.PrefixVar != "" {
+			prefErl = fmt.Sprintf("%s/binary", erlVar(p.PrefixVar))
+		}
+		base = fmt.Sprintf("<<%s, %s/binary>>", prefErl, tailErl)
+	case "bit_array":
+		var segs []string
+		for _, s := range p.BitSegments {
+			segErl := g.genPattern(s.Pattern)
+			if optErl := genErlBitOptions(s.Options, g, 0); optErl != "" {
+				segErl += "/" + optErl
+			}
+			segs = append(segs, segErl)
+		}
+		base = "<<" + strings.Join(segs, ", ") + ">>"
 	case "tuple":
 		var els []string
 		for _, el := range p.Elements {
@@ -697,4 +721,32 @@ func toSnakeCase(s string) string {
 		}
 	}
 	return sb.String()
+}
+
+func genErlBitOptions(opts []BitArrayOption, g *erlGen, indent int) string {
+	if len(opts) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, opt := range opts {
+		switch opt.Name {
+		case "bytes":
+			parts = append(parts, "binary")
+		case "bits", "bit_string":
+			parts = append(parts, "bitstring")
+		case "int":
+			parts = append(parts, "integer")
+		case "size", "unit":
+			if opt.Arg != nil && g != nil {
+				parts = append(parts, fmt.Sprintf("%s:(%s)", opt.Name, g.genExpr(opt.Arg, indent)))
+			}
+		default:
+			if _, err := strconv.Atoi(opt.Name); err == nil {
+				parts = append(parts, opt.Name)
+			} else {
+				parts = append(parts, opt.Name)
+			}
+		}
+	}
+	return strings.Join(parts, "-")
 }

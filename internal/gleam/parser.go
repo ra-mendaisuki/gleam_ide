@@ -200,11 +200,54 @@ func (p *Parser) parseModule() *Module {
 		default:
 			p.addError("E0102", fmt.Sprintf("Unexpected top-level token '%s'", tok.Literal), tok.Span)
 			p.pos++
+			p.synchronizeTopLevel()
 			attrs = pendingAttrs{}
 		}
 	}
 
 	return mod
+}
+
+func (p *Parser) synchronizeTopLevel() {
+	braceDepth := 0
+	for p.pos < len(p.tokens) {
+		k := p.tokens[p.pos].Kind
+		if k == TokenEOF {
+			return
+		}
+		if k == TokenLBrace {
+			braceDepth++
+			p.pos++
+			continue
+		}
+		if k == TokenRBrace {
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			p.pos++
+			if braceDepth == 0 {
+				return
+			}
+			continue
+		}
+		if braceDepth == 0 {
+			switch k {
+			case TokenModComment, TokenDocComment, TokenAt, TokenPub, TokenImport, TokenOpaque, TokenType, TokenConst, TokenFn:
+				return
+			}
+		}
+		p.pos++
+	}
+}
+
+func (p *Parser) prevNonCommentKind(beforeIdx int) TokenKind {
+	for i := beforeIdx - 1; i >= 0; i-- {
+		k := p.tokens[i].Kind
+		if k != TokenComment && k != TokenDocComment && k != TokenModComment {
+			return k
+		}
+	}
+	return TokenIllegal
 }
 
 func (p *Parser) parseAttribute(attrs *pendingAttrs) {
@@ -229,6 +272,7 @@ func (p *Parser) parseAttribute(attrs *pendingAttrs) {
 		modTok, _ := p.expect(TokenString, "for @external module")
 		p.match(TokenComma)
 		fnTok, _ := p.expect(TokenString, "for @external function")
+		p.match(TokenComma) // allow trailing comma in multiline @external(...)
 		endTok, _ := p.expect(TokenRParen, "closing @external")
 		attrs.externals = append(attrs.externals, ExternalAttr{
 			Target:   target,
@@ -243,6 +287,7 @@ func (p *Parser) parseAttribute(attrs *pendingAttrs) {
 				attrs.deprecated = msgTok.Literal
 				p.pos++
 			}
+			p.match(TokenComma)
 			p.match(TokenRParen)
 		} else {
 			attrs.deprecated = "Deprecated"
@@ -254,10 +299,11 @@ func (p *Parser) parseAttribute(attrs *pendingAttrs) {
 				attrs.targetGate = string(NormalizeTarget(tTok.Literal))
 				p.pos++
 			}
+			p.match(TokenComma)
 			p.match(TokenRParen)
 		}
 	default:
-		// Skip optional attribute arguments (...)
+		// Skip optional attribute arguments (...) (e.g. @internal, future Gleam attributes)
 		if p.match(TokenLParen) {
 			depth := 1
 			for depth > 0 && p.curClean().Kind != TokenEOF {
@@ -401,10 +447,20 @@ func (p *Parser) parseTypeDecl(isPub, isOpaque bool, startSpan Span, attrs pendi
 		for {
 			p.skipRegularComments()
 			var vDocs []string
-			for p.cur().Kind == TokenDocComment {
-				vDocs = append(vDocs, strings.TrimSpace(strings.TrimPrefix(p.cur().Literal, "///")))
-				p.pos++
-				p.skipRegularComments()
+			for {
+				if p.cur().Kind == TokenDocComment {
+					vDocs = append(vDocs, strings.TrimSpace(strings.TrimPrefix(p.cur().Literal, "///")))
+					p.pos++
+					p.skipRegularComments()
+					continue
+				}
+				if p.curClean().Kind == TokenAt {
+					var vAttrs pendingAttrs
+					p.parseAttribute(&vAttrs)
+					p.skipRegularComments()
+					continue
+				}
+				break
 			}
 			tok := p.curClean()
 			if tok.Kind == TokenRBrace || tok.Kind == TokenEOF {
@@ -697,11 +753,19 @@ func (p *Parser) parseStmt() Expr {
 		if val != nil {
 			endPos = val.GetSpan().End
 		}
+		var msg Expr
+		if isAssert && p.match(TokenAs) {
+			msg = p.parseExpr(0)
+			if msg != nil {
+				endPos = msg.GetSpan().End
+			}
+		}
 		return &LetExpr{
 			Assert:  isAssert,
 			Pattern: pat,
 			Type:    typ,
 			Value:   val,
+			Message: msg,
 			Span:    Span{Start: tok.Span.Start, End: endPos},
 		}
 
@@ -709,7 +773,7 @@ func (p *Parser) parseStmt() Expr {
 		p.pos++
 		var pats []Pattern
 		if p.curClean().Kind != TokenLArrow {
-			for {
+			for p.curClean().Kind != TokenLArrow && p.curClean().Kind != TokenEOF {
 				pats = append(pats, p.parsePattern())
 				if !p.match(TokenComma) {
 					break
@@ -729,18 +793,27 @@ func (p *Parser) parseStmt() Expr {
 		}
 
 	case TokenAssert:
-		// Gleam 1.11+ `assert expr` shorthand
+		// Gleam 1.11+ `assert expr` and `assert expr as "message"`
 		p.pos++
 		val := p.parseExpr(0)
 		endPos := tok.Span.End
 		if val != nil {
 			endPos = val.GetSpan().End
 		}
+		var msg Expr
+		if p.match(TokenAs) {
+			msg = p.parseExpr(0)
+			if msg != nil {
+				endPos = msg.GetSpan().End
+			}
+		}
 		return &LetExpr{
-			Assert:  true,
-			Pattern: Pattern{Kind: "bool", BoolVal: true, Literal: "True", Span: tok.Span},
-			Value:   val,
-			Span:    Span{Start: tok.Span.Start, End: endPos},
+			Assert:          true,
+			ShorthandAssert: true,
+			Pattern:         Pattern{Kind: "bool", BoolVal: true, Literal: "True", Span: tok.Span},
+			Value:           val,
+			Message:         msg,
+			Span:            Span{Start: tok.Span.Start, End: endPos},
 		}
 	}
 
@@ -813,15 +886,46 @@ func (p *Parser) parseUnary() Expr {
 			Span: Span{Start: tok.Span.Start, End: operand.GetSpan().End},
 		}
 	case TokenEcho:
+		prevKind := p.prevNonCommentKind(p.pos)
 		p.pos++
-		operand := p.parseExpr(1) // binds tighter than |> so `x |> echo` or `echo x` both work!
-		if operand == nil {
-			// `x |> echo` where echo has no explicit operand!
-			return &VarExpr{Name: "echo", Span: tok.Span}
+		endPos := tok.Span.End
+		// Pipeline target: `x |> echo` or `x |> echo as "tag"`
+		if prevKind == TokenPipe {
+			var msg Expr
+			if p.match(TokenAs) {
+				msg = p.parseExpr(1)
+				if msg != nil {
+					endPos = msg.GetSpan().End
+				}
+			}
+			return &EchoExpr{
+				Value:   nil,
+				Message: msg,
+				Span:    Span{Start: tok.Span.Start, End: endPos},
+			}
+		}
+		// Prefix expression: `echo expr` or `echo expr as "tag"`
+		var operand Expr
+		switch p.curClean().Kind {
+		case TokenEOF, TokenRBrace, TokenRParen, TokenRBracket, TokenComma, TokenPipe, TokenAs:
+			// No explicit operand (incomplete or standalone)
+		default:
+			operand = p.parseExpr(1)
+			if operand != nil {
+				endPos = operand.GetSpan().End
+			}
+		}
+		var msg Expr
+		if p.match(TokenAs) {
+			msg = p.parseExpr(1)
+			if msg != nil {
+				endPos = msg.GetSpan().End
+			}
 		}
 		return &EchoExpr{
-			Value: operand,
-			Span:  Span{Start: tok.Span.Start, End: operand.GetSpan().End},
+			Value:   operand,
+			Message: msg,
+			Span:    Span{Start: tok.Span.Start, End: endPos},
 		}
 	}
 	return p.parsePostfix()
@@ -880,8 +984,8 @@ func (p *Parser) parsePostfix() Expr {
 			continue
 		}
 
-		// Function or constructor call (only if '(' is on same line OR expression is callable)
-		if tok.Kind == TokenLParen {
+		// Function or constructor call (only if '(' is on same line as callee end)
+		if tok.Kind == TokenLParen && tok.Span.Start.Line == expr.GetSpan().End.Line {
 			p.pos++
 			var args []CallArg
 			hasCapture := false
@@ -1069,26 +1173,21 @@ func (p *Parser) parsePrimary() Expr {
 
 	case TokenLtLt:
 		p.pos++
-		var segs []Expr
+		var segs []BitArraySegment
 		for p.curClean().Kind != TokenGtGt && p.curClean().Kind != TokenEOF {
+			segStart := p.curClean().Span.Start
 			e := p.parseExpr(0)
+			opts := p.parseBitArrayOptions()
 			if e != nil {
-				segs = append(segs, e)
-			}
-			// Optional bit array segment options `:utf8`, `:size(8)`
-			for p.match(TokenColon) {
-				if p.curClean().Kind == TokenIdent || p.curClean().Kind == TokenInt {
-					p.pos++
+				segEnd := e.GetSpan().End
+				if len(opts) > 0 {
+					segEnd = opts[len(opts)-1].Span.End
 				}
-				if p.match(TokenLParen) {
-					p.parseExpr(0)
-					p.match(TokenRParen)
-				}
-				for p.match(TokenMinus) {
-					if p.curClean().Kind == TokenIdent {
-						p.pos++
-					}
-				}
+				segs = append(segs, BitArraySegment{
+					Value:   e,
+					Options: opts,
+					Span:    Span{Start: segStart, End: segEnd},
+				})
 			}
 			if !p.match(TokenComma) {
 				break
@@ -1147,7 +1246,7 @@ func (p *Parser) parsePrimary() Expr {
 func (p *Parser) parseCase() Expr {
 	start := p.next().Span.Start // 'case'
 	var subjects []Expr
-	for {
+	for p.curClean().Kind != TokenLBrace && p.curClean().Kind != TokenEOF {
 		s := p.parseExpr(0)
 		if s != nil {
 			subjects = append(subjects, s)
@@ -1199,17 +1298,62 @@ func (p *Parser) parseCase() Expr {
 	}
 }
 
+func (p *Parser) parseBitArrayOptions() []BitArrayOption {
+	if !p.match(TokenColon) {
+		return nil
+	}
+	var opts []BitArrayOption
+	for {
+		tok := p.curClean()
+		if tok.Kind == TokenInt {
+			p.pos++
+			opts = append(opts, BitArrayOption{Name: tok.Literal, Span: tok.Span})
+		} else if tok.Kind == TokenIdent {
+			p.pos++
+			opt := BitArrayOption{Name: tok.Literal, Span: tok.Span}
+			if p.match(TokenLParen) {
+				arg := p.parseExpr(0)
+				rp, _ := p.expect(TokenRParen, "closing bit array option argument")
+				opt.Arg = arg
+				opt.Span.End = rp.Span.End
+			}
+			opts = append(opts, opt)
+		} else {
+			break
+		}
+		if !p.match(TokenMinus) {
+			break
+		}
+	}
+	return opts
+}
+
 func (p *Parser) parsePattern() Pattern {
 	pat := p.parsePatternAtom()
-	// String prefix concatenation pattern: `"prefix:" <> rest`
-	if pat.Kind == "string" && p.match(TokenLtGt) {
-		rest := p.parsePatternAtom()
-		pat = Pattern{
-			Kind:   "concat",
-			Prefix: pat.Literal,
-			Tail:   &rest,
-			Span:   Span{Start: pat.Span.Start, End: rest.Span.End},
+	// Optional alias before `<>` (e.g. `"prefix" as p <> rest`)
+	if p.match(TokenAs) {
+		al, ok := p.expect(TokenIdent, "after 'as' in pattern")
+		if ok {
+			pat.Alias = al.Literal
+			pat.Span.End = al.Span.End
 		}
+	}
+	// String prefix concatenation pattern: `"prefix:" <> rest`, `"p" as a <> rest`, `const_p <> rest`, `mod.const_p <> rest`
+	if (pat.Kind == "string" || pat.Kind == "var" || pat.Kind == "const_ref") && p.match(TokenLtGt) {
+		rest := p.parsePattern()
+		concatPat := Pattern{
+			Kind:        "concat",
+			PrefixAlias: pat.Alias,
+			Tail:        &rest,
+			Span:        Span{Start: pat.Span.Start, End: rest.Span.End},
+		}
+		if pat.Kind == "string" {
+			concatPat.Prefix = pat.Literal
+		} else {
+			concatPat.PrefixModule = pat.Module
+			concatPat.PrefixVar = pat.Name
+		}
+		pat = concatPat
 	}
 	// Pattern alias: `pat as alias`
 	if p.match(TokenAs) {
@@ -1231,8 +1375,18 @@ func (p *Parser) parsePatternAtom() Pattern {
 
 	case TokenIdent:
 		p.pos++
-		// Qualified constructor pattern: `option.Some(x)` or `option.None`
+		// Qualified constructor pattern `option.Some(x)` or qualified constant prefix `mod.prefix <> rest`
 		if p.match(TokenDot) {
+			nextTok := p.curClean()
+			if nextTok.Kind == TokenIdent {
+				p.pos++
+				return Pattern{
+					Kind:   "const_ref",
+					Module: tok.Literal,
+					Name:   nextTok.Literal,
+					Span:   Span{Start: tok.Span.Start, End: nextTok.Span.End},
+				}
+			}
 			ctor, ok := p.expect(TokenTypeIdent, "after module in constructor pattern")
 			if !ok {
 				return Pattern{Kind: "var", Name: tok.Literal, Span: tok.Span}
@@ -1259,7 +1413,7 @@ func (p *Parser) parsePatternAtom() Pattern {
 		val, _ := parseGleamInt(tok.Literal)
 		return Pattern{Kind: "int", Literal: tok.Literal, IntVal: val, Span: tok.Span}
 
-	case TokenMinus:
+	case TokenMinus, TokenMinusDot:
 		p.pos++
 		numTok := p.curClean()
 		if numTok.Kind == TokenInt {
@@ -1281,6 +1435,33 @@ func (p *Parser) parsePatternAtom() Pattern {
 	case TokenString:
 		p.pos++
 		return Pattern{Kind: "string", Literal: tok.Literal, Span: tok.Span}
+
+	case TokenLtLt:
+		p.pos++
+		var segs []BitArrayPatternSegment
+		for p.curClean().Kind != TokenGtGt && p.curClean().Kind != TokenEOF {
+			segStart := p.curClean().Span.Start
+			sp := p.parsePattern()
+			opts := p.parseBitArrayOptions()
+			segEnd := sp.Span.End
+			if len(opts) > 0 {
+				segEnd = opts[len(opts)-1].Span.End
+			}
+			segs = append(segs, BitArrayPatternSegment{
+				Pattern: sp,
+				Options: opts,
+				Span:    Span{Start: segStart, End: segEnd},
+			})
+			if !p.match(TokenComma) {
+				break
+			}
+		}
+		gg, _ := p.expect(TokenGtGt, "closing bit array pattern")
+		return Pattern{
+			Kind:        "bit_array",
+			BitSegments: segs,
+			Span:        Span{Start: tok.Span.Start, End: gg.Span.End},
+		}
 
 	case TokenHash:
 		p.pos++

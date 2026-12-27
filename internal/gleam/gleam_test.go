@@ -319,3 +319,185 @@ pub fn imported_adt_and_stdlib_test() {
 	}
 }
 
+func TestModernGleamSyntaxV1_17AndExternalFirstStdlib(t *testing.T) {
+	// Simulate an updated gleam_stdlib module containing modern Gleam v1.17+ attributes, trailing commas,
+	// bit array patterns, and a brand-new function not present in static stdlibRegistry!
+	updatedStdlibList := `//// Modern gleam/list from gleam_stdlib
+@internal
+pub type InternalMarker {
+  @deprecated("Legacy marker")
+  LegacyMarker
+  ActiveMarker
+}
+
+@external(
+  erlang,
+  "lists",
+  "reverse",
+)
+@external(
+  javascript,
+  "./gleam_stdlib.mjs",
+  "reverse_list",
+)
+pub fn ultra_chunk_2026(items: List(a), size: Int) -> List(List(a)) {
+  let _ = size
+  [items]
+}
+`
+
+	modernApp := `import gleam/dynamic/decode
+import gleam/int
+import gleam/list
+import gleam/result
+import gleam/yielder
+
+pub const api_prefix = "api/"
+
+pub type Profile {
+  Profile(name: String, score: Int)
+}
+
+pub fn parse_packet(packet: BitArray) -> String {
+  case packet {
+    <<"GET ":utf8, ver:8, len:8, payload:bytes-size(len), _rest:bits>> ->
+      "v" <> int.to_string(ver) <> ":" <> int.to_string(len) <> ":" <> case payload {
+        <<"OK":utf8>> -> "OK"
+        _ -> "OTHER"
+      }
+    <<>> -> "EMPTY"
+    _ -> "UNKNOWN"
+  }
+}
+
+pub fn match_routes(path: String, delta: Float) -> String {
+  case
+    path,
+    delta,
+  {
+    "v1/" as ver <> rest, -.1.5 -> ver <> rest
+    api_prefix <> tail, _ -> "api:" <> tail
+    _, _ -> "fallback"
+  }
+}
+
+pub fn modern_workflow(name: String, score: Int) -> Result(Int, Nil) {
+  let prof = Profile(name:, score:)
+  let score = score + 10
+  let updated = Profile(..prof, score:)
+  let Profile(name: extracted_name, ..) = updated
+  let _unicode = "\u{2728}\e[0m" <> extracted_name
+
+  // Pipeline echo & echo ... as "tag"
+  let piped =
+    [1, 2, 3]
+    |> echo
+    |> echo as "after-first-echo"
+    |> list.map(fn(n) { n * 2 })
+
+  let echoed_sum = echo int.sum(piped) as "sum-tag"
+
+  // Gleam 1.11+ assert ... as & let assert ... as
+  assert echoed_sum == 12 as "doubled sum must equal 12"
+  let assert Ok(parsed) = int.parse("30") as "must parse 30"
+
+  // Modern gleam/yielder & decode APIs + External-First brand-new stdlib function
+  let _seq = yielder.from_list([1, 2]) |> yielder.to_list
+  let _dec = decode.optional_field("count", 0, decode.int, fn(v) { decode.success(v) })
+  let chunks = list.ultra_chunk_2026(piped, 2)
+  assert list.length(chunks) == 1
+
+  // Multiline use with trailing comma before <-
+  use bonus, <- result.try(Ok(parsed))
+
+  // Newline parenthesized expression after a statement must NOT be parsed as calling previous value
+  let _ = int.to_string(bonus)
+  (echoed_sum + bonus)
+  |> Ok
+}
+`
+
+	files := map[string]string{
+		"build/packages/gleam_stdlib/src/gleam/list.gleam": updatedStdlibList,
+		"src/modern_app.gleam":                             modernApp,
+	}
+
+	pa := AnalyzeWorkspace(files, nil, TargetBeam)
+	for _, d := range pa.AllDiags {
+		if d.Severity == SeverityError {
+			t.Fatalf("unexpected error diagnostic on modern Gleam v1.17+ syntax: %+v", d)
+		}
+	}
+	if len(pa.AllDiags) != 0 {
+		t.Fatalf("expected 0 warnings/errors on modern_app.gleam, got: %+v", pa.AllDiags)
+	}
+
+	// Verify Formatter round-trip preserves bit array options (:utf8, :bytes-size(len), :bits), echo as, and assert as!
+	formatted, err := FormatSource(modernApp)
+	if err != nil {
+		t.Fatalf("FormatSource failed on modern Gleam v1.17+ code: %v", err)
+	}
+	for _, mustKeep := range []string{
+		`<<"GET ":utf8, ver:8, len:8, payload:bytes-size(len), _rest:bits>>`,
+		`|> echo`,
+		`|> echo as "after-first-echo"`,
+		`assert echoed_sum == 12 as "doubled sum must equal 12"`,
+		`let assert Ok(parsed) = int.parse("30") as "must parse 30"`,
+	} {
+		if !strings.Contains(formatted, mustKeep) {
+			t.Fatalf("formatted code lost construct %q:\n%s", mustKeep, formatted)
+		}
+	}
+
+	// Verify External-First Hover, Completion, and Go-To-Definition on list.ultra_chunk_2026
+	lines := strings.Split(modernApp, "\n")
+	callLine := 0
+	callCol := 0
+	for idx, ln := range lines {
+		if c := strings.Index(ln, "ultra_chunk_2026"); c >= 0 {
+			callLine = idx + 1
+			callCol = c + 3
+			break
+		}
+	}
+	if callLine == 0 {
+		t.Fatalf("failed to locate ultra_chunk_2026 line")
+	}
+	hov := pa.Hover("src/modern_app.gleam", callLine, callCol)
+	if hov == nil || !strings.Contains(hov.Signature, "ultra_chunk_2026") || hov.DefinedIn != "build/packages/gleam_stdlib/src/gleam/list.gleam" {
+		t.Fatalf("expected External-First hover from gleam_stdlib source, got: %+v", hov)
+	}
+	defLoc := pa.Definition("src/modern_app.gleam", callLine, callCol)
+	if defLoc == nil || defLoc.File != "build/packages/gleam_stdlib/src/gleam/list.gleam" {
+		t.Fatalf("expected External-First definition in build/packages/gleam_stdlib/src/gleam/list.gleam, got: %+v", defLoc)
+	}
+
+	// Verify runtime execution of bit array construction/matching, echo, assert as, and constant prefix patterns!
+	files["src/runner.gleam"] = `import modern_app
+pub fn run_all() -> String {
+  let pkt = <<"GET ":utf8, 1:8, 2:8, "OK":utf8, 255:8>>
+  let p1 = modern_app.parse_packet(pkt)
+  let r1 = modern_app.match_routes("v1/users", -1.5)
+  let r2 = modern_app.match_routes("api/items", 0.0)
+  let assert Ok(total) = modern_app.modern_workflow("Lucy", 90)
+  case total == 42 {
+    True -> p1 <> "|" <> r1 <> "|" <> r2
+    False -> "bad"
+  }
+}
+`
+	paRun := AnalyzeWorkspace(files, nil, TargetBeam)
+	vm := NewBeamVM(paRun, TargetBeam)
+	execRes := vm.RunFunction("runner", "run_all")
+	if !execRes.Success {
+		t.Fatalf("BEAM VM execution of modern syntax failed: %s", execRes.Stderr)
+	}
+	if execRes.ReturnValue != `"v1:2:OK|v1/users|api:items"` {
+		t.Fatalf("unexpected execution result: %s (stdout=%s)", execRes.ReturnValue, execRes.Stdout)
+	}
+	if !strings.Contains(execRes.Stdout, "after-first-echo") || !strings.Contains(execRes.Stdout, "sum-tag") {
+		t.Fatalf("expected echo ... as tags in stdout, got:\n%s", execRes.Stdout)
+	}
+}
+
+
